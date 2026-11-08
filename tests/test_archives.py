@@ -442,3 +442,125 @@ def test_etag_gives_304(client, imported):
     etag = client.get(f"/api/archives/{key}/page.html").headers["etag"]
     r = client.get(f"/api/archives/{key}/page.html", headers={"if-none-match": etag})
     assert r.status_code == 304
+
+
+# ---------------------------------------------------------------------------
+# 6. 区域（人工标注）：整体替换 + 校验
+# ---------------------------------------------------------------------------
+
+
+def _regions_body(**over):
+    body = {
+        "viewport": {"w": 800, "h": 600},
+        "source": "manual",
+        "regions": [
+            {
+                "id": "r1",
+                "name": "左侧导航",
+                "kind": "left_rail",
+                "signature": "div.body-left|left_rail",
+                "sel": "div.body-left",
+                "box": {"x": 0, "y": 0, "w": 200, "h": 600},
+            },
+            {
+                "id": "r2",
+                "name": "主区",
+                "kind": "block",
+                "signature": "div.main|block",
+                "sel": "div.main",
+                "box": {"x": 200, "y": 60, "w": 600, "h": 540},
+            },
+        ],
+    }
+    body.update(over)
+    return body
+
+
+def test_regions_empty_by_default(client, imported):
+    """没标注过是 200 + 空列表，不是 404 —— 否则"没标注"和"归档坏了"看起来一样。"""
+    trace_id, _ = imported
+    key = _archive(client, trace_id, action_key="call@1")["archive_key"]
+
+    body = client.get(f"/api/archives/{key}/regions").json()
+    assert body["regions"] == []
+    assert body["revision"] == 0
+    # 视口来自 manifest（前端标注时拿它对齐坐标）
+    assert body["viewport"] == {"w": 800, "h": 600}
+
+
+def test_regions_save_roundtrip(client, imported):
+    trace_id, _ = imported
+    key = _archive(client, trace_id, action_key="call@1")["archive_key"]
+
+    saved = client.put(f"/api/archives/{key}/regions", json=_regions_body())
+    assert saved.status_code == 200, saved.text
+    body = saved.json()
+    assert body["revision"] == 1
+    assert [r["id"] for r in body["regions"]] == ["r1", "r2"]
+
+    again = client.get(f"/api/archives/{key}/regions").json()
+    assert again["regions"] == body["regions"]
+    assert again["saved_at"] == body["saved_at"]
+
+    # 树的徽章数据源：manifest 上要有计数（树只读 manifest）
+    manifest = client.get(f"/api/archives/{key}").json()
+    assert manifest["region_count"] == 2
+    assert manifest["region_revision"] == 1
+
+
+def test_regions_replace_not_merge(client, imported):
+    """保存是整体替换：少传的块 = 删掉。
+
+    合并语义会让"删掉一块"和"这次没传这块"在协议上无法区分。
+    """
+    trace_id, _ = imported
+    key = _archive(client, trace_id, action_key="call@1")["archive_key"]
+    client.put(f"/api/archives/{key}/regions", json=_regions_body())
+
+    one = _regions_body()
+    one["regions"] = one["regions"][:1]
+    body = client.put(f"/api/archives/{key}/regions", json=one).json()
+    assert [r["id"] for r in body["regions"]] == ["r1"]
+    assert body["revision"] == 2
+    assert client.get(f"/api/archives/{key}").json()["region_count"] == 1
+
+
+def test_regions_box_is_clamped_not_rejected(client, imported):
+    """超出视口的框裁剪掉，而不是 422。
+
+    元素比视口大是常态（超宽表格、绝对定位溢出），浏览器视觉上也是裁的；
+    拒绝会让"看起来完全正常的一次标注"失败。
+    """
+    trace_id, _ = imported
+    key = _archive(client, trace_id, action_key="call@1")["archive_key"]
+
+    body = _regions_body()
+    body["regions"][0]["box"] = {"x": 700, "y": 500, "w": 900, "h": 900}
+    saved = client.put(f"/api/archives/{key}/regions", json=body)
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["regions"][0]["box"] == {"x": 700, "y": 500, "w": 100, "h": 100}
+
+
+def test_regions_reject_bad_payloads(client, imported):
+    trace_id, _ = imported
+    key = _archive(client, trace_id, action_key="call@1")["archive_key"]
+
+    body = _regions_body()
+    body["regions"][0]["kind"] = "nonsense"
+    assert client.put(f"/api/archives/{key}/regions", json=body).status_code == 422
+
+    body = _regions_body()
+    body["regions"][1]["id"] = "r1"
+    assert client.put(f"/api/archives/{key}/regions", json=body).status_code == 422
+
+    body = _regions_body()
+    body["viewport"] = {"w": 0, "h": 0}
+    assert client.put(f"/api/archives/{key}/regions", json=body).status_code == 422
+
+    # 校验失败不能留下半份数据
+    assert client.get(f"/api/archives/{key}/regions").json()["regions"] == []
+
+
+def test_regions_of_unknown_archive(client):
+    assert client.get("/api/archives/nosuchkey/regions").status_code == 404
+    assert client.put("/api/archives/nosuchkey/regions", json=_regions_body()).status_code == 404

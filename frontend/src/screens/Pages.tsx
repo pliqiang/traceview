@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
   ExternalLink,
   Globe,
+  PencilRuler,
   Plus,
   Trash2,
 } from "lucide-react";
@@ -11,32 +12,41 @@ import {
 import { Shell } from "@/components/Shell";
 import { Failed, Loading } from "@/components/States";
 import { AddSnapshotDialog } from "@/components/pages/AddSnapshotDialog";
-import { useCreateArchive, useDeleteArchive, usePageTree } from "@/lib/api/hooks";
+import { RegionOverlay } from "@/components/pages/RegionOverlay";
+import { RegionPanel } from "@/components/pages/RegionPanel";
+import {
+  useArchiveRegions,
+  useCreateArchive,
+  useDeleteArchive,
+  usePageTree,
+  useSaveArchiveRegions,
+} from "@/lib/api/hooks";
 import { api } from "@/lib/api/client";
-import type { ArchiveManifest, PageHostNode, PagePatternNode } from "@/lib/api/types";
+import type { ArchiveManifest, ArchiveRegion, PageHostNode, PagePatternNode } from "@/lib/api/types";
 import { num } from "@/lib/format";
+import { boxOf, biggerAncestor, regionKind, regionSignature, stableSelector } from "@/lib/regions";
 import { navigate, useRoute } from "@/lib/router";
 
 /**
  * DOM 页面归档台。
  *
  * ```
- * ┌─ 侧边栏 ─┬─ URL 目录 300px ──┬─ DOM 展示 ────────────────────────┐
- * │ 230px    │ example.com  12   │ [页面 URL]  [新窗口] [删除]        │
- * │ TRACE    │   /dashboard  5   │ ┌───────────────────────────────┐ │
- * │  导入列表│     traceA after@29│ │  归档的静态页（iframe）        │ │
- * │  操作详情│   /users/:id  7   │ │  资源已本地化，删源 trace 仍在 │ │
- * │  DOM 页面│     traceB after@4│ └───────────────────────────────┘ │
- * └──────────┴───────────────────┴───────────────────────────────────┘
+ * ┌─ 侧边栏 ─┬─ URL 目录 300px ──┬─ DOM 展示 ─────────────────┬─ 区域 ──┐
+ * │ 230px    │ example.com  12   │ [URL] [区域 5][标注][删除]  │ 1 左栏  │
+ * │ TRACE    │   /dashboard  5   │ ┌────────────────────────┐ │ 2 主区  │
+ * │  导入列表│     traceA after@29│ │ 归档页（按记录视口渲染）│ │ 3 右栏  │
+ * │  操作详情│   /users/:id  7   │ │  + 区域框（默认显示）   │ │ [保存]  │
+ * │  DOM 页面│     traceB after@4 │ └────────────────────────┘ │         │
+ * └──────────┴───────────────────┴────────────────────────────┴─────────┘
  * ```
  *
  * 三个刻意的设计：
  *
- * 1. **树是归档的投影**：节点存在 ⇔ 有归档挂在它下面。没有 `page_registry`
- *    那种"先注册页面再塞内容"的空壳状态（这正是旧系统繁杂的来源之一）。
- * 2. **中间只展示归档页**：不是"临时预览某个 trace 的快照"。要先归档，
- *    再在这里看 —— 这样"看到的东西"和"存下来的东西"永远是同一份。
- * 3. 选中项写 URL（`#/pages?arch=<key>`），刷新/深链/前进后退都成立。
+ * 1. **树是归档的投影**：节点存在 ⇔ 有归档挂在它下面。
+ * 2. **中间只展示归档页**：看到的东西 = 存下来的东西。
+ * 3. **预览按"记录的视口"渲染**（`viewport_w/h` + `scale`），不是拉伸铺满。
+ *    区域框是按视口坐标存的，拉伸渲染会让"同一块"在不同窗口下落在不同位置 ——
+ *    那等于每次看图都要重新对齐一次。
  */
 export function Pages() {
   const route = useRoute();
@@ -45,9 +55,19 @@ export function Pages() {
   const tree = usePageTree();
   const create = useCreateArchive();
   const remove = useDeleteArchive();
+  const regionsQuery = useArchiveRegions(selectedKey);
+  const saveRegions = useSaveArchiveRegions();
 
   const [dialogOpen, setDialogOpen] = useState(false);
-  const [justCreated, setJustCreated] = useState<string | null>(null);
+  const [annotating, setAnnotating] = useState(false);
+  const [draft, setDraft] = useState<ArchiveRegion[]>([]);
+  const [dirty, setDirty] = useState(false);
+  const [selectedRegion, setSelectedRegion] = useState<string | undefined>(undefined);
+  const [panelOpen, setPanelOpen] = useState(false);
+
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const [stage, setStage] = useState({ w: 0, h: 0 });
 
   // 当前选中的归档 + 它所在的 host/路径（给弹框做"只显示当前页面"）
   const selected = useMemo(() => {
@@ -60,6 +80,87 @@ export function Pages() {
     }
     return null;
   }, [tree.data, selectedKey]);
+
+  // 换归档：退出标注、丢掉草稿（草稿属于某一屏，不能跟着换）
+  useEffect(() => {
+    setAnnotating(false);
+    setDraft([]);
+    setDirty(false);
+    setSelectedRegion(undefined);
+  }, [selectedKey]);
+
+  const vw = selected?.manifest.viewport_w || 1440;
+  const vh = selected?.manifest.viewport_h || 900;
+
+  // 预览区尺寸：归档按**记录时的视口**渲染，再等比缩进可见区域
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const measure = () => setStage({ w: el.clientWidth, h: el.clientHeight });
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    measure();
+    return () => ro.disconnect();
+  }, [selectedKey]);
+
+  const scale =
+    stage.w > 0 && stage.h > 0 ? Math.min((stage.w - 24) / vw, (stage.h - 24) / vh) : 0.5;
+
+  const saved = regionsQuery.data?.regions ?? [];
+  const shown = annotating ? draft : saved;
+
+  const startAnnotate = () => {
+    // 区域还在加载就进标注 = 拿着一份空的基线去编辑，保存会把已有区域清空
+    if (regionsQuery.isLoading) return;
+    setDraft(saved);
+    setDirty(false);
+    setAnnotating(true);
+    setPanelOpen(true);
+  };
+
+  const cancelAnnotate = () => {
+    if (dirty && !window.confirm("有未保存的区域改动，确定放弃？")) return;
+    setDraft([]);
+    setDirty(false);
+    setAnnotating(false);
+  };
+
+  /** 点中页面上的一个元素 → 记成一块区域。 */
+  const handlePick = useCallback(
+    (el: Element, opts: { up: boolean }) => {
+      const target = opts.up ? biggerAncestor(el, { w: vw, h: vh }) : el;
+      const box = boxOf(target);
+      if (box.w < 4 || box.h < 4) return;
+      const sel = stableSelector(target);
+      const kind = regionKind(target, { w: vw, h: vh });
+      setDraft((prev) => [
+        ...prev,
+        {
+          // id 只要本次编辑内唯一；跨快照身份是 signature
+          id: `r${prev.length + 1}-${Math.random().toString(36).slice(2, 6)}`,
+          name: sel,
+          kind,
+          signature: regionSignature(sel, kind),
+          sel,
+          box,
+        },
+      ]);
+      setDirty(true);
+    },
+    [vw, vh],
+  );
+
+  const handleSave = () => {
+    if (!selected) return;
+    saveRegions.mutate(
+      {
+        key: selected.manifest.archive_key,
+        // 视口一起存：以后拿这份区域做 diff 时，坐标只有相对这个视口才有意义
+        body: { viewport: { w: vw, h: vh }, source: "manual", regions: draft },
+      },
+      { onSuccess: () => setDirty(false) },
+    );
+  };
 
   return (
     <Shell
@@ -101,11 +202,7 @@ export function Pages() {
             ) : null}
 
             {(tree.data?.hosts ?? []).map((host) => (
-              <HostNode
-                key={host.host || "__unknown__"}
-                host={host}
-                selectedKey={selectedKey}
-              />
+              <HostNode key={host.host || "__unknown__"} host={host} selectedKey={selectedKey} />
             ))}
           </div>
         </aside>
@@ -138,6 +235,38 @@ export function Pages() {
                     缺 {selected.manifest.missing_resource_count} 资源
                   </span>
                 ) : null}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPanelOpen((v) => !v);
+                    setSelectedRegion(undefined);
+                  }}
+                  className={
+                    "shrink-0 rounded px-1.5 py-0.5 text-2xs transition-colors " +
+                    (panelOpen
+                      ? "bg-raised text-foreground"
+                      : "text-faint-foreground hover:bg-accent hover:text-foreground")
+                  }
+                  title="区域列表（默认在页面上直接显示框）"
+                >
+                  区域 {shown.length}
+                </button>
+                <button
+                  type="button"
+                  disabled={regionsQuery.isLoading}
+                  onClick={() => (annotating ? cancelAnnotate() : startAnnotate())}
+                  className={
+                    "flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-2xs transition-colors " +
+                    (annotating
+                      ? "bg-primary/20 text-primary"
+                      : "text-faint-foreground hover:bg-accent hover:text-foreground")
+                  }
+                  title="进入标注状态：hover 出红框，点击标注一块（Shift+点击取外层容器）"
+                >
+                  <PencilRuler className="h-3 w-3" />
+                  {annotating ? "退出标注" : "标注"}
+                </button>
                 <a
                   href={api.archivePageUrl(selected.manifest.archive_key)}
                   target="_blank"
@@ -152,9 +281,7 @@ export function Pages() {
                   onClick={() => {
                     const key = selected.manifest.archive_key;
                     if (!confirm(`删除归档 ${key}？（不影响源 trace）`)) return;
-                    remove.mutate(key, {
-                      onSuccess: () => navigate("/pages"),
-                    });
+                    remove.mutate(key, { onSuccess: () => navigate("/pages") });
                   }}
                   className="shrink-0 rounded p-1 text-faint-foreground hover:bg-accent hover:text-danger"
                   title="删除这个归档（不影响源 trace）"
@@ -163,29 +290,68 @@ export function Pages() {
                 </button>
               </div>
 
-              <div className="min-h-0 flex-1 overflow-hidden p-3">
-                <iframe
-                  key={selected.manifest.archive_key}
-                  src={api.archivePageUrl(selected.manifest.archive_key)}
-                  title="归档页面"
-                  sandbox="allow-same-origin allow-scripts"
-                  className="h-full w-full rounded border border-border-strong/40 bg-white shadow-lg"
-                />
+              <div
+                ref={stageRef}
+                className="relative grid min-h-0 flex-1 place-items-center overflow-hidden p-3"
+              >
+                <div
+                  className="relative overflow-hidden bg-white shadow-lg ring-1 ring-border-strong/40"
+                  style={{ width: vw * scale, height: vh * scale }}
+                >
+                  <iframe
+                    ref={iframeRef}
+                    key={selected.manifest.archive_key}
+                    src={api.archivePageUrl(selected.manifest.archive_key)}
+                    title="归档页面"
+                    sandbox="allow-same-origin allow-scripts"
+                    style={{
+                      width: vw,
+                      height: vh,
+                      border: 0,
+                      background: "#fff",
+                      display: "block",
+                      transform: `scale(${scale})`,
+                      transformOrigin: "top left",
+                    }}
+                  />
+                  <RegionOverlay
+                    iframe={iframeRef}
+                    scale={scale}
+                    regions={shown}
+                    annotating={annotating}
+                    selectedId={selectedRegion}
+                    onPick={handlePick}
+                    onSelect={setSelectedRegion}
+                  />
+                </div>
               </div>
 
               <div className="flex h-7 shrink-0 items-center gap-3 border-t border-border bg-card px-3 text-2xs text-faint-foreground">
                 <span className="mono" title={selected.manifest.source_trace_key}>
-                  源 {selected.manifest.source_original_name || selected.manifest.source_trace_key.slice(0, 12)}
+                  源{" "}
+                  {selected.manifest.source_original_name ||
+                    selected.manifest.source_trace_key.slice(0, 12)}
                 </span>
                 <span>
                   {selected.manifest.resource_count}/{selected.manifest.resource_total} 资源
                 </span>
-                <span>{Math.round(selected.manifest.html_bytes / 1024)} KB</span>
+                <span>
+                  {vw}×{vh} · {Math.round(scale * 100)}%
+                </span>
                 <span className="mono">{selected.manifest.archive_key}</span>
                 <span className="flex-1" />
                 <span>渲染器 {selected.manifest.render_version}</span>
                 <span>{selected.manifest.created_at}</span>
               </div>
+
+              {annotating ? (
+                <div className="flex shrink-0 items-center gap-2 border-t border-primary/30 bg-primary/10 px-3 py-1 text-2xs text-primary">
+                  <PencilRuler className="h-3 w-3" />
+                  标注中：hover 看红框，点击标注一块；按住 Shift 点击取外层容器。
+                  <span className="flex-1" />
+                  {dirty ? "有未保存的改动" : "已与保存内容一致"}
+                </div>
+              ) : null}
             </>
           ) : (
             <div className="grid min-h-0 flex-1 place-items-center px-8">
@@ -199,6 +365,30 @@ export function Pages() {
             </div>
           )}
         </div>
+
+        {selected && (panelOpen || annotating) ? (
+          <RegionPanel
+            regions={shown}
+            annotating={annotating}
+            dirty={dirty}
+            saving={saveRegions.isPending}
+            loading={regionsQuery.isLoading}
+            error={saveRegions.error ? (saveRegions.error as Error).message : null}
+            selectedId={selectedRegion}
+            onSelect={setSelectedRegion}
+            onRemove={(id) => {
+              setDraft((prev) => prev.filter((r) => r.id !== id));
+              setDirty(true);
+            }}
+            onSave={handleSave}
+            onCancel={cancelAnnotate}
+            onClear={() => {
+              setDraft([]);
+              setDirty(true);
+            }}
+            onStartAnnotate={startAnnotate}
+          />
+        ) : null}
       </div>
 
       <AddSnapshotDialog
@@ -225,7 +415,6 @@ export function Pages() {
             {
               onSuccess: (m) => {
                 setDialogOpen(false);
-                setJustCreated(m.archive_key);
                 navigate(`/pages?arch=${m.archive_key}`);
               },
             },
@@ -238,7 +427,6 @@ export function Pages() {
           归档失败：{(create.error as Error).message}
         </div>
       ) : null}
-      {justCreated ? null : null}
     </Shell>
   );
 }
@@ -345,6 +533,14 @@ function ArchiveRow({ archive, active }: { archive: ArchiveManifest; active: boo
           {archive.missing_resource_count > 0 ? ` · 缺 ${archive.missing_resource_count}` : ""}
         </span>
       </span>
+      {archive.region_count ? (
+        <span
+          className="mono mt-0.5 shrink-0 rounded bg-primary/15 px-1 text-[10px] text-primary"
+          title={`已标注 ${archive.region_count} 块区域`}
+        >
+          {archive.region_count} 块
+        </span>
+      ) : null}
     </button>
   );
 }

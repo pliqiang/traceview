@@ -423,6 +423,58 @@ export interface ArchiveManifest {
   /** 渲染器版本。渲染逻辑变了，旧归档就不再等价于"今天会产出什么"。 */
   render_version: string;
   created_at: string;
+  /** 已标注的区域数。manifest 上的镜像，供左栏树显示徽章（树不去逐个读 regions.json）。 */
+  region_count?: number;
+  region_revision?: number;
+  regions_saved_at?: string;
+}
+
+/** 区域类型。由几何规则判定，人可在标注时逐个确认。 */
+export type RegionKind =
+  | "left_rail"
+  | "right_rail"
+  | "top_bar"
+  | "bottom_bar"
+  | "block"
+  | "overlay";
+
+export interface RegionBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/**
+ * 一块区域。
+ *
+ * `signature` 是**跨快照身份**（不含坐标）：同一页面在不同快照里，坐标会变，
+ * 但这个签名不变，diff 靠它配对。`id` 只在本次切分内唯一。
+ */
+export interface ArchiveRegion {
+  id: string;
+  name: string;
+  kind: RegionKind;
+  signature: string;
+  /** 区域锚点元素的选择器（高亮/定位用）。 */
+  sel: string;
+  box: RegionBox;
+}
+
+export interface ArchiveRegions {
+  archive_key: string;
+  regions_version: string;
+  revision: number;
+  saved_at: string;
+  source: string;
+  viewport: { w: number; h: number };
+  regions: ArchiveRegion[];
+}
+
+export interface RegionsSaveBody {
+  viewport: { w: number; h: number };
+  source: "manual" | "auto" | "edited";
+  regions: ArchiveRegion[];
 }
 
 export interface ArchiveList {

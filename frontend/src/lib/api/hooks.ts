@@ -20,6 +20,7 @@ export const keys = {
   extension: () => ["extension"] as const,
   pageTree: () => ["page-tree"] as const,
   archives: () => ["archives"] as const,
+  archiveRegions: (key: string) => ["archive-regions", key] as const,
   snapshotCandidates: () => ["snapshot-candidates"] as const,
 };
 
@@ -295,6 +296,34 @@ export function useDeleteArchive() {
   return useMutation({
     mutationFn: (key: string) => api.archiveDelete(key),
     onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: keys.pageTree() });
+      void qc.invalidateQueries({ queryKey: keys.archives() });
+    },
+  });
+}
+
+/**
+ * 归档的区域。
+ *
+ * `staleTime` 给 0：标注保存后必须立刻看到新结果，而这个请求只有几 KB。
+ */
+export function useArchiveRegions(key: string) {
+  return useQuery({
+    queryKey: keys.archiveRegions(key),
+    queryFn: () => api.archiveRegions(key),
+    enabled: key !== "",
+    staleTime: 0,
+  });
+}
+
+/** 保存区域（整体替换）。成功后刷区域 + 树（树上的徽章读 manifest 的计数）。 */
+export function useSaveArchiveRegions() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (v: { key: string; body: import("./types").RegionsSaveBody }) =>
+      api.archiveRegionsSave(v.key, v.body),
+    onSuccess: (_data, v) => {
+      void qc.invalidateQueries({ queryKey: keys.archiveRegions(v.key) });
       void qc.invalidateQueries({ queryKey: keys.pageTree() });
       void qc.invalidateQueries({ queryKey: keys.archives() });
     },

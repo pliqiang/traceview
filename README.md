@@ -153,6 +153,8 @@ settings / model 是共享叶子
 | `GET /api/archives/{key}/page.html` | 归档静态页（资源 URL 已改写为 `/api/archives/{key}/resources/…`，删源 trace 后仍可打开） |
 | `GET /api/archives/{key}/view` | 冻结视图，形状与 `/api/traces/{id}/view` **完全相同**（前端复用同一 `View` 类型） |
 | `GET /api/archives/{key}/resources/{sha1}` | 归档内资源字节（`immutable`） |
+| `GET /api/archives/{key}/regions` | 人工标注的区域；**没标注过返回空列表（200），不是 404** |
+| `PUT /api/archives/{key}/regions` | 保存区域。**整体替换**（少传的块 = 删掉），revision 自增，同时把 `region_count` 写回 manifest |
 | `POST /api/traces/{id}/reparse` | **用当前解析器重新解析**（`trace_id` 不变）。导入是按 sha256 幂等的，重复上传不重解析 —— 这是解析层改进作用于存量 trace 的唯一入口 |
 | `POST /api/traces/import-path` | 按**服务器本地路径**导入（CI 产物已在盘上）。需配 `TRACEVIEW_IMPORT_ROOT` 白名单 |
 | `POST /api/traces/import-url` | 按**URL 下载**导入（Jenkins artifacts 等），只支持 http/https |
@@ -173,8 +175,14 @@ traceview_data/archives/{archive_key}/      # archive_key = sha256(trace_key|fra
 ├── page.html       资源 URL 已改写为 /api/archives/{key}/resources/{sha1}
 ├── view.json.gz    冻结视图（与 /view 同形）
 ├── manifest.json   页面身份(host/path_pattern) + 来源指针 + 计数 + render_version
+├── regions.json    人工标注的区域块（可变元数据；没标注时不存在）
 └── resources/{sha1}  只含这一屏**引用到**的资源
 ```
+
+**区域（P2）**：一块区域 = 一个 DOM 元素的外接矩形 + 跨快照稳定的 `signature`
+（不含坐标）。几何只有浏览器算得出来，所以切分在前端 iframe 里做，后端只校验 + 落盘，
+**不生成任何框**。`regions.json` 里的 `viewport` 是标注时的视口 —— 坐标只有相对它
+才有意义，所以归档页也按记录的视口渲染（`viewport_w/h` + scale），而不是拉伸铺满。
 
 四个刻意的决定：
 

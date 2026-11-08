@@ -104,6 +104,11 @@ def archive_manifest(archive_key: str) -> Path:
     return archive_dir(archive_key) / "manifest.json"
 
 
+def archive_regions(archive_key: str) -> Path:
+    """人工标注的区域（可变元数据；与 page.html 同目录，删归档一起走）。"""
+    return archive_dir(archive_key) / "regions.json"
+
+
 def archive_resources_dir(archive_key: str) -> Path:
     return archive_dir(archive_key) / "resources"
 

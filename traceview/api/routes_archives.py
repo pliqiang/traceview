@@ -23,7 +23,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from starlette.status import HTTP_304_NOT_MODIFIED
 
-from traceview.api import services_materialize
+from traceview.api import services_materialize, services_regions
 from traceview.api.routes_read import resource_media
 from traceview.model import NotFound
 from traceview.store import layout
@@ -113,6 +113,57 @@ def list_archives():
 def get_archive(archive_key: str):
     _safe(archive_key, "归档")
     return services_materialize.read_manifest(archive_key)
+
+
+# ---------------------------------------------------------------------------
+# 区域（人工标注）：整体替换，不做增量合并
+# ---------------------------------------------------------------------------
+
+
+class RegionViewport(BaseModel):
+    w: int = Field(ge=100, le=20_000, description="标注时的视口宽")
+    h: int = Field(ge=100, le=20_000, description="标注时的视口高")
+
+
+class RegionBoxBody(BaseModel):
+    x: int = Field(ge=0, le=20_000)
+    y: int = Field(ge=0, le=20_000)
+    w: int = Field(ge=1, le=20_000)
+    h: int = Field(ge=1, le=20_000)
+
+
+class RegionBody(BaseModel):
+    id: str = Field(default="", max_length=32, description="本次切分内唯一")
+    name: str = Field(default="", max_length=80, description="显示名，留空用 selector")
+    kind: str = Field(
+        default="block",
+        description="left_rail|right_rail|top_bar|bottom_bar|block|overlay",
+    )
+    signature: str = Field(default="", max_length=300, description="跨快照身份，不含坐标")
+    sel: str = Field(default="", max_length=500, description="区域锚点元素的选择器")
+    box: RegionBoxBody
+
+
+class RegionsBody(BaseModel):
+    """保存区域。语义是**整体替换**：没传的块 = 删掉。"""
+
+    viewport: RegionViewport
+    source: str = Field(default="manual", description="manual|auto|edited")
+    regions: list[RegionBody] = Field(default_factory=list, max_length=64)
+
+
+@router.get("/archives/{archive_key}/regions")
+def get_archive_regions(archive_key: str):
+    """归档的区域。没标注过返回空列表（200），不是 404。"""
+    _safe(archive_key, "归档")
+    return services_regions.read_regions(archive_key)
+
+
+@router.put("/archives/{archive_key}/regions")
+def put_archive_regions(archive_key: str, body: RegionsBody):
+    """整体替换区域并落盘（revision 自增，manifest 同步 region_count）。"""
+    _safe(archive_key, "归档")
+    return services_regions.save_regions(archive_key, body.model_dump())
 
 
 @router.delete("/archives/{archive_key}")

@@ -235,6 +235,18 @@ export const api = {
   /** 冻结视图，与 `/api/traces/{id}/view` 同形。 */
   archiveView: (key: string) => request<import("./types").View>(`/api/archives/${key}/view`),
 
+  /** 归档的区域（人工标注）。没标注过返回空列表，不是 404。 */
+  archiveRegions: (key: string) =>
+    request<import("./types").ArchiveRegions>(`/api/archives/${key}/regions`),
+
+  /** 保存区域。**整体替换**：没传的块 = 删掉。 */
+  archiveRegionsSave: (key: string, body: import("./types").RegionsSaveBody) =>
+    request<import("./types").ArchiveRegions>(`/api/archives/${key}/regions`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+
   // -------------------------------------------------------------------------
   // MCP 配置面
   // -------------------------------------------------------------------------
