@@ -50,7 +50,11 @@ export function Modal({
       }}
       className={
         // m-auto 让 showModal 的默认定位回正（浏览器给的是 margin:auto + fixed）
-        "m-auto max-h-[92vh] w-[96vw] max-w-[1440px] overflow-hidden rounded-lg border border-border bg-card p-0 text-foreground shadow-2xl backdrop:bg-black/60 " +
+        //
+        // ★ 宽度**不写死**：`w-fit` 让弹框由内容决定，调用方自己定尺寸。
+        //   之前是 `w-[96vw] max-w-[1440px]`，于是窗口一宽、预览区就跟着
+        //   被撑大 —— 一个"看清楚这是哪一屏"的弹框不需要占满 1440px。
+        "m-auto max-h-[92vh] w-fit max-w-[96vw] overflow-hidden rounded-lg border border-border bg-card p-0 text-foreground shadow-2xl backdrop:bg-black/60 " +
         className
       }
     >

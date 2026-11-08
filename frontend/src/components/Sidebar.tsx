@@ -1,5 +1,6 @@
 import { Activity, Boxes, LayoutList, MonitorPlay, Plug, Waves } from "lucide-react";
 
+import { readLastTraceId } from "@/lib/memory";
 import { href } from "@/lib/router";
 
 /**
@@ -15,7 +16,8 @@ const GROUPS = [
     label: "TRACE",
     items: [
       { title: "导入 & 列表", route: "/", icon: Boxes, match: /^\/$/ },
-      { title: "操作详情", route: "/t/0", icon: LayoutList, match: /^\/t\/\d+$/ },
+      // `/t/0` 是**占位**：真实落点由 resolveRoute 决定
+      { title: "操作详情", route: "/t/0", icon: LayoutList, match: /^\/t\/\d+/ },
       // /pages 是**顶层**屏：它的左栏是跨 trace 的 URL 目录树
       { title: "DOM 页面", route: "/pages", icon: MonitorPlay, match: /^\/pages$/ },
     ],
@@ -28,6 +30,21 @@ const GROUPS = [
     ],
   },
 ] as const;
+
+/**
+ * 「操作详情」到底去哪一份 trace。
+ *
+ * 曾经这里直接 `href("/")` —— 人在列表页时点它等于原地重载，看着就是
+ * "点了没反应"。现在按优先级取：当前正停在的 trace → 上次打开过的 →
+ * 都没有就落到 `/t/0`（Inspector 会给一个"还没打开过 trace"的空态，
+ * 而不是假装成功地把人送进列表页）。
+ */
+function resolveRoute(route: string, pathname: string): string {
+  if (route !== "/t/0") return route;
+  const m = /^\/t\/(\d+)/.exec(pathname);
+  const id = (m ? Number(m[1]) : 0) || readLastTraceId();
+  return id > 0 ? `/t/${id}` : "/t/0";
+}
 
 export function Sidebar({ pathname }: { pathname: string }) {
   return (
@@ -57,7 +74,7 @@ export function Sidebar({ pathname }: { pathname: string }) {
                 return (
                   <a
                     key={item.title}
-                    href={href(item.route === "/t/0" ? "/" : item.route)}
+                    href={href(resolveRoute(item.route, pathname))}
                     className={
                       "flex items-center gap-2 rounded-md px-2 py-1.5 text-xs transition-colors " +
                       (active

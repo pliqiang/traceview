@@ -1,3 +1,6 @@
+import { useEffect } from "react";
+
+import { rememberLastTraceId } from "@/lib/memory";
 import { useRoute } from "@/lib/router";
 import { Frames } from "@/screens/Frames";
 import { Health } from "@/screens/Health";
@@ -9,6 +12,17 @@ import { Traces } from "@/screens/Traces";
 
 export function App() {
   const route = useRoute();
+
+  /**
+   * 「操作详情」记住最后一次打开的那份 trace。
+   *
+   * 写在这一个地方而不是 Inspector：frames / network 也是"打开了某份
+   * trace"，从深链进来同样该被记住。放在 App 上，所有 `#/t/<id>` 路由
+   * 都会经过它，不会漏。
+   */
+  useEffect(() => {
+    if (route.traceId > 0) rememberLastTraceId(route.traceId);
+  }, [route.traceId]);
 
   if (route.screen === "health") return <Health />;
   if (route.screen === "mcp") return <Mcp />;

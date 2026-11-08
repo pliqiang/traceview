@@ -27,6 +27,33 @@ export function Inspector({ traceId }: { traceId: number }) {
   const actionKey = route.params.get("a") ?? "";
   const [drawer, setDrawer] = useState<null | "elements" | "json">(null);
 
+  /**
+   * `/t/0` = 从未打开过任何 trace（侧边栏「操作详情」在没记住落点时会指到
+   * 这里）。给一个明确的空态 + 出口，而不是渲染一个"左侧选一个 action"的
+   * 空壳 —— 那看起来像是界面坏了。
+   */
+  if (traceId <= 0) {
+    return (
+      <Shell title="操作详情" subtitle="尚未选择 trace">
+        <div className="grid min-h-0 flex-1 place-items-center px-8">
+          <div className="max-w-[46ch] space-y-2 text-center">
+            <p className="text-xs font-medium text-foreground">还没有打开过 trace</p>
+            <p className="text-2xs leading-relaxed text-muted-foreground">
+              在「导入 &amp; 列表」里点开任意一份 trace。之后这个入口会直接打开
+              <span className="text-foreground"> 最后一次打开的那份</span>，不用每次重选。
+            </p>
+            <a
+              href={href("/")}
+              className="inline-block rounded-md border border-border px-2.5 py-1 text-2xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            >
+              去列表选一份
+            </a>
+          </div>
+        </div>
+      </Shell>
+    );
+  }
+
   return (
     <Shell
       traceKey={trace.data?.trace_key}

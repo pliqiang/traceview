@@ -14,6 +14,7 @@ import { api } from "@/lib/api/client";
 import { useSnapshotCandidates } from "@/lib/api/hooks";
 import type { SnapshotCandidate, SnapshotCandidateTrace } from "@/lib/api/types";
 import { shortKey } from "@/lib/format";
+import { readSnapshotMemory, rememberSnapshot } from "@/lib/memory";
 
 /**
  * 选择 Snapshot 弹框 —— 交互形态照搬旧系统
@@ -22,10 +23,10 @@ import { shortKey } from "@/lib/format";
  * ```
  * ┌─ 选择 Snapshot · <页面或"全部页面"> ─── [搜索] ──── ┐
  * ├── 左：按 trace 折叠 ──────┬── 右：预览 + 相位页签 ──┤
- * │ ▾ trace-a · 42            │  <iframe 缩放居中>     │
- * │    #12 click  btn.x       │                        │
- * │    #15 fill   #input      │                        │
+ * │ ▸ trace-a · 42            │  <固定 800×450 预览台> │
  * │ ▸ trace-b · 18            │                        │
+ * │ ▾ trace-c · 9   ← 上次用的 │                        │
+ * │    #12 click  btn.x       │                        │
  * ├───────────────────────────┴────────────────────────┤
  * │                              取消 │ 归档这一屏      │
  * └────────────────────────────────────────────────────┘
@@ -34,10 +35,21 @@ import { shortKey } from "@/lib/format";
  * ★ 确认时传**显式 frame_id + seq**，不只传 action_key + phase。
  * 后者在后端走 `resolve_ref`，相位缺失时会**退回该帧最后一个 after**——
  * 那会静默归档成另一屏。显式 ref 没有这个歧义。
+ *
+ * ★ 预览台是**固定尺寸**的（见 STAGE）。早先按可用空间算 scale，窗口一宽
+ * 预览就被放大到接近原尺寸，把左栏列表挤得更窄、还让弹框尺寸随窗口跳。
  */
 
-/** 预览用的画布尺寸上限；真实视口由 lite 视图给出后按比例缩放。 */
-const FALLBACK_VP = { w: 1600, h: 900 };
+/**
+ * 预览台尺寸，固定 16:9。
+ *
+ * 1280×720 的 trace 正好压到 0.625 铺满；更高的视口（如 1920×960）会
+ * 等比缩放后在上下留白 —— 留白比"被拉伸"诚实。
+ */
+const STAGE = { w: 800, h: 450 };
+
+/** 真实视口还没回来时的兜底。Playwright 默认就是 1280×720，比猜 1600×900 更常见。 */
+const FALLBACK_VP = { w: 1280, h: 720 };
 
 export function AddSnapshotDialog({
   open,
@@ -61,24 +73,31 @@ export function AddSnapshotDialog({
   busy?: boolean;
 }) {
   const [search, setSearch] = useState("");
-  const [onlyPage, setOnlyPage] = useState(Boolean(pageHint));
+  // ★ 默认**不**过滤：一进弹框就把范围收窄到某一页，通常不是用户此刻的意图，
+  //   而且看不到"这个页面为什么没有候选"。过滤是显式动作。
+  const [onlyPage, setOnlyPage] = useState(false);
   const [selected, setSelected] = useState<{ traceId: number; action: SnapshotCandidate } | null>(
     null,
   );
   const [phase, setPhase] = useState("after");
-  const [collapsed, setCollapsed] = useState<Record<number, boolean>>({});
+  /**
+   * 展开状态。★ 默认全收起：实测 19 份 trace 就是 188 行 action，全展开等于
+   * 让用户先滚一遍不相干的东西。只有"上次归档用的那份"默认展开（由
+   * readSnapshotMemory 恢复），其余点开才看。
+   */
+  const [expanded, setExpanded] = useState<Record<number, boolean>>({});
 
   const { data, isLoading } = useSnapshotCandidates(open);
 
-  // 每次打开重置，避免带着上一次的搜索/选中进来
+  // 每次关闭后重置本地挑选状态，避免带着上一次的搜索/选中进来
   useEffect(() => {
     if (open) return;
     setSearch("");
     setSelected(null);
     setPhase("after");
-    setCollapsed({});
-    setOnlyPage(Boolean(pageHint));
-  }, [open, pageHint]);
+    setExpanded({});
+    setOnlyPage(false);
+  }, [open]);
 
   const traces: SnapshotCandidateTrace[] = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -103,49 +122,85 @@ export function AddSnapshotDialog({
     return out;
   }, [data, search, onlyPage, pageHint]);
 
-  const flat = useMemo(() => traces.flatMap((t) => t.actions.map((a) => ({ t, a }))), [traces]);
-
-  // 选中项被搜索过滤掉时，落到第一条，避免"右侧预览和左侧列表对不上"
+  // 搜索时把命中的 trace 展开（显式搜索 = 想看结果）。用户仍可手动收起，
+  // 直到搜索词再变 —— 所以这里不硬编码 `展开 = 正在搜索`。
+  const searching = search.trim().length > 0;
   useEffect(() => {
-    if (!open) return;
-    if (!flat.length) {
-      setSelected(null);
+    if (!searching) return;
+    setExpanded((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const t of traces) {
+        if (next[t.trace_id] !== true) {
+          next[t.trace_id] = true;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [searching, traces]);
+
+  /**
+   * 恢复上次归档的那一屏：展开它所在的 trace 并选中它。
+   *
+   * 每个"打开会话"只跑一次（`restored` ref）。放在数据到达之后，因为确定
+   * "那一屏还在不在"必须先有候选清单 —— 源 trace 被删掉时就该安静地不恢复。
+   */
+  const restored = useRef(false);
+  useEffect(() => {
+    if (!open) {
+      restored.current = false;
       return;
     }
-    setSelected((prev) => {
-      if (prev && flat.some((x) => x.a === prev.action && x.t.trace_id === prev.traceId)) return prev;
-      const first = flat[0]!;
-      return { traceId: first.t.trace_id, action: first.a };
-    });
-  }, [open, flat]);
+    if (restored.current || !data) return;
+    restored.current = true;
 
-  // 切换选中项时，把相位收敛到该项真实可用的相位上
-  useEffect(() => {
-    if (!selected) return;
-    const phases = selected.action.phases;
-    setPhase((prev) => (phases.includes(prev) ? prev : phases.includes("after") ? "after" : (phases[0] ?? "after")));
-  }, [selected]);
+    const mem = readSnapshotMemory();
+    if (!mem) return;
+    const t = data.traces.find((x) => x.trace_id === mem.traceId);
+    const a = t?.actions.find((x) => x.action_key === mem.actionKey && x.seq === mem.seq);
+    if (!t || !a) return;
 
-  const back = useRef<HTMLDivElement>(null);
-  const [box, setBox] = useState({ w: 0, h: 0 });
+    setExpanded({ [mem.traceId]: true });
+    setSelected({ traceId: mem.traceId, action: a });
+    // 相位交给 effectivePhase 收敛：这里只表达"上次用的是哪个"，不判断合不合法
+    setPhase(mem.phase);
+  }, [open, data]);
+
+  // 选中项被过滤掉（换了搜索词/勾了只显示本页）时清空。
+  // ★ 不自动落到"第一条"：那会选中一个用户没点过、也看不见的行，
+  //   右侧预览和左侧列表对不上，比空着更让人困惑。
   useEffect(() => {
-    const el = back.current;
-    if (!el) return;
-    const ro = new ResizeObserver(() => setBox({ w: el.clientWidth, h: el.clientHeight }));
-    ro.observe(el);
-    setBox({ w: el.clientWidth, h: el.clientHeight });
-    return () => ro.disconnect();
-  }, [open]);
+    if (!open || !selected) return;
+    const stillThere = traces.some(
+      (t) =>
+        t.trace_id === selected.traceId &&
+        t.actions.some(
+          (a) => a.action_key === selected.action.action_key && a.seq === selected.action.seq,
+        ),
+    );
+    if (!stillThere) setSelected(null);
+  }, [open, traces, selected]);
+
+  // 切换选中项时，把相位收敛到该项真实可用的相位上。
+  // ★ 用**派生值**而不是 useEffect 去改 state：恢复"上次那一屏"时也要指定
+  //   相位，两条 effect 会互相覆盖（谁后跑谁赢）。派生值没有这个顺序问题。
+  const phases = selected?.action.phases ?? [];
+  const effectivePhase = phases.includes(phase)
+    ? phase
+    : phases.includes("after")
+      ? "after"
+      : (phases[0] ?? "after");
 
   // 真实视口：拿 lite 视图（同时给出元素数，比猜一个 1920 诚实）
   const previewView = useQuery({
-    queryKey: ["picker-view", selected?.traceId, selected?.action.action_key, phase],
+    queryKey: ["picker-view", selected?.traceId, selected?.action.action_key, effectivePhase],
     queryFn: () =>
       api.view(selected!.traceId, {
         actionKey: selected!.action.action_key || undefined,
         frameId: selected!.action.action_key ? undefined : selected!.action.frame_id,
         seq: selected!.action.action_key ? undefined : selected!.action.seq,
-        phase,
+        phase: effectivePhase,
         mode: "lite",
       }),
     enabled: open && Boolean(selected),
@@ -154,7 +209,8 @@ export function AddSnapshotDialog({
 
   const vw = previewView.data?.viewport?.w || FALLBACK_VP.w;
   const vh = previewView.data?.viewport?.h || FALLBACK_VP.h;
-  const scale = box.w > 0 && box.h > 0 ? Math.min(box.w / vw, box.h / vh, 1) : 0.5;
+  // 只缩不放：预览台是固定的 800×450，小视口等比缩进去
+  const scale = Math.min(STAGE.w / vw, STAGE.h / vh);
 
   const htmlUrl =
     selected && previewView.isSuccess
@@ -162,11 +218,11 @@ export function AddSnapshotDialog({
           actionKey: selected.action.action_key || undefined,
           frameId: selected.action.action_key ? undefined : selected.action.frame_id,
           seq: selected.action.action_key ? undefined : selected.action.seq,
-          phase,
+          phase: effectivePhase,
         })
       : "";
 
-  const canConfirm = Boolean(selected) && selected!.action.phases.includes(phase) && !busy;
+  const canConfirm = Boolean(selected) && phases.includes(effectivePhase) && !busy;
 
   return (
     <Modal
@@ -195,13 +251,16 @@ export function AddSnapshotDialog({
             onClick={() => {
               if (!selected) return;
               const a = selected.action;
-              onConfirm({
+              const v = {
                 traceId: selected.traceId,
                 frameId: a.frame_id,
-                seq: a.phase_seqs[phase] ?? a.seq,
+                seq: a.phase_seqs[effectivePhase] ?? a.seq,
                 actionKey: a.action_key,
-                phase,
-              });
+                phase: effectivePhase,
+              };
+              // 记住这一屏：下次打开弹框直接展开它、选中它
+              rememberSnapshot(v);
+              onConfirm(v);
             }}
             className="rounded bg-primary px-2.5 py-1 text-2xs text-primary-foreground hover:opacity-90 disabled:opacity-40"
           >
@@ -210,9 +269,15 @@ export function AddSnapshotDialog({
         </>
       }
     >
-      <div className="grid min-h-0 flex-1 grid-cols-[minmax(280px,32%)_minmax(0,1fr)] overflow-hidden">
-        {/* 左：候选列表 */}
-        <div className="flex min-h-0 flex-col border-r border-border">
+      {/* ★ 整行高度锁死在"预览台 + 工具条 + 上下留白"上。
+          只锁预览台是不够的：左栏是内容撑高的，19 份 trace 全收起时它只有
+          四条 action 展开后的高度左右，一展开就多 66px —— 弹框跟着变高、
+          重新居中，预览台整体上下跳。锚点定在预览台上，左栏 action 再多也
+          只在框内滚动。 */}
+      <div className="flex min-h-0" style={{ height: STAGE.h + 56 }}>
+        {/* 左：候选列表。★ 固定 320px —— 右侧预览台已定宽，左栏再用百分比
+            会让整个弹框随窗口变宽，那就又回到"动态放大"了。 */}
+        <div className="flex w-[320px] shrink-0 flex-col border-r border-border">
           <div className="relative shrink-0 border-b hairline px-2 py-1.5">
             <Search className="pointer-events-none absolute top-1/2 left-3 h-3 w-3 -translate-y-1/2 text-faint-foreground" />
             <input
@@ -242,7 +307,9 @@ export function AddSnapshotDialog({
               disabled={!pageHint}
             />
             只显示当前页面
-            {!pageHint ? <span className="text-faint-foreground/60">（先在左栏选一个 URL 节点）</span> : null}
+            {!pageHint ? (
+              <span className="text-faint-foreground/60">（先在左栏选一个 URL 节点）</span>
+            ) : null}
           </label>
 
           <div className="scroll min-h-0 flex-1 overflow-auto p-1">
@@ -258,14 +325,12 @@ export function AddSnapshotDialog({
               </p>
             ) : (
               traces.map((t) => {
-                const isOpen = collapsed[t.trace_id] !== true;
+                const isOpen = expanded[t.trace_id] === true;
                 return (
                   <div key={t.trace_id} className="mb-1">
                     <button
                       type="button"
-                      onClick={() =>
-                        setCollapsed((o) => ({ ...o, [t.trace_id]: isOpen }))
-                      }
+                      onClick={() => setExpanded((o) => ({ ...o, [t.trace_id]: !isOpen }))}
                       className="flex w-full items-center gap-1 rounded px-1.5 py-1 text-left hover:bg-accent/60"
                     >
                       {isOpen ? (
@@ -295,7 +360,9 @@ export function AddSnapshotDialog({
                               title={a.selector || a.page_url}
                               className={
                                 "flex w-full items-start gap-1.5 rounded px-1.5 py-1 pl-4 text-left transition-colors " +
-                                (active ? "bg-primary/10 ring-1 ring-primary/30" : "hover:bg-accent/60")
+                                (active
+                                  ? "bg-primary/10 ring-1 ring-primary/30"
+                                  : "hover:bg-accent/60")
                               }
                             >
                               <span className="mono w-6 shrink-0 text-2xs text-faint-foreground">
@@ -325,28 +392,31 @@ export function AddSnapshotDialog({
           </div>
         </div>
 
-        {/* 右：预览 */}
-        <div className="flex min-h-0 flex-col">
+        {/* 右：固定尺寸预览台 */}
+        <div className="flex min-h-0 shrink-0 flex-col">
           <div className="flex h-8 shrink-0 items-center gap-2 border-b border-border bg-card px-2">
             <span className="text-2xs tracking-wider text-faint-foreground uppercase">预览</span>
             {selected ? (
-              <span className="mono min-w-0 flex-1 truncate text-2xs text-muted-foreground">
+              <span
+                className="mono min-w-0 flex-1 truncate text-2xs text-muted-foreground"
+                title={selected.action.page_url}
+              >
                 {selected.action.page_url || "—"}
               </span>
             ) : (
               <span className="flex-1" />
             )}
 
-            {selected && selected.action.phases.length > 0 ? (
+            {selected && phases.length > 0 ? (
               <div className="flex shrink-0 items-center gap-0.5 rounded border border-border p-0.5">
-                {selected.action.phases.map((p) => (
+                {phases.map((p) => (
                   <button
                     key={p}
                     type="button"
                     onClick={() => setPhase(p)}
                     className={
                       "rounded px-1.5 py-0.5 text-2xs transition-colors " +
-                      (phase === p
+                      (effectivePhase === p
                         ? "bg-primary/20 text-primary"
                         : "text-muted-foreground hover:text-foreground")
                     }
@@ -364,30 +434,29 @@ export function AddSnapshotDialog({
             ) : null}
           </div>
 
-          <div ref={back} className="relative min-h-0 flex-1 overflow-hidden bg-preview p-3">
-            {!selected ? (
-              <div className="grid h-full place-items-center">
+          {/* ★ 预览台尺寸恒定：加载中/空态/出错都在同一个盒子里，弹框不会
+              因为"有没有选中"而改大小（那正是之前最别扭的跳动）。 */}
+          <div className="shrink-0 p-3">
+            <div
+              className="relative grid place-items-center overflow-hidden rounded-sm bg-black/25 ring-1 ring-border-strong/40"
+              style={{ width: STAGE.w, height: STAGE.h }}
+            >
+              {!selected ? (
                 <div className="flex flex-col items-center gap-1.5 text-center">
                   <ImageOff className="h-7 w-7 text-faint-foreground/50" />
-                  <p className="text-2xs text-muted-foreground">从左栏选择一个操作以预览</p>
+                  <p className="text-2xs text-muted-foreground">从左栏展开一个 trace，再选一条操作</p>
                 </div>
-              </div>
-            ) : previewView.isLoading ? (
-              <div className="grid h-full place-items-center">
+              ) : previewView.isLoading ? (
                 <p className="flex items-center gap-1.5 text-2xs text-muted-foreground">
                   <Loader2 className="h-3 w-3 animate-spin" /> 渲染快照…
                 </p>
-              </div>
-            ) : previewView.error ? (
-              <div className="grid h-full place-items-center px-6 text-center">
-                <p className="text-2xs text-danger">
+              ) : previewView.error ? (
+                <p className="max-w-[42ch] px-6 text-center text-2xs leading-relaxed text-danger">
                   {(previewView.error as Error).message}
                 </p>
-              </div>
-            ) : (
-              <div className="grid h-full place-items-center">
+              ) : (
                 <div
-                  className="overflow-hidden rounded-sm bg-white shadow-xl ring-1 ring-border-strong/40"
+                  className="overflow-hidden bg-white shadow-xl"
                   style={{ width: vw * scale, height: vh * scale }}
                 >
                   <iframe
@@ -406,8 +475,8 @@ export function AddSnapshotDialog({
                     }}
                   />
                 </div>
-              </div>
-            )}
+              )}
+            </div>
           </div>
         </div>
       </div>
