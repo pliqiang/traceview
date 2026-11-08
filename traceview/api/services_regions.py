@@ -34,6 +34,8 @@ REGIONS_VERSION = "regions/1"
 
 #: 一块区域都是人点出来的，64 足够；再往上说明标注方式出了问题。
 MAX_REGIONS = 64
+#: 一块区域最多圈住多少个同级元素（再多说明该直接框它们的父容器）。
+MAX_MEMBERS = 32
 MAX_BOX = 20000
 
 KINDS = frozenset({"left_rail", "right_rail", "top_bar", "bottom_bar", "block", "overlay"})
@@ -88,13 +90,13 @@ def read_regions(archive_key: str) -> dict:
     return data
 
 
-def _clean_box(raw: Any, vw: int, vh: int, index: int) -> dict:
+def _clean_box(raw: Any, vw: int, vh: int, what: str) -> dict:
     if not isinstance(raw, dict):
-        raise _bad(f"regions[{index}].box 必须是对象")
-    x = _int(raw.get("x"), f"regions[{index}].box.x", minimum=0, maximum=MAX_BOX)
-    y = _int(raw.get("y"), f"regions[{index}].box.y", minimum=0, maximum=MAX_BOX)
-    w = _int(raw.get("w"), f"regions[{index}].box.w", minimum=1, maximum=MAX_BOX)
-    h = _int(raw.get("h"), f"regions[{index}].box.h", minimum=1, maximum=MAX_BOX)
+        raise _bad(f"{what} 必须是对象")
+    x = _int(raw.get("x"), f"{what}.x", minimum=0, maximum=MAX_BOX)
+    y = _int(raw.get("y"), f"{what}.y", minimum=0, maximum=MAX_BOX)
+    w = _int(raw.get("w"), f"{what}.w", minimum=1, maximum=MAX_BOX)
+    h = _int(raw.get("h"), f"{what}.h", minimum=1, maximum=MAX_BOX)
 
     # ★ 裁剪而不是报错：元素可以比视口大（比如超出屏幕的表格），浏览器视觉上
     #   就是裁掉的。拒绝会让"看起来完全正常的一次标注"失败。
@@ -106,6 +108,35 @@ def _clean_box(raw: Any, vw: int, vh: int, index: int) -> dict:
     w = min(w, vw - x)
     h = min(h, vh - y)
     return {"x": x, "y": y, "w": max(1, w), "h": max(1, h)}
+
+
+def _clean_members(raw: Any, index: int, vw: int, vh: int) -> list[dict] | None:
+    """跨同级元素的成员清单。
+
+    `None` / 空列表都表示"单元素区域"：**不写这个字段**。老归档没有 members，
+    读出来也不该凭空多一个空数组（前端契约是"可选"）。
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise _bad(f"regions[{index}].members 必须是数组")
+    if len(raw) > MAX_MEMBERS:
+        raise _bad(f"regions[{index}].members 过多（{len(raw)} > {MAX_MEMBERS}）")
+    out: list[dict] = []
+    for j, item in enumerate(raw):
+        what = f"regions[{index}].members[{j}]"
+        if not isinstance(item, dict):
+            raise _bad(f"{what} 必须是对象")
+        sel = str(item.get("sel") or "").strip()
+        if not sel:
+            raise _bad(f"{what}.sel 不能为空")
+        if len(sel) > 500:
+            raise _bad(f"{what}.sel 过长（≤500）")
+        tag = str(item.get("tag") or "").strip()
+        if len(tag) > 32:
+            raise _bad(f"{what}.tag 过长（≤32）")
+        out.append({"sel": sel, "tag": tag, "box": _clean_box(item.get("box"), vw, vh, f"{what}.box")})
+    return out or None
 
 
 def _clean_region(raw: Any, index: int, vw: int, vh: int) -> dict:
@@ -132,14 +163,18 @@ def _clean_region(raw: Any, index: int, vw: int, vh: int) -> dict:
     if len(signature) > 300:
         raise _bad(f"regions[{index}].signature 过长（≤300）")
 
-    return {
+    region = {
         "id": region_id,
         "name": name or sel or region_id,
         "kind": kind,
         "signature": signature,
         "sel": sel,
-        "box": _clean_box(raw.get("box"), vw, vh, index),
+        "box": _clean_box(raw.get("box"), vw, vh, f"regions[{index}].box"),
     }
+    members = _clean_members(raw.get("members"), index, vw, vh)
+    if members is not None:
+        region["members"] = members
+    return region
 
 
 def save_regions(archive_key: str, payload: dict) -> dict:

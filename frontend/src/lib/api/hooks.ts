@@ -322,7 +322,10 @@ export function useSaveArchiveRegions() {
   return useMutation({
     mutationFn: (v: { key: string; body: import("./types").RegionsSaveBody }) =>
       api.archiveRegionsSave(v.key, v.body),
-    onSuccess: (_data, v) => {
+    onSuccess: (data, v) => {
+      // ★ 先写缓存再失效：保存是整体替换，如果下一次标注用的是失效前的旧列表，
+      //   刚存进去的块会被当成"没传"删掉。写缓存让下一次点击立刻看到新事实。
+      qc.setQueryData(keys.archiveRegions(v.key), data);
       void qc.invalidateQueries({ queryKey: keys.archiveRegions(v.key) });
       void qc.invalidateQueries({ queryKey: keys.pageTree() });
       void qc.invalidateQueries({ queryKey: keys.archives() });

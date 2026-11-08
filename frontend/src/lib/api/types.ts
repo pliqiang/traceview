@@ -445,11 +445,23 @@ export interface RegionBox {
   h: number;
 }
 
+/** 区域内被选中的一个元素（跨同级标注时才有多个）。 */
+export interface RegionMember {
+  sel: string;
+  tag: string;
+  box: RegionBox;
+}
+
 /**
  * 一块区域。
  *
  * `signature` 是**跨快照身份**（不含坐标）：同一页面在不同快照里，坐标会变，
  * 但这个签名不变，diff 靠它配对。`id` 只在本次切分内唯一。
+ *
+ * 一块区域可以是**一个元素**，也可以是**多个同级元素**（拖框框选出来）。
+ * 后者 `sel` 是它们的共同父容器（用于判类型/定位），`members` 才是真正被框住的
+ * 元素清单，`box` 是这些元素的并集。单元素区域没有 `members` 字段 ——
+ * 老数据因此保持原样。
  */
 export interface ArchiveRegion {
   id: string;
@@ -459,6 +471,8 @@ export interface ArchiveRegion {
   /** 区域锚点元素的选择器（高亮/定位用）。 */
   sel: string;
   box: RegionBox;
+  /** 跨同级元素时：成员清单（DOM 顺序）。 */
+  members?: RegionMember[];
 }
 
 export interface ArchiveRegions {

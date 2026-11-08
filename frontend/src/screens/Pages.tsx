@@ -29,9 +29,17 @@ import type {
   PagePatternNode,
   RegionBox,
   RegionKind,
+  RegionMember,
 } from "@/lib/api/types";
 import { num } from "@/lib/format";
-import { boxOf, parentRegion, regionKind, regionSignature, stableSelector } from "@/lib/regions";
+import {
+  boxOf,
+  groupSignature,
+  regionKind,
+  regionSignature,
+  stableSelector,
+  type RegionTarget,
+} from "@/lib/regions";
 import { navigate, useRoute } from "@/lib/router";
 
 /**
@@ -77,7 +85,10 @@ export function Pages() {
     box: RegionBox;
     sel: string;
     kind: RegionKind;
-    signature: string;
+    /** 跨同级元素时：成员选择器（签名/保存用）；单块为空。 */
+    memberSels: string[];
+    /** 跨同级元素时：写进 regions.json 的成员清单。 */
+    members?: RegionMember[];
     anchor: { x: number; y: number };
     existing?: ArchiveRegion;
   } | null>(null);
@@ -139,41 +150,77 @@ export function Pages() {
     setAnnotating(false);
   };
 
-  /** 点中页面上的一个元素 → 在点击处弹框，填完才落盘。 */
+  /**
+   * 点中页面 → 在点击处弹框，填完才落盘。
+   *
+   * 目标是"一组元素"而不只是一个元素：拖框可以框住多个同级元素，这时
+   * `anchor` 是它们的共同父容器（判类型/写 sel），`members` 才是成员清单。
+   */
   const handlePick = useCallback(
-    (el: Element, opts: { up: boolean; point: { x: number; y: number } }) => {
-      const target = opts.up ? parentRegion(el) : el;
-      const box = boxOf(target);
+    (target: RegionTarget, point: { x: number; y: number }) => {
+      const box = target.box;
       if (box.w < 4 || box.h < 4) return;
-      const sel = stableSelector(target);
-      const autoKind = regionKind(target, { w: vw, h: vh });
-      const signature = regionSignature(sel, autoKind);
-      // 同一个元素已经标过 → 进编辑态（可改名/改类型/删除），不会叠出两块
+      const sel = stableSelector(target.anchor);
+      const autoKind = regionKind(target.anchor, { w: vw, h: vh });
+      const members: RegionMember[] | undefined =
+        target.members.length > 1
+          ? target.members.map((m) => ({
+              sel: stableSelector(m),
+              tag: m.tagName.toLowerCase(),
+              box: boxOf(m),
+            }))
+          : undefined;
+      const memberSels = members?.map((m) => m.sel) ?? [];
+      const signature = members
+        ? groupSignature(sel, autoKind, memberSels)
+        : regionSignature(sel, autoKind);
+      // 同一个元素/同一组成员已经标过 → 进编辑态，不会叠出两块
       const existing = saved.find((r) => r.signature === signature);
       setPending({
         box,
         sel,
         kind: existing?.kind ?? autoKind,
-        signature,
-        anchor: opts.point,
+        memberSels,
+        members,
+        anchor: point,
         existing,
       });
     },
     [vw, vh, saved],
   );
 
+  /** 点区域角标 → 用已存的数据打开编辑态（不重新取几何，避免 DOM 变了框跟着跳）。 */
+  const openRegion = useCallback(
+    (region: ArchiveRegion) => {
+      setPending({
+        box: region.box,
+        sel: region.sel,
+        kind: region.kind,
+        memberSels: region.members?.map((m) => m.sel) ?? [],
+        members: region.members,
+        anchor: { x: region.box.x * scale, y: region.box.y * scale },
+        existing: region,
+      });
+    },
+    [scale],
+  );
+
   /** 保存**这一块**：合并进已有列表后整体提交（协议是整体替换）。 */
   const commitRegion = (v: { name: string; kind: RegionKind }) => {
     if (!selected || !pending) return;
+    const isGroup = pending.memberSels.length > 1;
     const region: ArchiveRegion = {
       id: pending.existing?.id ?? `r-${Date.now().toString(36)}`,
       name: v.name,
       kind: v.kind,
       // 类型改了签名也要跟着变（签名里含 kind），否则下次命中不到这一块
-      signature: regionSignature(pending.sel, v.kind),
+      signature: isGroup
+        ? groupSignature(pending.sel, v.kind, pending.memberSels)
+        : regionSignature(pending.sel, v.kind),
       sel: pending.sel,
       box: pending.box,
     };
+    if (pending.members) region.members = pending.members;
     const merged = [
       ...saved.filter((r) => r.id !== region.id && r.signature !== region.signature),
       region,
@@ -294,7 +341,7 @@ export function Pages() {
                       ? "bg-primary/20 text-primary"
                       : "text-faint-foreground hover:bg-accent hover:text-foreground")
                   }
-                  title="进入标注状态：hover 出红框，点击标注一块（Shift+点击取外层容器）"
+                  title="进入标注状态：hover 出红框，点击标注一块；拖框可把多个同级元素标成一块（Shift+点击取外层容器）"
                 >
                   <PencilRuler className="h-3 w-3" />
                   {annotating ? "退出标注" : "标注"}
@@ -355,12 +402,14 @@ export function Pages() {
                     regions={saved}
                     annotating={annotating}
                     onPick={handlePick}
+                    onRegionClick={openRegion}
                   />
                   {pending ? (
                     <RegionPopover
                       box={pending.box}
                       sel={pending.sel}
                       kind={pending.kind}
+                      members={pending.members?.length}
                       anchor={pending.anchor}
                       bounds={{ w: vw * scale, h: vh * scale }}
                       existing={pending.existing}
@@ -376,41 +425,49 @@ export function Pages() {
                 </div>
               </div>
 
+              {/* 状态栏高度固定：标注提示复用这一行而不是再插一行 ——
+                  多一行会把预览区压矮 12px，页面在"点标注"的瞬间整屏上移，
+                  正要点的元素就跑了。 */}
               <div className="flex h-7 shrink-0 items-center gap-3 border-t border-border bg-card px-3 text-2xs text-faint-foreground">
-                <span className="mono" title={selected.manifest.source_trace_key}>
-                  源{" "}
-                  {selected.manifest.source_original_name ||
-                    selected.manifest.source_trace_key.slice(0, 12)}
-                </span>
-                <span>
-                  {selected.manifest.resource_count}/{selected.manifest.resource_total} 资源
-                </span>
-                <span>
-                  {vw}×{vh} · {Math.round(scale * 100)}%
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setZoom(zoom === "1" ? "fit" : "1")}
-                  className="shrink-0 rounded px-1 text-2xs text-faint-foreground transition-colors hover:bg-accent hover:text-foreground"
-                  title={zoom === "1" ? "缩回整页" : "1:1 显示（标注时更点得准，可滚动）"}
-                >
-                  {zoom === "1" ? "适应" : "1:1"}
-                </button>
-                <span className="mono">{selected.manifest.archive_key}</span>
-                <span className="flex-1" />
-                <span>渲染器 {selected.manifest.render_version}</span>
-                <span>{selected.manifest.created_at}</span>
+                {annotating ? (
+                  <>
+                    <PencilRuler className="h-3 w-3 shrink-0 text-primary" />
+                    <span className="min-w-0 flex-1 truncate text-primary">
+                      标注中：hover 看红框 · 点击标注一块 · 拖框框选多个同级元素 ·
+                      Shift+点击取外层容器 · 弹框可拖动
+                    </span>
+                    <span className="shrink-0 text-primary">
+                      {pending ? "填写中…" : `${saved.length} 块已保存`}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span className="mono" title={selected.manifest.source_trace_key}>
+                      源{" "}
+                      {selected.manifest.source_original_name ||
+                        selected.manifest.source_trace_key.slice(0, 12)}
+                    </span>
+                    <span>
+                      {selected.manifest.resource_count}/{selected.manifest.resource_total} 资源
+                    </span>
+                    <span>
+                      {vw}×{vh} · {Math.round(scale * 100)}%
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setZoom(zoom === "1" ? "fit" : "1")}
+                      className="shrink-0 rounded px-1 text-2xs text-faint-foreground transition-colors hover:bg-accent hover:text-foreground"
+                      title={zoom === "1" ? "缩回整页" : "1:1 显示（标注时更点得准，可滚动）"}
+                    >
+                      {zoom === "1" ? "适应" : "1:1"}
+                    </button>
+                    <span className="mono">{selected.manifest.archive_key}</span>
+                    <span className="flex-1" />
+                    <span>渲染器 {selected.manifest.render_version}</span>
+                    <span>{selected.manifest.created_at}</span>
+                  </>
+                )}
               </div>
-
-              {annotating ? (
-                <div className="flex shrink-0 items-center gap-2 border-t border-primary/30 bg-primary/10 px-3 py-1 text-2xs text-primary">
-                  <PencilRuler className="h-3 w-3" />
-                  标注中：hover 看红框，点左键在点击处弹框填写 → 保存这一块 / 取消。
-                  按住 Shift 点击取外层容器。
-                  <span className="flex-1" />
-                  {pending ? "填写中…" : `${saved.length} 块已保存`}
-                </div>
-              ) : null}
             </>
           ) : (
             <div className="grid min-h-0 flex-1 place-items-center px-8">

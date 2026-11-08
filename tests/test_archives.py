@@ -564,3 +564,65 @@ def test_regions_reject_bad_payloads(client, imported):
 def test_regions_of_unknown_archive(client):
     assert client.get("/api/archives/nosuchkey/regions").status_code == 404
     assert client.put("/api/archives/nosuchkey/regions", json=_regions_body()).status_code == 404
+
+
+def test_regions_keep_member_list(client, imported):
+    """跨同级元素的区域：members 原样存回，单块不凭空多一个空数组。"""
+    trace_id, _ = imported
+    key = _archive(client, trace_id, action_key="call@1")["archive_key"]
+
+    body = _regions_body()
+    body["regions"][0]["members"] = [
+        {"sel": "li.a", "tag": "li", "box": {"x": 0, "y": 0, "w": 100, "h": 24}},
+        {"sel": "li.b", "tag": "li", "box": {"x": 0, "y": 24, "w": 100, "h": 24}},
+    ]
+    body["regions"][0]["signature"] = "div.body-left|left_rail|g2:deadbeef"
+
+    saved = client.put(f"/api/archives/{key}/regions", json=body)
+    assert saved.status_code == 200, saved.text
+    first = saved.json()["regions"][0]
+    assert [m["sel"] for m in first["members"]] == ["li.a", "li.b"]
+    assert first["members"][1]["box"] == {"x": 0, "y": 24, "w": 100, "h": 24}
+    # 单元素区域不带 members（老归档的形态）
+    assert "members" not in saved.json()["regions"][1]
+
+    # 落盘后读回来仍是同一份
+    again = client.get(f"/api/archives/{key}/regions").json()
+    assert again["regions"][0]["members"] == first["members"]
+
+
+def test_regions_member_box_is_clamped(client, imported):
+    """成员框同样只裁剪、不拒绝（成员可能超出视口）。"""
+    trace_id, _ = imported
+    key = _archive(client, trace_id, action_key="call@1")["archive_key"]
+
+    body = _regions_body()
+    body["regions"][0]["members"] = [
+        {"sel": "li.a", "tag": "li", "box": {"x": 790, "y": 590, "w": 100, "h": 100}},
+    ]
+    saved = client.put(f"/api/archives/{key}/regions", json=body)
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["regions"][0]["members"][0]["box"] == {"x": 790, "y": 590, "w": 10, "h": 10}
+
+
+def test_regions_reject_bad_members(client, imported):
+    trace_id, _ = imported
+    key = _archive(client, trace_id, action_key="call@1")["archive_key"]
+
+    body = _regions_body()
+    body["regions"][0]["members"] = [{"sel": "", "tag": "li", "box": {"x": 0, "y": 0, "w": 1, "h": 1}}]
+    assert client.put(f"/api/archives/{key}/regions", json=body).status_code == 422
+
+    body = _regions_body()
+    body["regions"][0]["members"] = [
+        {"sel": f"li:nth-of-type({i})", "tag": "li", "box": {"x": 0, "y": 0, "w": 10, "h": 10}}
+        for i in range(33)
+    ]
+    assert client.put(f"/api/archives/{key}/regions", json=body).status_code == 422
+
+    body = _regions_body()
+    body["regions"][0]["members"] = "not-a-list"
+    assert client.put(f"/api/archives/{key}/regions", json=body).status_code == 422
+
+    # 全部拒绝，没留下半份数据
+    assert client.get(f"/api/archives/{key}/regions").json()["regions"] == []

@@ -107,6 +107,141 @@ export function regionSignature(sel: string, kind: RegionKind): string {
   return `${sel}|${kind}`;
 }
 
+/** 32-bit FNV-1a。只用来给"成员集合"做定长摘要，不做安全用途。 */
+function fnv1a(input: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, "0");
+}
+
+/**
+ * 多元素区域的跨快照身份。
+ *
+ * 单元素区域仍然是 `sel|kind`（历史数据不动）。跨同级元素时必须把成员集合也
+ * 编进签名 —— 否则"同一容器下选了不同子集"会被当成同一块，保存时互相覆盖。
+ *
+ * 成员多了原样拼会超过后端的 300 字符上限，超了就退化成"容器 + 个数"：
+ * 这种退化会让两个不同子集碰撞，但至少永远能存下去（前端会明确显示块数）。
+ */
+export function groupSignature(sel: string, kind: RegionKind, memberSels: string[]): string {
+  const full = `${sel}|${kind}|g${memberSels.length}:${fnv1a(memberSels.join("\n"))}`;
+  return full.length <= 300 ? full : `${sel}|${kind}|g${memberSels.length}`;
+}
+
+/**
+ * 一次标注选中的目标。
+ *
+ * 单块：`anchor === members[0]`。跨同级元素：`anchor` 是共同父容器
+ * （类型判定和 `sel` 都用它），`members` 是被框住的那些元素。
+ */
+export interface RegionTarget {
+  anchor: Element;
+  members: Element[];
+  box: RegionBox;
+}
+
+/** 单个元素 → 目标。 */
+export function targetOfElement(el: Element): RegionTarget {
+  return { anchor: el, members: [el], box: boxOf(el) };
+}
+
+function unionBox(els: Element[]): RegionBox {
+  let x1 = Infinity;
+  let y1 = Infinity;
+  let x2 = -Infinity;
+  let y2 = -Infinity;
+  for (const el of els) {
+    const r = el.getBoundingClientRect();
+    x1 = Math.min(x1, r.left);
+    y1 = Math.min(y1, r.top);
+    x2 = Math.max(x2, r.right);
+    y2 = Math.max(y2, r.bottom);
+  }
+  return {
+    x: Math.round(x1),
+    y: Math.round(y1),
+    w: Math.round(x2 - x1),
+    h: Math.round(y2 - y1),
+  };
+}
+
+const SKIP_TAGS = new Set(["script", "style", "link", "meta", "title", "noscript", "head"]);
+
+/**
+ * 拖框框选 → 一组元素（跨同级元素标注）。
+ *
+ * 判据是"**整体被框住的最外层元素**"：一个元素覆盖率 ≥ 75% 才算被选中（框边
+ * 很难像素级贴合，32px 高的工具条差 2px 就丢掉整排按钮，那太苛刻），而
+ * 只要它的某个祖先也整体被框住，就只算那个祖先（否则框住一个按钮会同时选中
+ * 它里面的 span / svg / 文字节点，member 清单全是噪音）。
+ *
+ * 由此得到三种结果：
+ *
+ * - 1 个：普通单块（框住整个列表容器 = 标这一整块）；
+ * - 2 个以上：取它们的共同父容器当锚点，成员就是这些元素 —— 这正是
+ *   "把顶部这几个按钮标成一块 / 把左栏这几项标成一块"；
+ * - 超过 32 个：退化成"父容器本身一块"（协议上限，也不该有 32 个小块）。
+ *
+ * 只在 `pointerup` 时算一次（一次 `getBoundingClientRect` 全扫），不做实时预览：
+ * 归档页的 DOM 可能上千个节点，逐帧算会把拖框拖成幻灯片。
+ */
+export function groupInRect(doc: Document, rect: RegionBox): RegionTarget | null {
+  const body = doc.body;
+  if (!body || rect.w < 6 || rect.h < 6) return null;
+
+  const m = { left: rect.x, top: rect.y, right: rect.x + rect.w, bottom: rect.y + rect.h };
+  const inside: Element[] = [];
+
+  for (const el of Array.from(body.querySelectorAll("*"))) {
+    const tag = el.tagName.toLowerCase();
+    if (SKIP_TAGS.has(tag)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 4 || r.height < 4) continue;
+    const iw = Math.min(m.right, r.right) - Math.max(m.left, r.left);
+    const ih = Math.min(m.bottom, r.bottom) - Math.max(m.top, r.top);
+    if (iw <= 0 || ih <= 0) continue;
+    const covered = (iw * ih) / (r.width * r.height);
+    if (covered >= 0.75) inside.push(el);
+  }
+  if (inside.length === 0) return null;
+
+  const picked = new Set(inside);
+  const hits = inside.filter((el) => {
+    let p = el.parentElement;
+    while (p && p !== body && p !== doc.documentElement) {
+      if (picked.has(p)) return false;
+      p = p.parentElement;
+    }
+    return true;
+  });
+  if (hits.length === 0) return null;
+  const firstHit = hits[0];
+  if (!firstHit) return null;
+  if (hits.length === 1) return targetOfElement(firstHit);
+
+  let lca: Element | null = firstHit.parentElement;
+  while (lca && !hits.every((h) => lca!.contains(h))) lca = lca.parentElement;
+  if (!lca || lca === body || lca === doc.documentElement) {
+    // 兜底：拿面积最大的那个，至少给出一块合法的框
+    const biggest = hits.reduce((a, b) =>
+      a.getBoundingClientRect().width * a.getBoundingClientRect().height >=
+      b.getBoundingClientRect().width * b.getBoundingClientRect().height
+        ? a
+        : b,
+    firstHit,
+    );
+    return targetOfElement(biggest);
+  }
+  if (hits.length > 32) return targetOfElement(lca);
+
+  const box = unionBox(hits);
+  if (box.w < 4 || box.h < 4) return null;
+  return { anchor: lca, members: hits, box };
+}
+
 /** 区域内文本摘要（列表里给人看的，最多 60 字）。 */
 export function textOf(el: Element, limit = 60): string {
   const raw = (el as HTMLElement).innerText ?? el.textContent ?? "";

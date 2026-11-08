@@ -132,6 +132,14 @@ class RegionBoxBody(BaseModel):
     h: int = Field(ge=1, le=20_000)
 
 
+class RegionMemberBody(BaseModel):
+    """跨同级元素标注时的一个成员元素。"""
+
+    sel: str = Field(default="", max_length=500)
+    tag: str = Field(default="", max_length=32)
+    box: RegionBoxBody
+
+
 class RegionBody(BaseModel):
     id: str = Field(default="", max_length=32, description="本次切分内唯一")
     name: str = Field(default="", max_length=80, description="显示名，留空用 selector")
@@ -142,6 +150,11 @@ class RegionBody(BaseModel):
     signature: str = Field(default="", max_length=300, description="跨快照身份，不含坐标")
     sel: str = Field(default="", max_length=500, description="区域锚点元素的选择器")
     box: RegionBoxBody
+    members: list[RegionMemberBody] | None = Field(
+        default=None,
+        max_length=32,
+        description="跨同级元素时的成员清单；单元素区域不传（老数据也没有这个字段）",
+    )
 
 
 class RegionsBody(BaseModel):
