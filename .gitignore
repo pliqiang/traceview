@@ -1,0 +1,23 @@
+# rebuild 运行数据（DB + 原始 zip + 帧 jsonl）—— 81MB，且是**用户真实数据**
+traceview_data/
+__pycache__/
+*.pyc
+_*.log
+_*.err
+
+# 前端依赖与构建产物（node_modules ≈144MB，dist 每个构建都变）
+frontend/node_modules/
+frontend/dist/
+frontend/_*.mjs
+frontend/_*.log
+
+# 测试缓存
+.pytest_cache/
+
+# 扩展端到端验收用的 Chrome 持久化 profile（体积大、可重建）
+_ext_profile/
+_ext_probe*/
+
+# 编辑器/系统噪声
+.DS_Store
+Thumbs.db

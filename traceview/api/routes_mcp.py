@@ -1,0 +1,775 @@
+"""MCP 工具面（``/mcp/ai``）—— 还没接 MCP 协议，先把手搓 HTTP 契约定下来。
+
+为什么要这一层：MCP 客户端真正需要的是**工具清单 + 工具调用**两件事
+（``tools/list`` 与 ``tools/call``）。这里就用两个最朴素的 HTTP 动作把它们
+表达出来::
+
+    GET  /mcp/ai   → 工具清单（含 JSON Schema）
+    POST /mcp/ai   → {"tool": "...", "arguments": {...}} → {"ok": true, "result": ...}
+
+好处是 MCP 侧落地时只是个**转发适配器**（MCP tools/list → GET，
+tools/call → POST），不用再实现一遍业务；而现阶段没有 MCP 客户端也能用
+curl/HTTP 直接验证，不会出现"接上 MCP 才发现契约不对"。
+
+六个工具的分工不是"数据不同"，是**问题不同**：
+
+- ``list_steps``：这个 trace 有哪些步骤、每步点了什么 → 决定看哪一步
+- ``get_view``：那一刻页面上有哪些可操作元素、locator 是什么 → 决定操作谁
+- ``get_step_context``：这一步前后变了什么、有没有报错 → 解释/排障
+- ``get_screenshot``：当时那一屏长什么样 → 版式/遮挡/弹窗层级
+- ``list_network_requests``：这份 trace 调了哪些接口、哪个慢哪个报错 → 接口层排障
+- ``get_network_request``：某一条请求的头 / 参数 / 正文 → 接口层对账
+- ``trace_upload``：把一份 trace.zip 交给服务解析 → **入口**
+
+★ 档位归属**不在这里写**：它是数据库里的数据（``store/mcp_registry``）。
+这个文件只声明"有哪些工具、怎么调"，外加一个 ``tier`` 字段的**只读投影**
+（由 ``api/mcp/tiers.py`` 在运行时注入），保证 MCP 门面与配置页同源。
+
+刻意**不**把 ``/actions`` / ``/view`` / ``/context`` 原样搬到 MCP：
+它们的响应是给人/前端看的（端点返回 25KB，其中大段是重复的 ``trace_id``、
+``call_id``、``noise=false``、``error=null``）。工具响应直接计入 AI 上下文的
+token，所以这里做的是"同一份数据的最小表述"，字段名保持一致以免出现第二套
+词汇表。
+"""
+from __future__ import annotations
+
+import base64
+from typing import Any, Callable
+from urllib.parse import quote
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
+
+from traceview import __version__
+from traceview.api import serializers, services
+from traceview.model import NotFound
+from traceview.store import index_db
+
+router = APIRouter(prefix="/mcp/ai", tags=["mcp"])
+
+
+class ToolCall(BaseModel):
+    """一次工具调用。
+
+    ``arguments`` 用 ``dict`` 而不是 union 模型：工具参数各不相同，
+    为每个工具建一个 Pydantic 模型会让"加一个可选参数"变成改三处
+    （schema 常量 / 模型 / 读取代码），而这里参数本来就少。
+    参数校验在 ``_arg_*`` 里做，出错返回 422 并指明是哪个参数。
+    """
+
+    tool: str = Field(min_length=1, description="工具名，取自 GET /mcp/ai")
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# 参数读取（唯一校验入口）
+# ---------------------------------------------------------------------------
+
+
+def _bad(name: str, expect: str) -> HTTPException:
+    return HTTPException(
+        status_code=422,
+        detail={"error": "bad_arguments", "argument": name, "expect": expect},
+    )
+
+
+def _req_int(args: dict, name: str) -> int:
+    value = args.get(name)
+    if value is None:
+        raise _bad(name, "integer（必填）")
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise _bad(name, "integer") from None
+
+
+def _opt_int(args: dict, name: str, default: int) -> int:
+    value = args.get(name)
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise _bad(name, "integer") from None
+
+
+def _opt_str(args: dict, name: str, default: str = "") -> str:
+    value = args.get(name)
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise _bad(name, "string")
+    return value
+
+
+def _opt_bool(args: dict, name: str, default: bool) -> bool:
+    value = args.get(name)
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise _bad(name, "boolean")
+    return value
+
+
+def _enum(args: dict, name: str, allowed: tuple[str, ...], default: str) -> str:
+    value = _opt_str(args, name, default)
+    if value not in allowed:
+        raise _bad(name, " | ".join(allowed))
+    return value
+
+
+# ---------------------------------------------------------------------------
+# 工具 1：list_steps
+# ---------------------------------------------------------------------------
+
+
+def _list_steps(args: dict) -> dict:
+    trace_id = _req_int(args, "trace_id")
+    include_noise = _opt_bool(args, "include_noise", False)
+
+    trace = index_db.get_trace(trace_id)
+    rows = index_db.list_actions(trace_id, include_noise=include_noise)
+    steps = [_step_brief(row) for row in rows]
+    return {
+        "trace_id": trace_id,
+        "trace_key": trace["trace_key"],
+        "total": len(steps),
+        "steps": steps,
+    }
+
+
+def _step_brief(row: dict) -> dict:
+    """一步的最小表述。
+
+    省掉四个字段，每一个都是**恒等或空**的：``trace_id``（外层已给）、
+    ``call_id``（== ``action_key``）、``noise``（默认已过滤，恒 false）、
+    ``start_ms`` / ``end_ms``（相对时钟，跨进程无意义；保留 ``duration_ms``）。
+    空串 / None 的键一律不输出——一个 ``"error": null`` 在 42 步里就是
+    42 × 16 字节的纯噪声。
+
+    ★ ``press`` 的按键名以 ``key`` 输出（解析层存在 ``input_value`` 列里）。
+    不区分就会让 AI 把 "按 Enter" 读成 "输入了 Enter"。
+    """
+    out: dict = {"seq_no": row.get("seq_no"), "action_key": row.get("action_key")}
+    for key in ("class", "method", "title", "selector", "page_url"):
+        value = row.get(key)
+        if value:
+            out[key] = value
+    is_press = str(row.get("method") or "") == "press"
+    value = row.get("input_value")
+    if value:
+        out["key" if is_press else "input_value"] = value
+    if row.get("point_x") is not None:
+        out["point"] = [row.get("point_x"), row.get("point_y")]
+    if row.get("duration_ms") is not None:
+        out["duration_ms"] = row["duration_ms"]
+    if row.get("error"):
+        out["error"] = row["error"]
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 工具 2：get_view
+# ---------------------------------------------------------------------------
+
+
+def _get_view(args: dict) -> dict:
+    trace_id = _req_int(args, "trace_id")
+    action_key = _opt_str(args, "action_key")
+    phase = _enum(args, "phase", ("before", "after", "input"), "after")
+    mode = _enum(args, "mode", ("lite", "full", "interactive"), "lite")
+    include_children = _opt_bool(args, "include_children", True)
+    frame_id = _opt_str(args, "frame_id")
+    seq = _opt_int(args, "seq", -1)
+
+    index_db.get_trace(trace_id)
+    frames = index_db.list_frames(trace_id)
+    action = index_db.get_action(trace_id, action_key) if action_key else None
+    if action_key and action is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": "not_found", "detail": f"action {action_key} 不存在"},
+        )
+
+    ref = services.resolve_ref(trace_id, frames, frame_id, seq, action, phase)
+    view = services.build_view(
+        trace_id=trace_id,
+        ref=ref,
+        frames=frames,
+        action=action,
+        mode=mode,
+        include_children=include_children,
+    )
+    return serializers.view_to_dict(view)
+
+
+# ---------------------------------------------------------------------------
+# 工具 3：get_step_context
+# ---------------------------------------------------------------------------
+
+
+def _get_step_context(args: dict) -> dict:
+    trace_id = _req_int(args, "trace_id")
+    action_key = _opt_str(args, "action_key")
+    if not action_key:
+        raise _bad("action_key", "string（必填，取自 list_steps）")
+    include_views = _opt_bool(args, "include_views", False)
+    mode = _enum(args, "mode", ("lite", "full", "interactive"), "lite")
+    limit = _opt_int(args, "limit", 20)
+
+    index_db.get_trace(trace_id)
+    action = index_db.get_action(trace_id, action_key)
+    if action is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": "not_found", "detail": f"action {action_key} 不存在"},
+        )
+    frames = index_db.list_frames(trace_id)
+    payload = services.step_context(
+        trace_id,
+        action,
+        frames,
+        include_views=include_views,
+        mode=mode,
+        limit=max(0, min(limit, 200)),
+    )
+    # HTTP 的 /context 保持原始 200 条日志（人排查要完整时间线）；
+    # 工具响应里合并同内容，见 _logs_brief 的实测数据。
+    payload["logs"] = _logs_brief(payload.get("logs") or [])
+    return payload
+
+
+_LOG_MESSAGE_MAX = 400
+_LOG_DETAIL_MAX = 200
+
+
+def _logs_brief(rows: list[dict]) -> list[dict]:
+    """合并"同一句话重复 N 遍"的日志，并丢掉恒定字段。
+
+    ★ 实测依据：``call@111``（一次 dblclick）挂了 **200 条** log，去重后只有
+    **8 条不同内容**——Playwright 的可操作性重试循环把同样 8 句打印了 25 遍。
+    原样返回 40KB，合并后约 1KB，而信息量**一点没少**（重复次数反而显式了）。
+
+    同时丢掉 ``trace_id`` / ``call_id`` / ``kind`` / ``seq``：这四项在整个
+    响应里恒等（已经按 action 和 kind='log' 查过了），实测占日志体积 33%。
+
+    ``time`` 保留**首次**出现时间；``times`` 是出现次数。顺序按首次出现排，
+    这样"先等待、后成功"的先后关系还在。
+    """
+    out: list[dict] = []
+    index: dict[tuple[str, str], dict] = {}
+    for row in rows:
+        message = str(row.get("message") or "")[:_LOG_MESSAGE_MAX]
+        key = (str(row.get("level") or ""), message)
+        seen = index.get(key)
+        if seen is not None:
+            seen["times"] += 1
+            continue
+        item: dict = {"time": row.get("time"), "message": message, "times": 1}
+        level = row.get("level")
+        if level:
+            item["level"] = level
+        detail = row.get("detail")
+        if detail:
+            item["detail"] = str(detail)[:_LOG_DETAIL_MAX]
+        index[key] = item
+        out.append(item)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 工具 5：list_network_requests（清单 + 汇总）
+# ---------------------------------------------------------------------------
+
+#: 列表里每条请求保留的字段。
+#:
+#: 砍掉 ``host`` / ``mime`` / ``start_ms`` / ``has_body`` / ``is_api``：
+#: 前两个在同一个站点内高度重复（``route`` 才是聚合维度），``start_ms`` 是
+#: 单调时钟（跨进程无意义，``rel_ms`` 已经表达了先后），后两个都能由
+#: ``resource_type`` 与 ``status`` 推出。
+_NETWORK_BRIEF_KEYS = (
+    "seq_no", "method", "url", "route", "status",
+    "resource_type", "duration_ms", "size", "rel_ms",
+)
+
+#: MCP 侧响应体上限。给 AI 看正文是为了读字段，不是为了把整段 HTML 塞进上下文。
+_MCP_BODY_LIMIT = 8 * 1024
+#: 调用方可以要更多，但封顶 —— 一份 256KB 正文足够挤爆上下文。
+_MCP_BODY_LIMIT_MAX = 256 * 1024
+
+
+def _network_brief(item: dict) -> dict:
+    out = {k: item[k] for k in _NETWORK_BRIEF_KEYS if item.get(k) is not None}
+    if item.get("failure"):
+        out["failure"] = item["failure"]
+    return out
+
+
+def _list_network_requests(args: dict) -> dict:
+    trace_id = _req_int(args, "trace_id")
+    q = _opt_str(args, "q")
+    resource_type = _opt_str(args, "resource_type")
+    api_only = _opt_bool(args, "api_only", False)
+    only_errors = _opt_bool(args, "only_errors", False)
+    limit = _opt_int(args, "limit", 40)
+
+    index_db.get_trace(trace_id)
+    payload = services.network_list(
+        trace_id,
+        q=q,
+        resource_type=resource_type,
+        only_api=api_only,
+        only_errors=only_errors,
+        limit=0,
+    )
+    items = payload["items"]
+    keep = max(0, limit)
+    return {
+        "trace_id": trace_id,
+        "total": payload["total"],
+        "matched": payload["matched"],
+        "summary": payload["summary"],
+        "returned": min(len(items), keep),
+        "items": [_network_brief(i) for i in items[:keep]],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 工具 6：get_network_request（单条完整信息）
+# ---------------------------------------------------------------------------
+
+
+def _get_network_request(args: dict) -> dict:
+    """一条请求的全部信息：头、query、cookie、请求体、响应体、失败原因。
+
+    ``seq_no`` 取自 ``list_network_requests`` 的 ``items[].seq_no``。
+    """
+    trace_id = _req_int(args, "trace_id")
+    seq_no = _req_int(args, "seq_no")
+    body_limit = min(max(0, _opt_int(args, "body_limit", _MCP_BODY_LIMIT)), _MCP_BODY_LIMIT_MAX)
+
+    index_db.get_trace(trace_id)
+    detail = services.network_detail(trace_id, seq_no, body_limit=body_limit or None)
+    return {"found": True, "request": detail}
+
+
+def _get_screenshot(args: dict) -> dict:
+    trace_id = _req_int(args, "trace_id")
+    action_key = _opt_str(args, "action_key")
+    phase = _enum(args, "phase", ("before", "after"), "after")
+    inline = _opt_bool(args, "inline", False)
+
+    index_db.get_trace(trace_id)
+    action = index_db.get_action(trace_id, action_key) if action_key else None
+    if action_key and action is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": "not_found", "detail": f"action {action_key} 不存在"},
+        )
+
+    try:
+        shot = services.screenshot(trace_id, action, phase)
+    except NotFound as exc:
+        # 没有录屏不是"出错"，是这个 trace 的属性 —— 返回结构化结果而不是异常
+        return {"found": False, "reason": "no_screencast", "detail": str(exc)}
+
+    query = f"phase={phase}"
+    if action_key:
+        query += f"&action_key={quote(action_key, safe='')}"
+    out: dict = {
+        "found": True,
+        "url": f"/api/traces/{trace_id}/screenshot?{query}",
+        "mime": shot["mime"],
+        "width": shot["width"],
+        "height": shot["height"],
+        "bytes": len(shot["data"]),
+        "ts_ms": shot["ts"],
+        "delta_ms": shot["delta_ms"],
+        "total_frames": shot["total_frames"],
+    }
+    if inline:
+        out["base64"] = base64.b64encode(shot["data"]).decode("ascii")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 工具 7：trace_upload（把 zip 交给服务解析）
+# ---------------------------------------------------------------------------
+
+
+def _trace_upload(args: dict) -> dict:
+    """把一份 trace.zip 交给服务解析，返回可用的 ``trace_id``。
+
+    ★ 为什么 MCP 需要这个工具：所有其它工具的第一个参数都是 ``trace_id``，
+    但 AI 客户端拿不到这个 id 的途径——它既不能上传也不能列 trace。
+    缺了这一个，整个工具面在"新 trace"上就断了。
+
+    两种来源（二选一，都不给就报错）::
+
+        {"url": "http://ci/.../trace.zip"}   远端下载
+        {"path": "/data/traces/t.zip"}       服务器本地（需 TRACEVIEW_IMPORT_ROOT）
+
+    刻意**不支持 base64 内联**：一份 9MB 的 trace 变成 12MB 文本塞进
+    JSON-RPC，会先撞上传输层与上下文窗口，而不是撞上磁盘。真要内联，
+    走 HTTP 的 multipart 端点。
+    """
+    url = _opt_str(args, "url")
+    path = _opt_str(args, "path")
+    original_name = _opt_str(args, "original_name")
+
+    if bool(url) == bool(path):
+        raise _bad("url/path", "二者必填其一（url 或 path）")
+
+    from traceview.api import services_import
+
+    if url:
+        trace = services_import.ingest_url(url, original_name or None)
+    else:
+        from pathlib import Path
+
+        trace = services_import.ingest_file(Path(path), original_name or None)
+
+    return {
+        "trace_id": trace["trace_id"],
+        "trace_key": trace["trace_key"],
+        "status": trace["status"],
+        "action_count": trace["action_count"],
+        "snapshot_count": trace["snapshot_count"],
+        "next": f"用 trace_id={trace['trace_id']} 调 list_steps",
+    }
+
+
+# ---------------------------------------------------------------------------
+# 工具清单
+# ---------------------------------------------------------------------------
+
+_SCHEMA_LIST_STEPS = {
+    "type": "object",
+    "properties": {
+        "trace_id": {"type": "integer", "description": "trace 数字 ID"},
+        "include_noise": {
+            "type": "boolean",
+            "default": False,
+            "description": "是否包含框架噪声动作（waitForFunction / route 等，实测占 50%）",
+        },
+    },
+    "required": ["trace_id"],
+}
+
+_SCHEMA_GET_VIEW = {
+    "type": "object",
+    "properties": {
+        "trace_id": {"type": "integer", "description": "trace 数字 ID"},
+        "action_key": {
+            "type": "string",
+            "description": "步骤标识（如 call@85），取自 list_steps。与 frame_id+seq 二选一",
+        },
+        "phase": {
+            "type": "string",
+            "enum": ["before", "after", "input"],
+            "default": "after",
+            "description": "操作前 / 操作后那一帧。定位点击目标时两者都可能命中，after 更常见",
+        },
+        "mode": {
+            "type": "string",
+            "enum": ["lite", "full", "interactive"],
+            "default": "lite",
+            "description": "lite 只给 i/tag/depth/sel/text（推荐）；full 额外给祖先链与全部属性",
+        },
+        "include_children": {
+            "type": "boolean",
+            "default": True,
+            "description": "是否把 iframe 里的元素合并进来（关掉会看不到内嵌页面的元素）",
+        },
+        "frame_id": {"type": "string", "description": "直接指定帧（配合 seq 使用）"},
+        "seq": {"type": "integer", "default": -1, "description": "该帧内的快照序号（配合 frame_id 使用）"},
+    },
+    "required": ["trace_id"],
+}
+
+_SCHEMA_STEP_CONTEXT = {
+    "type": "object",
+    "properties": {
+        "trace_id": {"type": "integer", "description": "trace 数字 ID"},
+        "action_key": {"type": "string", "description": "步骤标识，取自 list_steps"},
+        "include_views": {
+            "type": "boolean",
+            "default": False,
+            "description": "是否附带 before/after 两份完整视图（每份可达 89KB，通常不需要）",
+        },
+        "mode": {
+            "type": "string",
+            "enum": ["lite", "full", "interactive"],
+            "default": "lite",
+            "description": "仅在 include_views=true 时影响视图详略",
+        },
+        "limit": {"type": "integer", "default": 20, "description": "差异每类最多返回条数"},
+    },
+    "required": ["trace_id", "action_key"],
+}
+
+_SCHEMA_SCREENSHOT = {
+    "type": "object",
+    "properties": {
+        "trace_id": {"type": "integer", "description": "trace 数字 ID"},
+        "action_key": {
+            "type": "string",
+            "description": "步骤标识，取自 list_steps。留空则取最近一帧",
+        },
+        "phase": {
+            "type": "string",
+            "enum": ["before", "after"],
+            "default": "after",
+            "description": "after 取操作完成后最近的一帧；before 只取不晚于操作开始时刻的帧",
+        },
+        "inline": {
+            "type": "boolean",
+            "default": False,
+            "description": "把图片 base64 内联进响应（MCP 的图片内容需要）。24KB 图约 33KB 文本",
+        },
+    },
+    "required": ["trace_id"],
+}
+
+_SCHEMA_LIST_NETWORK = {
+    "type": "object",
+    "properties": {
+        "trace_id": {"type": "integer", "description": "trace 数字 ID"},
+        "q": {"type": "string", "description": "在 url / 路由 / 方法 / 类型里做子串过滤，如 /v2/user"},
+        "resource_type": {
+            "type": "string",
+            "enum": ["xhr", "fetch", "document", "script", "stylesheet", "image", "font", "other"],
+            "description": "按资源类型过滤；排查接口时通常用 api_only 代替",
+        },
+        "api_only": {
+            "type": "boolean",
+            "default": False,
+            "description": "只要 xhr + fetch（真正的接口调用，排除 js/css/图片）",
+        },
+        "only_errors": {
+            "type": "boolean",
+            "default": False,
+            "description": "只要 4xx/5xx 或网络失败的请求",
+        },
+        "limit": {"type": "integer", "default": 40, "description": "清单最多返回多少条"},
+    },
+    "required": ["trace_id"],
+}
+
+_SCHEMA_NETWORK_REQUEST = {
+    "type": "object",
+    "properties": {
+        "trace_id": {"type": "integer", "description": "trace 数字 ID"},
+        "seq_no": {
+            "type": "integer",
+            "description": "请求序号，取自 list_network_requests 的 items[].seq_no（从 1 开始）",
+        },
+        "body_limit": {
+            "type": "integer",
+            "default": _MCP_BODY_LIMIT,
+            "description": (
+                "响应体最多返回多少字节（默认 8KB，上限 256KB）。"
+                "只要状态码和头时可以传 0"
+            ),
+        },
+    },
+    "required": ["trace_id", "seq_no"],
+}
+
+_SCHEMA_TRACE_UPLOAD = {
+    "type": "object",
+    "properties": {
+        "url": {"type": "string", "description": "远端 trace.zip 的 http/https 地址"},
+        "path": {
+            "type": "string",
+            "description": "服务器本地 zip 路径（必须位于 TRACEVIEW_IMPORT_ROOT 内）",
+        },
+        "original_name": {
+            "type": "string",
+            "description": "trace 列表里显示的名字，留空则用 URL 末段或文件名",
+        },
+    },
+    "required": [],
+}
+
+_SPECS: list[dict] = [
+    {
+        "name": "list_steps",
+        "title": "列出操作步骤",
+        "fn": _list_steps,
+        "description": (
+            "列出 trace 里每一步用户操作（click/fill/navigate…）。这是定位任务的入口："
+            "先用它确定要看哪一步，再拿 action_key 调 get_view 拿到那一步的完整页面元素"
+            "与目标定位。默认过滤框架噪声。"
+            "返回 steps[]，每项含 seq_no、action_key、method、selector、page_url、error。"
+        ),
+        "inputSchema": _SCHEMA_LIST_STEPS,
+    },
+    {
+        "name": "get_view",
+        "title": "某一步的页面元素",
+        "fn": _get_view,
+        "description": (
+            "取某个快照里所有可操作元素及其 locator —— 回答「这一刻页面上有什么、该点哪个」。"
+            "给 action_key 就取该步的快照（默认 after）；也可直接给 frame_id+seq。"
+            "元素带全局唯一的 i 和唯一的 sel（重名已补 >> nth=N，可直接当 locator）。"
+            "target 标出这一步操作的目标元素。"
+        ),
+        "inputSchema": _SCHEMA_GET_VIEW,
+    },
+    {
+        "name": "get_step_context",
+        "title": "某一步的前后变化与证据",
+        "fn": _get_step_context,
+        "description": (
+            "解释这一步到底干了什么：给出 before→after 的元素差异（added / removed / "
+            "text_changed）、console log、相关网络请求、相邻步骤。"
+            "判断顺序建议 text_changed 优先（例如按钮从「登录」变成「登录中…」）；"
+            "added/removed 会受 selector 里 nth 位置号平移影响，可能成对出现。"
+            "logs 已按内容合并，times 是该句重复出现的次数（重试循环会产生大量重复）。"
+            "默认不返回完整视图，需要页面本身请用 get_view。"
+        ),
+        "inputSchema": _SCHEMA_STEP_CONTEXT,
+    },
+    {
+        "name": "get_screenshot",
+        "title": "某一步的页面截图",
+        "fn": _get_screenshot,
+        "description": (
+            "返回这一步当时那一屏的**真实截图**（Playwright 录的 screencast 帧，不是我们重排的）。"
+            "DOM 只能告诉你结构，截图能告诉你版式、遮挡、弹窗层级、图文是否错位。"
+            "默认只给 url 与元信息；要直接把图片交给多模态模型就传 inline=true。"
+            "有的 trace 没开 screenshots，此时 found=false / reason=no_screencast。"
+        ),
+        "inputSchema": _SCHEMA_SCREENSHOT,
+    },
+    {
+        "name": "list_network_requests",
+        "title": "trace 调过的接口请求清单",
+        "fn": _list_network_requests,
+        "description": (
+            "回答「这份 trace 调了哪些接口、哪个慢、哪个报错」。"
+            "返回汇总（按路由聚合的次数/耗时/错误率、慢请求 Top、类型分布）"
+            "与清单，每条带 seq_no、method、url、route（数字段已归一成 :id）、"
+            "status、duration_ms；要看某一条的头和正文，用它的 seq_no 调 "
+            "get_network_request。排查 5xx 或慢接口时用 only_errors / api_only / q 收窄。"
+            "有的 trace 没记录网络（total=0），或只记了 URL 没记请求头（老格式），"
+            "那都是数据属性不是错误。"
+        ),
+        "inputSchema": _SCHEMA_LIST_NETWORK,
+    },
+    {
+        "name": "get_network_request",
+        "title": "单条请求的完整信息",
+        "fn": _get_network_request,
+        "description": (
+            "拿一条请求的全部信息：请求头、query 参数、cookie、请求体、响应头、"
+            "响应体前 8KB、HTTP 版本与服务器 IP、网络失败原因。"
+            "seq_no 取自 list_network_requests 的 items[].seq_no。"
+            "响应体默认只给前 8KB 是为了不挤爆上下文，需要更多用 body_limit 调大（上限 256KB）；"
+            "二进制正文（字体/图片/打包资源）只报字节数，不给乱码。"
+        ),
+        "inputSchema": _SCHEMA_NETWORK_REQUEST,
+    },
+    {
+        "name": "trace_upload",
+        "title": "上传一份 trace.zip",
+        "fn": _trace_upload,
+        "description": (
+            "把一份 trace.zip 交给服务解析，拿到后续所有工具都要用的 trace_id。"
+            "这是工具面的入口：其它工具的第一个参数都是 trace_id，而 AI 客户端"
+            "没有别的途径得到新 trace 的 id。"
+            "两种来源二选一：url（远端 http/https 下载）或 path（服务器本地文件，"
+            "受 TRACEVIEW_IMPORT_ROOT 白名单限制）。同一份文件重复上传是幂等的，"
+            "直接返回已有 trace。解析是同步的，9MB 的 trace 约 70ms。"
+        ),
+        "inputSchema": _SCHEMA_TRACE_UPLOAD,
+    },
+]
+
+_TOOLS: dict[str, dict] = {spec["name"]: spec for spec in _SPECS}
+
+
+# ---------------------------------------------------------------------------
+# 端点
+# ---------------------------------------------------------------------------
+
+
+@router.get("")
+def list_tools() -> dict:
+    """工具清单（MCP ``tools/list`` 的原料）。
+
+    ★ 这一面**不带鉴权**（本机 curl 调试用）。每个工具多一个 ``tier`` 字段，
+    值来自数据库，与 ``/mcp`` 的可用性判断同源——所以它能如实告诉你
+    "这个工具要哪一档"，而不会自己编一个。
+    """
+    from traceview.api.mcp import tiers
+    from traceview.store import db, mcp_registry
+
+    # 与 /api/traces 的列表端点一致：入口自己保证 schema 存在。
+    # 不把"表可能不存在"的容错下沉到 store 层 —— 那会让真实的 schema
+    # 问题变成"档位都是空的"这种更难查的现象。
+    db.init_schema()
+    tool_map = mcp_registry.tool_tier_map()
+    return {
+        "server": "traceview",
+        "version": __version__,
+        "protocol": "http-tool-v1",
+        "dispatch": "POST /mcp/ai  {\"tool\": <name>, \"arguments\": {...}}",
+        "auth": {
+            "required": False,
+            "note": "这一面没有鉴权，仅供本机调试；正式接入请用 /mcp（OAuth，见 /api/mcp/config）",
+        },
+        "tiers": mcp_registry.ordered_tiers(),
+        "bootstrap": {
+            "traces": "GET /api/traces",
+            "note": "除 trace_upload 外，工具都需要 trace_id；先 GET /api/traces 取，或用 trace_upload",
+        },
+        "tools": [
+            {
+                "name": spec["name"],
+                "title": spec["title"],
+                "description": spec["description"],
+                "tier": tool_map.get(spec["name"]),
+                "inputSchema": spec["inputSchema"],
+            }
+            for spec in _SPECS
+        ],
+    }
+
+
+@router.post("")
+def call_tool(body: ToolCall) -> dict:
+    """执行一个工具调用（MCP ``tools/call`` 的原料）。
+
+    失败一律返回非 2xx + ``{"error": ...}``，不返回 200 带 ``ok=false``：
+    MCP 那层要把错误翻成 ``isError``，HTTP 状态是它唯一可靠的判据。
+
+    ★ 这里也采集埋点（``source='http'``），与 ``/mcp`` 那一条是同一个
+    ``track_call``。两面分开记而不是合并，因为它们的失败原因不同：
+    ``/mcp/ai`` 的错基本是脚本参数写错，``/mcp`` 的错基本是档位拒绝。
+    合并会让"谁在撞墙"这个问题没有答案。
+    """
+    # 函数体内惰性 import：本模块在没装 MCP SDK 的机器上也要能 import
+    # （telemetry 会惰性去取 server 里的身份，失败则降级为 anonymous）。
+    from traceview.api.mcp import telemetry
+
+    spec: dict = _TOOLS.get(body.tool)  # type: ignore[assignment]
+    with telemetry.track_call("http", body.tool, body.arguments) as record:
+        if spec is None:
+            record.fail("unknown_tool", f"未知工具 {body.tool!r}")
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "error": "unknown_tool",
+                    "detail": f"未知工具 {body.tool!r}",
+                    "available": list(_TOOLS),
+                },
+            )
+
+        fn: Callable[[dict], dict] = spec["fn"]
+        result = fn(body.arguments)
+        return {"tool": body.tool, "ok": True, "result": result}
+
+
+__all__ = ["router"]

@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { width: 320px; padding: 16px; font: 13px/1.5 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; color: #1a2b26; }
+  h1 { font-size: 14px; margin-bottom: 12px; display: flex; align-items: center; gap: 6px; }
+  h1::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #b5451b; }
+  label { display: block; font-size: 12px; color: #5a6b64; margin: 10px 0 4px; }
+  input { width: 100%; padding: 7px 9px; border: 1px solid #d4ddd9; border-radius: 8px; font-size: 13px; background: #fff; }
+  input:focus { outline: 2px solid #2f6f5e33; border-color: #2f6f5e; }
+  .rec-row { display: flex; gap: 8px; margin-top: 12px; }
+  .rec-row button { flex: 1; padding: 9px; border: 0; border-radius: 8px; font-size: 13px; font-weight: 600; cursor: pointer; }
+  .rec-row button:disabled { opacity: .55; cursor: not-allowed; }
+  #recStart { background: #b5451b; color: #fff; }
+  #recStart:hover:not(:disabled) { background: #9c3a15; }
+  #recStop, #recCapture { background: #eef2f0; color: #1a2b26; border: 1px solid #d4ddd9 !important; }
+  #recStatus { margin-top: 10px; font-size: 12px; min-height: 16px; color: #5a6b64; }
+  #recStatus.ok { color: #2f6f5e; }
+  #recStatus.err { color: #b5451b; }
+  .hint { margin-top: 10px; font-size: 11px; line-height: 1.55; color: #8a988f; }
+  .hint b { color: #5a6b64; font-weight: 600; }
+  #result { margin-top: 8px; }
+  #result a { color: #2f6f5e; font-size: 12px; text-decoration: none; }
+  #result a:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+  <h1>录制 trace</h1>
+
+  <label for="server">平台地址</label>
+  <input id="server" type="url" pattern="https?://.+" title="必须是 http(s):// 开头的地址" placeholder="http://127.0.0.1:9411">
+
+  <div class="rec-row">
+    <button id="recStart">开始录制</button>
+    <button id="recCapture" disabled>补采当前页</button>
+    <button id="recStop" disabled>停止并上传</button>
+  </div>
+  <div id="recStatus"></div>
+  <div id="result"></div>
+
+  <div class="hint">
+    在页面上正常操作即可（点击 / 输入 / 回车）。停止时会打包成 trace.zip
+    并<b>同步导入</b>到平台，完成后这里会给出 trace 链接。<br><br>
+    <b>录制范围</b>：只录当前标签页的主帧；每步最多一张缩略截图（节流 600ms，
+    上限 120 帧）；接口只记元数据（方法 / 状态 / 耗时），
+    <b>不记响应正文</b> —— 那需要调试器权限，会在页面顶部挂调试横幅。
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

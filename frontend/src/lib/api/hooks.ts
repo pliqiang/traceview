@@ -1,0 +1,233 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+
+import { api } from "./client";
+
+/** query key 集中在此，避免各处手写数组导致失效失效。 */
+export const keys = {
+  traces: () => ["traces"] as const,
+  trace: (id: number) => ["trace", id] as const,
+  actions: (id: number, noise: boolean) => ["actions", id, noise] as const,
+  context: (id: number, actionKey: string) => ["context", id, actionKey] as const,
+  view: (id: number, frameId: string, seq: number) => ["view", id, frameId, seq] as const,
+  frames: (id: number) => ["frames", id] as const,
+  events: (id: number, callId: string) => ["events", id, callId] as const,
+  screenshot: (id: number, actionKey: string, phase: string) =>
+    ["screenshot", id, actionKey, phase] as const,
+  network: (id: number) => ["network", id] as const,
+  networkDetail: (id: number, seqNo: number) => ["network", id, seqNo] as const,
+  mcpConfig: () => ["mcp-config"] as const,
+  mcpStats: (window: import("./types").McpStatsWindow) => ["mcp-stats", window] as const,
+  extension: () => ["extension"] as const,
+};
+
+/**
+ * 扩展包状态。
+ *
+ * `staleTime` 给长一点（5 分钟）：这个值只在**服务端升级**时才变，
+ * 而它决定的是"下载按钮能不能点"，不值得每次开页面都打一次。
+ */
+export function useExtensionInfo() {
+  return useQuery({
+    queryKey: keys.extension(),
+    queryFn: () => api.extensionInfo(),
+    staleTime: 5 * 60_000,
+    retry: false,
+  });
+}
+
+
+export function useTraces() {
+  return useQuery({ queryKey: keys.traces(), queryFn: () => api.traces() });
+}
+
+export function useTrace(id: number) {
+  return useQuery({ queryKey: keys.trace(id), queryFn: () => api.trace(id), enabled: id > 0 });
+}
+
+export function useActions(id: number, includeNoise: boolean) {
+  return useQuery({
+    queryKey: keys.actions(id, includeNoise),
+    queryFn: () => api.actions(id, includeNoise),
+    enabled: id > 0,
+  });
+}
+
+export function useContext(id: number, actionKey: string) {
+  return useQuery({
+    queryKey: keys.context(id, actionKey),
+    queryFn: () => api.context(id, actionKey),
+    enabled: id > 0 && actionKey !== "",
+  });
+}
+
+export function useView(id: number, frameId: string, seq: number) {
+  return useQuery({
+    queryKey: keys.view(id, frameId, seq),
+    queryFn: () => api.view(id, { frameId, seq }),
+    enabled: id > 0 && frameId !== "" && seq >= 0,
+  });
+}
+
+export function useFrames(id: number) {
+  return useQuery({ queryKey: keys.frames(id), queryFn: () => api.frames(id), enabled: id > 0 });
+}
+
+/**
+ * 全量请求清单 + 汇总。
+ *
+ * `staleTime` 给 5 分钟：`trace_key` 是 zip 内容的哈希，同一份 trace 的请求
+ * 清单永远不会变 —— 在列表与详情之间来回点时不该重新拉 200KB。
+ */
+export function useNetwork(id: number) {
+  return useQuery({
+    queryKey: keys.network(id),
+    queryFn: () => api.network(id),
+    enabled: id > 0,
+    staleTime: 5 * 60_000,
+  });
+}
+
+/** 单条请求详情（含头与正文）。切行时才查，不预取：99% 的行不会被点开。 */
+export function useNetworkDetail(id: number, seqNo: number) {
+  return useQuery({
+    queryKey: keys.networkDetail(id, seqNo),
+    queryFn: () => api.networkDetail(id, seqNo),
+    enabled: id > 0 && seqNo > 0,
+    staleTime: 5 * 60_000,
+  });
+}
+
+export function useEvents(id: number, callId: string) {
+  return useQuery({
+    queryKey: keys.events(id, callId),
+    queryFn: () => api.events(id, { callId, kind: "log", limit: 200 }),
+    enabled: id > 0 && callId !== "",
+  });
+}
+
+/**
+ * 截图元信息。
+ *
+ * `retry: false`：没有录屏是**数据属性**（实测 6 个真实 trace 里 3 个没开
+ * screenshots），重试三次只会把界面卡在 loading 上、延迟"没有截图"这个结论。
+ */
+export function useScreenshotMeta(id: number, actionKey: string, phase: string, enabled: boolean) {
+  return useQuery({
+    queryKey: keys.screenshot(id, actionKey, phase),
+    queryFn: () => api.screenshotMeta(id, { actionKey, phase }),
+    enabled: id > 0 && enabled,
+    retry: false,
+    staleTime: 5 * 60_000,
+  });
+}
+
+export function useUpload() {  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (file: File) => api.upload(file),
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.traces() }),
+  });
+}
+
+/**
+ * MCP 配置：档位矩阵 + 鉴权状态 + 默认身份。
+ *
+ * `staleTime` 给 30 秒：这张表会被人为改库，页面刷新时应当看到新值，
+ * 但连续切页签不该每次都打一遍。
+ */
+export function useMcpConfig() {
+  return useQuery({
+    queryKey: keys.mcpConfig(),
+    queryFn: () => api.mcpConfig(),
+    staleTime: 30_000,
+  });
+}
+
+/** 换默认 token。成功后立刻刷配置（新 token 要马上显示）。 */
+export function useRotateMcpToken() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (tierId?: string) => api.mcpRotateToken(tierId),
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.mcpConfig() }),
+  });
+}
+
+/**
+ * 调用统计。
+ *
+ * `staleTime` 5 秒 + `refetchInterval` 15 秒：这是一个会持续变化的资源
+ * （每有人调工具就变），但不是实时监控——15 秒对"看趋势"足够，
+ * 又不会让一个没人看的页面一直打后端。
+ */
+export function useMcpStats(window: import("./types").McpStatsWindow, enabled = true) {
+  return useQuery({
+    queryKey: keys.mcpStats(window),
+    queryFn: () => api.mcpStats(window),
+    enabled,
+    staleTime: 5_000,
+    refetchInterval: 15_000,
+  });
+}
+
+/** 清空统计。成功后刷所有窗口。 */
+export function useClearMcpStats() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.mcpClearStats(),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["mcp-stats"] }),
+  });
+}
+
+/** 按服务器本地路径导入。成功后刷 trace 列表。 */
+export function useImportPath() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (v: { path: string; originalName?: string }) =>
+      api.importPath(v.path, v.originalName ?? ""),
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.traces() }),
+  });
+}
+
+/** 按 URL 导入。成功后刷 trace 列表。 */
+export function useImportUrl() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (v: { url: string; originalName?: string }) =>
+      api.importUrl(v.url, v.originalName ?? ""),
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.traces() }),
+  });
+}
+
+export function useDeleteTrace() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: number) => api.remove(id),
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.traces() }),
+  });
+}
+
+/**
+ * 重解析（`trace_id` 不变）。
+ *
+ * 成功后要失效**这个 trace 的全部派生缓存**：actions / context / view /
+ * frames / network 都来自刚被重写的表。只刷列表会让界面继续显示旧数据 ——
+ * 那正是"修好了但看着没变"。
+ */
+export function useReparse() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: number) => api.reparse(id),
+    onSuccess: (_data, id) => {
+      void qc.invalidateQueries({ queryKey: keys.traces() });
+      void qc.invalidateQueries({ queryKey: keys.trace(id) });
+      void qc.invalidateQueries({ queryKey: keys.actions(id, false) });
+      void qc.invalidateQueries({ queryKey: keys.actions(id, true) });
+      void qc.invalidateQueries({ queryKey: keys.frames(id) });
+      void qc.invalidateQueries({ queryKey: keys.network(id) });
+      // context / view / screenshot 的 key 带 action_key 与 phase，
+      // 逐条失效不现实；按前缀整体失效。
+      void qc.invalidateQueries({ queryKey: ["context", id] });
+      void qc.invalidateQueries({ queryKey: ["view", id] });
+      void qc.invalidateQueries({ queryKey: ["screenshot", id] });
+    },
+  });
+}

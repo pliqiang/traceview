@@ -1,0 +1,87 @@
+import { Activity, Boxes, LayoutList, Plug, Waves } from "lucide-react";
+
+import { href } from "@/lib/router";
+
+/**
+ * 侧边栏。迁移自旧版 `app-sidebar.tsx`，但只有 2 组 4 项 ——
+ * 旧版 3 组 9 项里，标注/审阅/素材库/覆盖率/监控/设置/漂移在 rebuild
+ * 里没有任何端点，留着就是一堆通向空页面的链接。
+ *
+ * 视觉沿用旧版：品牌块 + 分组小标题（10px 大写、宽字距）+ 图标行。
+ * 这层"分组"是旧版看起来有条理的主要原因，删掉就退回成一列裸链接。
+ */
+const GROUPS = [
+  {
+    label: "TRACE",
+    items: [
+      { title: "导入 & 列表", route: "/", icon: Boxes },
+      { title: "操作详情", route: "/t/0", icon: LayoutList },
+    ],
+  },
+  {
+    label: "系统",
+    items: [
+      { title: "MCP 接入", route: "/mcp", icon: Plug },
+      { title: "健康状态", route: "/health", icon: Activity },
+    ],
+  },
+] as const;
+
+export function Sidebar({ pathname }: { pathname: string }) {
+  return (
+    <aside className="flex w-[230px] shrink-0 flex-col border-r border-sidebar-border bg-sidebar">
+      <div className="border-b border-sidebar-border px-3 py-3">
+        <div className="flex items-center gap-2">
+          <div className="grid h-8 w-8 place-items-center rounded-md bg-gradient-to-br from-primary to-mark text-primary-foreground shadow-sm">
+            <Waves className="h-4 w-4" strokeWidth={2.5} />
+          </div>
+          <div className="flex flex-col leading-tight">
+            <span className="text-sm font-semibold text-foreground">traceview</span>
+            <span className="mono text-2xs text-faint-foreground">trace ▸ mcp</span>
+          </div>
+        </div>
+      </div>
+
+      <nav className="scroll flex min-h-0 flex-1 flex-col gap-4 overflow-auto px-2 py-3">
+        {GROUPS.map((g) => (
+          <div key={g.label}>
+            <div className="px-2 pb-1 text-2xs font-medium tracking-[0.14em] text-faint-foreground uppercase">
+              {g.label}
+            </div>
+            <div className="flex flex-col gap-0.5">
+              {g.items.map((item) => {
+                const active =
+                  item.route === "/"
+                    ? pathname === "/"
+                    : pathname.startsWith(item.route.replace("0", ""));
+                const Icon = item.icon;
+                return (
+                  <a
+                    key={item.title}
+                    href={href(item.route === "/t/0" ? "/" : item.route)}
+                    className={
+                      "flex items-center gap-2 rounded-md px-2 py-1.5 text-xs transition-colors " +
+                      (active
+                        ? "bg-sidebar-accent font-medium text-foreground"
+                        : "text-muted-foreground hover:bg-sidebar-accent hover:text-foreground")
+                    }
+                  >
+                    <Icon className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">{item.title}</span>
+                  </a>
+                );
+              })}
+            </div>
+          </div>
+        ))}
+      </nav>
+
+      <div className="border-t border-sidebar-border px-3 py-2">
+        <p className="text-2xs leading-relaxed text-faint-foreground">
+          Playwright trace 解析
+          <br />+ AI 定位视图
+        </p>
+      </div>
+    </aside>
+  );
+}

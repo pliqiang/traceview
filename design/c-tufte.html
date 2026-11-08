@@ -1,0 +1,580 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=1600">
+<title>traceview — 导入 &amp; 列表</title>
+<style>
+/* ============================================================
+   traceview · 导入 & 列表
+   设计立场：Edward Tufte —— 「表格即证据」
+   · 三条硬线（表头上下 / 合计）承担结构，行与行之间只留发丝线
+   · 不用卡片、不用色块、不用阴影；层级靠字号与「墨色深浅」
+   · 颜色只表达「这是什么」：青=机器标识与可交互，绿=healthy
+   · 可读性下限锁死：正文 13–14，标签 11，对比度 ≥4.5:1
+   ============================================================ */
+
+:root{
+  /* 底色（规范值） */
+  --bg:        oklch(20% 0.012 195);
+  --raise:     oklch(23.5% 0.012 195);
+
+  /* 墨色四档 + 结构线。最弱一档也守 4.5:1 —— 可读性是不可协商的下限 */
+  --ink:       oklch(96% 0.008 195);   /* 16.1:1  一级数据 */
+  --ink-2:     oklch(81% 0.011 195);   /* 10.0:1  二级数据 */
+  --ink-3:     oklch(68% 0.012 195);   /*  6.3:1  标签 / 单位 */
+  --ink-4:     oklch(62% 0.012 195);   /*  4.8:1  · 分隔符、小字注释 */
+
+  --rule:      oklch(29% 0.012 195);
+  --rule-2:    oklch(38% 0.013 195);
+  --bar:       oklch(52% 0.012 195);
+
+  --key:       oklch(78% 0.13 210);
+  --key-2:     oklch(72% 0.085 210);
+  --ok:        oklch(76% 0.145 162);
+  --danger:    oklch(71% 0.17 25);
+
+  --sans: "Segoe UI", ui-sans-serif, system-ui, -apple-system, "PingFang SC",
+          "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  --mono: ui-monospace, "Cascadia Mono", "SF Mono", "JetBrains Mono",
+          Consolas, "Liberation Mono", monospace;
+}
+
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{
+  background:var(--bg);
+  color:var(--ink);
+  font:400 14px/1.5 var(--sans);
+  font-variant-numeric:tabular-nums;
+  -webkit-font-smoothing:antialiased;
+  text-rendering:optimizeLegibility;
+}
+::selection{background:color-mix(in oklch, var(--key) 30%, transparent)}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
+:focus-visible{outline:1px solid var(--key);outline-offset:2px}
+
+.frame{
+  width:1600px;height:950px;
+  padding:0 72px;
+  display:flex;flex-direction:column;
+  overflow:hidden;
+  position:relative;
+}
+
+/* ---------- 抬头 ---------- */
+.mast{
+  flex:none;
+  height:74px;
+  display:flex;align-items:baseline;gap:12px;
+  padding-top:34px;
+}
+.reg{
+  width:6px;height:6px;background:var(--key);
+  display:inline-block;flex:none;
+  transform:translateY(-1px);
+}
+.brand{
+  font-size:13px;font-weight:600;letter-spacing:.005em;
+  color:var(--ink);
+}
+.vrule{width:1px;height:11px;background:var(--rule-2);display:inline-block;transform:translateY(-1px)}
+.page{font-size:12.5px;color:var(--ink-2);letter-spacing:.01em}
+.spacer{flex:1}
+.host{
+  font-family:var(--mono);font-size:11.5px;letter-spacing:-.005em;
+  color:var(--ink-3);
+}
+.msep{color:var(--ink-4);font-size:11px;padding:0 2px}
+
+/* ---------- 上传 ---------- */
+.intake{
+  flex:none;
+  margin-top:24px;
+  min-height:96px;
+  border:1px dashed oklch(33% 0.012 195);
+  border-radius:2px;
+  padding:19px 28px;
+  display:flex;align-items:center;justify-content:space-between;gap:40px;
+  transition:border-color .14s ease, background-color .14s ease;
+}
+.intake.is-over{
+  border-color:var(--key);
+  background:color-mix(in oklch, var(--key) 7%, transparent);
+}
+.intake.is-over .lead{color:var(--key)}
+.eyebrow{
+  font-size:11px;letter-spacing:.14em;color:var(--ink-3);
+  text-transform:uppercase;
+}
+.eyebrow .zh{letter-spacing:.04em;margin-left:8px;color:var(--ink-2)}
+.lead{
+  margin-top:7px;font-size:15.5px;line-height:1.2;letter-spacing:.005em;
+  color:var(--ink);font-weight:450;
+}
+.lead .ext{font-family:var(--mono);font-size:14.5px;letter-spacing:-.01em}
+.act-r{display:flex;flex-direction:column;align-items:flex-end;gap:11px;flex:none}
+.hint{font-size:11.5px;letter-spacing:.01em;color:var(--ink-3)}
+.hint b{font-weight:400;color:var(--ink-2);font-variant-numeric:tabular-nums}
+.btn{
+  height:36px;padding:0 20px;border-radius:3px;
+  background:var(--key);color:oklch(21% 0.045 210);
+  font-size:13.5px;font-weight:600;letter-spacing:.01em;
+  display:inline-flex;align-items:center;gap:8px;
+  transition:background-color .12s ease;
+}
+.btn:hover{background:oklch(83% 0.12 210)}
+.btn:active{transform:translateY(1px)}
+
+/* ---------- 指标 ---------- */
+.figures{
+  flex:none;
+  margin-top:24px;
+  padding:20px 0 18px;
+  border-top:1px solid var(--rule);
+  display:grid;
+  grid-template-columns:repeat(5,1fr);
+}
+.fig{display:flex;flex-direction:column;gap:11px}
+.fig .k{
+  font-size:11px;line-height:1;letter-spacing:.04em;color:var(--ink-3);
+  display:flex;align-items:baseline;gap:7px;white-space:nowrap;
+}
+.fig .k em{
+  font-style:normal;font-size:11px;letter-spacing:.13em;
+  text-transform:uppercase;color:var(--ink-4);
+}
+.fig .v{
+  font-size:29px;line-height:1;font-weight:400;
+  letter-spacing:-.022em;
+  font-variant-numeric:tabular-nums;
+  color:var(--ink);
+}
+.fig .v.zero{color:var(--ink-3)}
+
+/* ---------- 表格 ---------- */
+.roster{
+  flex:1 1 auto;
+  min-height:0;
+  margin-top:8px;
+  display:flex;flex-direction:column;
+}
+.tw{flex:1 1 auto;min-height:0;display:flex}
+table{
+  width:100%;height:100%;
+  border-collapse:collapse;
+  table-layout:fixed;
+  font-size:13.5px;
+}
+col.w-name{width:25%}
+col.w-status{width:8%}
+col.w-content{width:27%}
+col.w-size{width:13%}
+col.w-time{width:15%}
+col.w-act{width:12%}
+
+thead tr{height:40px}
+thead th{
+  border-top:1px solid var(--rule-2);
+  border-bottom:1px solid var(--rule-2);
+  text-align:left;vertical-align:middle;
+  font-size:11px;font-weight:400;letter-spacing:.04em;
+  color:var(--ink-3);
+  white-space:nowrap;
+  padding:0 24px 0 0;
+}
+thead th em{
+  font-style:normal;font-size:11px;letter-spacing:.13em;
+  text-transform:uppercase;color:var(--ink-3);
+  margin-right:7px;
+}
+thead th.zh-only em{display:none}
+thead th.sorted{color:var(--ink-2)}
+.caret{color:var(--key);margin-left:6px;font-size:11px}
+thead th.num{text-align:right}
+thead th.act-h{text-align:right;padding-right:0}
+
+tbody td{
+  border-bottom:1px solid var(--rule);
+  vertical-align:middle;
+  padding:0 24px 0 0;
+}
+tbody tr:last-child td{border-bottom:1px solid var(--rule-2)}
+tbody tr{transition:background-color .1s ease;position:relative}
+tbody tr:hover{background:var(--raise)}
+tbody tr:hover td:first-child{box-shadow:inset 2px 0 0 var(--key)}
+tbody tr:hover .ico{opacity:1;color:var(--ink-2)}
+tbody tr:hover .fn-head{color:var(--ink)}
+tbody tr:hover .fn-tail, tbody tr:hover .fn-ext{color:var(--ink-2)}
+
+/* 名称 —— 单行完整文件名（sha 命名时不再重复同一个值），末端省略，title 存全名 */
+.namebox{
+  display:flex;flex-direction:column;justify-content:center;
+  min-width:0;overflow:hidden;
+}
+.fn{
+  display:flex;align-items:baseline;
+  min-width:0;width:100%;
+  font-family:var(--mono);font-size:13.5px;line-height:1.35;
+  letter-spacing:-.012em;
+}
+.fn-head{color:var(--ink);flex:none;font-weight:500}
+.fn-tail{
+  color:var(--ink-4);
+  flex:1 1 auto;min-width:0;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+/* 后缀固定不收缩：省略号只吃中部，.zip 永远可见 */
+.fn-ext{color:var(--ink-4);flex:none;font-size:12px;letter-spacing:0}
+.fsub{
+  margin-top:3px;display:flex;align-items:baseline;gap:7px;
+  font-size:11px;line-height:1.1;white-space:nowrap;
+}
+.fsub .k{color:var(--ink-3);letter-spacing:.02em}
+.fsub .kk{
+  font-family:var(--mono);font-size:11.5px;letter-spacing:.01em;
+  color:var(--key-2);
+}
+
+/* 状态 */
+.st{display:inline-flex;align-items:center;gap:7px;white-space:nowrap;font-size:13px;color:var(--ink-2)}
+.dot{width:6px;height:6px;border-radius:50%;background:var(--ok);flex:none}
+
+/* 内容 */
+/* 三组计数锁进固定网格：数字右缘、标签左缘逐行对齐 ——
+   跨行比较同一属性靠的就是这条隐形的竖线，不是靠肉眼看 */
+.facts{
+  display:grid;
+  grid-template-columns:58px 13px 64px 13px 39px;
+  align-items:baseline;
+  white-space:nowrap;
+}
+.fact{display:flex;align-items:baseline;gap:6px}
+.fact b{
+  flex:none;font-weight:400;font-size:13.5px;color:var(--ink);
+  font-variant-numeric:tabular-nums;text-align:right;
+  letter-spacing:-.01em;
+}
+.f1 b{width:30px}
+.f2 b{width:34px}
+.f3 b{width:22px}
+.fact i{font-style:normal;font-size:11px;color:var(--ink-3);letter-spacing:.01em}
+.fsep{color:var(--ink-4);font-size:11px;text-align:center;padding:0;transform:translateY(-1px)}
+
+/* 大小 —— ⚠️ 不要在 <td> 上写 display:flex：那会让它不再是 table-cell，
+   vertical-align:middle 失效、整格贴顶（实测踩过）。flex 一律放在内层 div。 */
+.c-size{text-align:right}
+.sz{display:flex;align-items:center;justify-content:flex-end;gap:12px}
+.track{width:56px;height:5px;flex:none;display:flex;align-items:center}
+.track .fill{display:block;height:5px;background:var(--bar);min-width:2px}
+.c-size b{
+  font-weight:400;font-size:13.5px;color:var(--ink-2);
+  min-width:32px;text-align:right;letter-spacing:-.01em;
+}
+.c-size .u{
+  font-style:normal;font-size:11px;color:var(--ink-3);
+  min-width:20px;text-align:left;margin-left:4px;
+}
+
+/* 时间 */
+.c-time{display:flex;align-items:baseline;gap:9px;white-space:nowrap}
+.c-time .d{font-size:12px;color:var(--ink-3);letter-spacing:0}
+.c-time .t{font-size:13.5px;color:var(--ink-2)}
+
+/* 操作 */
+.c-act{text-align:right;padding-right:0;white-space:nowrap}
+.ico{
+  width:26px;height:26px;border-radius:3px;
+  display:inline-flex;align-items:center;justify-content:center;
+  color:var(--ink-3);opacity:.5;
+  transition:opacity .1s ease, color .1s ease, background-color .1s ease;
+  vertical-align:middle;
+}
+.ico + .ico{margin-left:2px}
+.ico:hover{background:color-mix(in oklch, var(--ink) 9%, transparent)}
+.ico.del:hover{color:var(--danger);background:color-mix(in oklch, var(--danger) 12%, transparent)}
+.ico svg{display:block}
+
+/* 合计 */
+tfoot tr{height:46px}
+tfoot td{border-top:1px solid var(--rule-2);padding:0 24px 0 0;vertical-align:middle}
+tfoot .lab{font-size:11px;letter-spacing:.04em;color:var(--ink-3)}
+tfoot .lab em{font-style:normal;letter-spacing:.13em;text-transform:uppercase;color:var(--ink-4);margin-right:7px}
+tfoot .fact b{color:var(--ink-3);font-size:13px}
+tfoot .fact i{color:var(--ink-3)}
+tfoot .fsep{color:var(--ink-4)}
+tfoot .c-size b{color:var(--ink-3);font-size:13px}
+
+/* ---------- 页脚 ---------- */
+.foot{
+  flex:none;
+  margin-top:22px;padding-bottom:34px;
+  display:flex;align-items:baseline;justify-content:space-between;
+  font-size:11.5px;color:var(--ink-3);letter-spacing:.01em;
+}
+.foot .keys{display:flex;gap:16px;white-space:nowrap}
+.foot .keys span b{font-weight:400;color:var(--ink-2);font-family:var(--mono);font-size:11.5px}
+.foot .r{color:var(--ink-3);white-space:nowrap}
+</style>
+</head>
+<body>
+<div class="frame" id="frame">
+
+  <!-- 抬头 -->
+  <header class="mast">
+    <span class="reg"></span>
+    <span class="brand">traceview</span>
+    <span class="vrule"></span>
+    <span class="page">导入 &amp; 列表</span>
+    <span class="spacer"></span>
+    <span class="host">127.0.0.1:9411</span>
+    <span class="msep">·</span>
+    <span class="host">traceview/1</span>
+  </header>
+
+  <!-- 上传：整块可拖拽 -->
+  <section class="intake" id="intake">
+    <div>
+      <div class="eyebrow">IMPORT<span class="zh">导入</span></div>
+      <div class="lead">把 <span class="ext">trace.zip</span> 拖进这块区域</div>
+    </div>
+    <div class="act-r">
+      <div class="hint">同步解析 · 单文件 &lt; <b>200 MB</b> · 通常 <b>100 ms</b></div>
+      <button class="btn" id="pick" type="button">上传 trace.zip</button>
+      <input id="file" type="file" accept=".zip,application/zip" hidden>
+    </div>
+  </section>
+
+  <!-- 指标 -->
+  <section class="figures" aria-label="概览">
+    <div class="fig"><div class="k"><em>TRACES</em>全部</div><div class="v">6</div></div>
+    <div class="fig"><div class="k"><em>READY</em>就绪</div><div class="v">6</div></div>
+    <div class="fig"><div class="k"><em>FAILED</em>失败</div><div class="v zero">0</div></div>
+    <div class="fig"><div class="k"><em>ACTIONS</em>总操作数</div><div class="v">142</div></div>
+    <div class="fig"><div class="k"><em>SNAPSHOTS</em>总快照数</div><div class="v">636</div></div>
+  </section>
+
+  <!-- 列表 -->
+  <section class="roster">
+    <div class="tw">
+      <table>
+        <colgroup>
+          <col class="w-name"><col class="w-status"><col class="w-content">
+          <col class="w-size"><col class="w-time"><col class="w-act">
+        </colgroup>
+        <thead>
+          <tr>
+            <th><em>NAME</em>名称</th>
+            <th><em>STATUS</em>状态</th>
+            <th><em>CONTENT</em>内容</th>
+            <th class="num"><em>SIZE</em>大小</th>
+            <th class="sorted"><em>TIME</em>时间<span class="caret">↓</span></th>
+            <th class="act-h">操作</th>
+          </tr>
+        </thead>
+        <tbody>
+
+          <tr class="row" tabindex="0">
+            <td>
+              <div class="namebox" title="b4a30bc5a80fab0e14ec8c2dcc86901df1030b083280c65834c908658c252c78.zip"><div class="fn"><span class="fn-head">b4a30bc5</span><span class="fn-tail">a80fab0e14ec8c2dcc86901df1030b083280c65834c908658c252c78</span><span class="fn-ext">.zip</span></div><div class="fsub"><span class="k">trace_key</span><span class="kk">b4a30bc5</span></div></div></td>
+            <td><span class="st"><span class="dot"></span>ready</span></td>
+            <td>
+              <div class="facts">
+                <span class="fact f1"><b>4</b><i>操作</i></span><span class="fsep">·</span>
+                <span class="fact f2"><b>7</b><i>快照</i></span><span class="fsep">·</span>
+                <span class="fact f3"><b>1</b><i>帧</i></span>
+              </div>
+            </td>
+            <td class="c-size"><div class="sz"><span class="track"><span class="fill" style="width:3px"></span></span><b>1.0</b><em class="u">MB</em></div></td>
+            <td><div class="c-time"><span class="d">2026-11-08</span><span class="t">09:33:15</span></div></td>
+            <td class="c-act">
+              <button class="ico" type="button" aria-label="打开 b4a30bc5" title="打开">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="square"><path d="M6.3 9.7 13 3"/><path d="M7.7 3H13v5.3"/></svg>
+              </button>
+              <button class="ico del" type="button" aria-label="删除 b4a30bc5" title="删除（含原始 zip）">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="square"><path d="M2.6 4.3h10.8"/><path d="M6.3 4.3V2.7h3.4v1.6"/><path d="M4.3 4.3l.7 9h6l.7-9"/></svg>
+              </button>
+            </td>
+          </tr>
+
+          <tr class="row" tabindex="0">
+            <td>
+              <div class="namebox" title="ab005b51c391a1bc934d482abff4e38caa90c4366916d2f93a7191c83e38b169.zip"><div class="fn"><span class="fn-head">ab005b51</span><span class="fn-tail">c391a1bc934d482abff4e38caa90c4366916d2f93a7191c83e38b169</span><span class="fn-ext">.zip</span></div><div class="fsub"><span class="k">trace_key</span><span class="kk">ab005b51</span></div></div></td>
+            <td><span class="st"><span class="dot"></span>ready</span></td>
+            <td>
+              <div class="facts">
+                <span class="fact f1"><b>8</b><i>操作</i></span><span class="fsep">·</span>
+                <span class="fact f2"><b>15</b><i>快照</i></span><span class="fsep">·</span>
+                <span class="fact f3"><b>1</b><i>帧</i></span>
+              </div>
+            </td>
+            <td class="c-size"><div class="sz"><span class="track"><span class="fill" style="width:56px"></span></span><b>19.7</b><em class="u">MB</em></div></td>
+            <td><div class="c-time"><span class="d">2026-11-08</span><span class="t">09:33:15</span></div></td>
+            <td class="c-act">
+              <button class="ico" type="button" aria-label="打开 ab005b51" title="打开">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="square"><path d="M6.3 9.7 13 3"/><path d="M7.7 3H13v5.3"/></svg>
+              </button>
+              <button class="ico del" type="button" aria-label="删除 ab005b51" title="删除（含原始 zip）">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="square"><path d="M2.6 4.3h10.8"/><path d="M6.3 4.3V2.7h3.4v1.6"/><path d="M4.3 4.3l.7 9h6l.7-9"/></svg>
+              </button>
+            </td>
+          </tr>
+
+          <tr class="row" tabindex="0">
+            <td>
+              <div class="namebox" title="7d055c0164da444935efdaf43a2cf3230dc2d7e94741cfba0cdb552d0b00cec2.zip"><div class="fn"><span class="fn-head">7d055c01</span><span class="fn-tail">64da444935efdaf43a2cf3230dc2d7e94741cfba0cdb552d0b00cec2</span><span class="fn-ext">.zip</span></div><div class="fsub"><span class="k">trace_key</span><span class="kk">7d055c01</span></div></div></td>
+            <td><span class="st"><span class="dot"></span>ready</span></td>
+            <td>
+              <div class="facts">
+                <span class="fact f1"><b>11</b><i>操作</i></span><span class="fsep">·</span>
+                <span class="fact f2"><b>20</b><i>快照</i></span><span class="fsep">·</span>
+                <span class="fact f3"><b>1</b><i>帧</i></span>
+              </div>
+            </td>
+            <td class="c-size"><div class="sz"><span class="track"><span class="fill" style="width:2px"></span></span><b>11</b><em class="u">KB</em></div></td>
+            <td><div class="c-time"><span class="d">2026-11-08</span><span class="t">09:33:06</span></div></td>
+            <td class="c-act">
+              <button class="ico" type="button" aria-label="打开 7d055c01" title="打开">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="square"><path d="M6.3 9.7 13 3"/><path d="M7.7 3H13v5.3"/></svg>
+              </button>
+              <button class="ico del" type="button" aria-label="删除 7d055c01" title="删除（含原始 zip）">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="square"><path d="M2.6 4.3h10.8"/><path d="M6.3 4.3V2.7h3.4v1.6"/><path d="M4.3 4.3l.7 9h6l.7-9"/></svg>
+              </button>
+            </td>
+          </tr>
+
+          <tr class="row" tabindex="0">
+            <td>
+              <div class="namebox" title="5a02c4ee374fa62141ffcb9daf92dfb88d59a5d6de93091a94ddd8da9d0d8c98.zip"><div class="fn"><span class="fn-head">5a02c4ee</span><span class="fn-tail">374fa62141ffcb9daf92dfb88d59a5d6de93091a94ddd8da9d0d8c98</span><span class="fn-ext">.zip</span></div><div class="fsub"><span class="k">trace_key</span><span class="kk">5a02c4ee</span></div></div></td>
+            <td><span class="st"><span class="dot"></span>ready</span></td>
+            <td>
+              <div class="facts">
+                <span class="fact f1"><b>42</b><i>操作</i></span><span class="fsep">·</span>
+                <span class="fact f2"><b>240</b><i>快照</i></span><span class="fsep">·</span>
+                <span class="fact f3"><b>4</b><i>帧</i></span>
+              </div>
+            </td>
+            <td class="c-size"><div class="sz"><span class="track"><span class="fill" style="width:27px"></span></span><b>8.9</b><em class="u">MB</em></div></td>
+            <td><div class="c-time"><span class="d">2026-11-08</span><span class="t">09:33:06</span></div></td>
+            <td class="c-act">
+              <button class="ico" type="button" aria-label="打开 5a02c4ee" title="打开">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="square"><path d="M6.3 9.7 13 3"/><path d="M7.7 3H13v5.3"/></svg>
+              </button>
+              <button class="ico del" type="button" aria-label="删除 5a02c4ee" title="删除（含原始 zip）">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="square"><path d="M2.6 4.3h10.8"/><path d="M6.3 4.3V2.7h3.4v1.6"/><path d="M4.3 4.3l.7 9h6l.7-9"/></svg>
+              </button>
+            </td>
+          </tr>
+
+          <tr class="row" tabindex="0">
+            <td>
+              <div class="namebox" title="53bb7b120ff856c8a488ff1eba544c293c54a57ef9d4cd5fccd17e86c971d39a.zip"><div class="fn"><span class="fn-head">53bb7b12</span><span class="fn-tail">0ff856c8a488ff1eba544c293c54a57ef9d4cd5fccd17e86c971d39a</span><span class="fn-ext">.zip</span></div><div class="fsub"><span class="k">trace_key</span><span class="kk">53bb7b12</span></div></div></td>
+            <td><span class="st"><span class="dot"></span>ready</span></td>
+            <td>
+              <div class="facts">
+                <span class="fact f1"><b>69</b><i>操作</i></span><span class="fsep">·</span>
+                <span class="fact f2"><b>341</b><i>快照</i></span><span class="fsep">·</span>
+                <span class="fact f3"><b>4</b><i>帧</i></span>
+              </div>
+            </td>
+            <td class="c-size"><div class="sz"><span class="track"><span class="fill" style="width:24px"></span></span><b>8.1</b><em class="u">MB</em></div></td>
+            <td><div class="c-time"><span class="d">2026-11-08</span><span class="t">09:33:06</span></div></td>
+            <td class="c-act">
+              <button class="ico" type="button" aria-label="打开 53bb7b12" title="打开">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="square"><path d="M6.3 9.7 13 3"/><path d="M7.7 3H13v5.3"/></svg>
+              </button>
+              <button class="ico del" type="button" aria-label="删除 53bb7b12" title="删除（含原始 zip）">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="square"><path d="M2.6 4.3h10.8"/><path d="M6.3 4.3V2.7h3.4v1.6"/><path d="M4.3 4.3l.7 9h6l.7-9"/></svg>
+              </button>
+            </td>
+          </tr>
+
+          <tr class="row" tabindex="0">
+            <td>
+              <div class="namebox" title="32e052e58ccbc35a8cea825916bcfac6acaaead514001c6a38ee11ef8e0dc9fb.zip"><div class="fn"><span class="fn-head">32e052e5</span><span class="fn-tail">8ccbc35a8cea825916bcfac6acaaead514001c6a38ee11ef8e0dc9fb</span><span class="fn-ext">.zip</span></div><div class="fsub"><span class="k">trace_key</span><span class="kk">32e052e5</span></div></div></td>
+            <td><span class="st"><span class="dot"></span>ready</span></td>
+            <td>
+              <div class="facts">
+                <span class="fact f1"><b>8</b><i>操作</i></span><span class="fsep">·</span>
+                <span class="fact f2"><b>13</b><i>快照</i></span><span class="fsep">·</span>
+                <span class="fact f3"><b>1</b><i>帧</i></span>
+              </div>
+            </td>
+            <td class="c-size"><div class="sz"><span class="track"><span class="fill" style="width:18px"></span></span><b>6.1</b><em class="u">MB</em></div></td>
+            <td><div class="c-time"><span class="d">2026-11-08</span><span class="t">09:33:05</span></div></td>
+            <td class="c-act">
+              <button class="ico" type="button" aria-label="打开 32e052e5" title="打开">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="square"><path d="M6.3 9.7 13 3"/><path d="M7.7 3H13v5.3"/></svg>
+              </button>
+              <button class="ico del" type="button" aria-label="删除 32e052e5" title="删除（含原始 zip）">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="square"><path d="M2.6 4.3h10.8"/><path d="M6.3 4.3V2.7h3.4v1.6"/><path d="M4.3 4.3l.7 9h6l.7-9"/></svg>
+              </button>
+            </td>
+          </tr>
+
+        </tbody>
+        <tfoot>
+          <tr>
+            <td><span class="lab"><em>TOTAL</em>合计 · 6 个 trace</span></td>
+            <td></td>
+            <td>
+              <div class="facts">
+                <span class="fact f1"><b>142</b><i>操作</i></span><span class="fsep">·</span>
+                <span class="fact f2"><b>636</b><i>快照</i></span><span class="fsep">·</span>
+                <span class="fact f3"><b>12</b><i>帧</i></span>
+              </div>
+            </td>
+            <td class="c-size"><div class="sz"><b>43.8</b><em class="u">MB</em></div></td>
+            <td><div class="c-time"><span class="t" style="color:var(--ink-3)">6 / 6 ready</span></div></td>
+            <td class="c-act"></td>
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+  </section>
+
+  <!-- 页脚 -->
+  <footer class="foot">
+    <div class="keys">
+      <span><b>↑↓</b> 选择</span>
+      <span><b>↵</b> 打开</span>
+      <span><b>⌫</b> 删除</span>
+    </div>
+    <div class="r">本地单机 · 无需登录 · 数据不出本机</div>
+  </footer>
+
+</div>
+
+<script>
+(function () {
+  var intake = document.getElementById('intake');
+  var pick = document.getElementById('pick');
+  var file = document.getElementById('file');
+  if (!intake || !pick || !file) return;
+
+  var depth = 0;
+  function over(on) { intake.classList.toggle('is-over', on); }
+
+  ['dragenter', 'dragover'].forEach(function (t) {
+    intake.addEventListener(t, function (e) {
+      e.preventDefault();
+      if (t === 'dragenter') depth++;
+      over(true);
+    });
+  });
+  intake.addEventListener('dragleave', function (e) {
+    e.preventDefault();
+    depth = Math.max(0, depth - 1);
+    if (depth === 0) over(false);
+  });
+  intake.addEventListener('drop', function (e) {
+    e.preventDefault();
+    depth = 0;
+    over(false);
+  });
+  pick.addEventListener('click', function () { file.click(); });
+  file.addEventListener('change', function () { file.value = ''; });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,222 @@
+@import "tailwindcss" source(none);
+@source "../src";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+/*
+ * traceview 设计系统 —— 迁移自旧版 `V2/frontend/src/styles.css`
+ * ============================================================
+ * 旧版视觉语言被验证过"人眼看得舒服"，所以**保留它的配色与层级手法**，
+ * 只修三个实测缺陷：
+ *
+ *   1. border 对比度 1.43 → 拆成两档（发丝线 / 可见分隔线）
+ *   2. accent 被当成暖橙强调色，但它同时是 shadcn 的"悬停底色"
+ *      → accent 归还中性，另立 mark 承载"操作目标"的强调
+ *   3. 字体全走 Google CDN 且中文 Noto 没真正加载
+ *      → 全系统栈，零外部请求
+ *
+ * 层级沿用旧版的 5 级（预览区比 chrome 更深，让白色页面跳出来）：
+ *   14%  预览区   ← 反向突出内容
+ *   16%  侧边栏
+ *   20%  页面底
+ *   24%  卡片
+ *   26%  浮层
+ */
+
+@theme inline {
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --radius-2xl: calc(var(--radius) + 8px);
+
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-panel: var(--panel);
+  --color-card: var(--card);
+  --color-card-foreground: var(--foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--foreground);
+  --color-preview: var(--preview);
+  /*: 选中/激活态表面。与 accent（悬停）刻意区分：
+     悬停只是"手指划过去"，选中要一直亮着，所以再高一档。 */
+  --color-raised: var(--raised);
+
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-mark: var(--mark);
+  --color-mark-foreground: var(--mark-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-faint-foreground: var(--faint-foreground);
+
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-border: var(--sidebar-border);
+
+  --color-success: var(--success);
+  --color-success-foreground: var(--success-foreground);
+  --color-warning: var(--warning);
+  --color-warning-foreground: var(--warning-foreground);
+  --color-danger: var(--danger);
+  --color-danger-foreground: var(--danger-foreground);
+  --color-destructive: var(--danger);
+  --color-destructive-foreground: var(--danger-foreground);
+  --color-info: var(--info);
+  --color-info-foreground: var(--info-foreground);
+
+  /* 系统字体栈：中英同源，无 FOUT，内网可用 */
+  --font-sans:
+    ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  --font-mono:
+    ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+
+  /* 字号 5 级。
+   * ★ 最小档定 11px 而不是 10px：旧版 374 处 text-[10px] 是"看不清"的
+   * 直接原因（10px 中文在 96dpi 下笔画会粘连）。11px 是本产品的下限，
+   * 再小就只能靠放大镜了。 */
+  --text-2xs: 0.6875rem; /* 11px */
+  --text-2xs--line-height: 1rem;
+  --text-xs: 0.75rem; /* 12px */
+  --text-xs--line-height: 1.125rem;
+  --text-sm: 0.8125rem; /* 13px */
+  --text-sm--line-height: 1.25rem;
+  --text-base: 0.9375rem; /* 15px */
+  --text-base--line-height: 1.5rem;
+  --text-lg: 1.0625rem; /* 17px */
+  --text-lg--line-height: 1.5rem;
+  --text-2xl: 1.5rem;
+  --text-2xl--line-height: 2rem;
+}
+
+:root {
+  --radius: 0.625rem;
+
+  /* 色相沿用旧版 195（青绿），只把彩度降一档：
+   * 旧版 0.020–0.022 在暗色下会让整屏偏"军绿"，降到 0.008–0.012 更干净，
+   * 但保留了青底而不是中性灰——这是旧版"高级感"的来源。 */
+  --preview: oklch(0.14 0.012 195);
+  --sidebar: oklch(0.16 0.012 195);
+  --background: oklch(0.2 0.012 195);
+  --card: oklch(0.24 0.013 195);
+  --panel: oklch(0.24 0.013 195);
+  --popover: oklch(0.26 0.014 195);
+  --raised: oklch(0.28 0.014 195);
+
+  --foreground: oklch(0.95 0.008 195);
+  --muted-foreground: oklch(0.7 0.015 195);
+  --faint-foreground: oklch(0.6 0.015 195);
+
+  --border: oklch(0.32 0.014 195); /* 发丝线：卡片轮廓、分区 */
+  --border-strong: oklch(0.42 0.016 195); /* 可见分隔：表格横线、树导引 */
+  --input: oklch(0.34 0.014 195);
+  --ring: oklch(0.78 0.13 210);
+
+  --primary: oklch(0.78 0.13 210); /* 青 · 可交互 / 选中 */
+  --primary-foreground: oklch(0.17 0.03 210);
+
+  /* ★ mark：操作目标的强调色（旧版的 accent 暖橙挪到这里，更贴合语义） */
+  --mark: oklch(0.8 0.135 68);
+  --mark-foreground: oklch(0.18 0.03 68);
+
+  /* ★ accent 归还 shadcn 语义：悬停底色，不承载信息 */
+  --accent: oklch(0.28 0.014 195);
+  --accent-foreground: oklch(0.95 0.008 195);
+  --muted: oklch(0.25 0.013 195);
+  --secondary: oklch(0.28 0.014 195);
+
+  --sidebar-foreground: oklch(0.85 0.012 195);
+  --sidebar-accent: oklch(0.24 0.014 195);
+  --sidebar-border: oklch(0.26 0.014 195);
+
+  --success: oklch(0.72 0.16 160);
+  --success-foreground: oklch(0.16 0.03 160);
+  --warning: oklch(0.8 0.14 75);
+  --warning-foreground: oklch(0.18 0.03 75);
+  --danger: oklch(0.68 0.19 25);
+  --danger-foreground: oklch(0.98 0 0);
+  --info: oklch(0.74 0.11 220);
+  --info-foreground: oklch(0.16 0.03 220);
+
+  color-scheme: dark;
+}
+
+.dark {
+  color-scheme: dark;
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    @apply bg-background text-foreground font-sans text-sm;
+    -webkit-font-smoothing: antialiased;
+    font-variant-numeric: tabular-nums;
+  }
+
+  h1,
+  h2,
+  h3 {
+    letter-spacing: -0.011em;
+  }
+
+  ::selection {
+    background-color: color-mix(in oklch, var(--primary) 30%, transparent);
+  }
+
+  :focus-visible {
+    @apply outline-none ring-1 ring-ring ring-offset-1 ring-offset-background;
+  }
+}
+
+/** 等宽 + 数字对齐：trace_key、selector、seq。 */
+@utility mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+}
+
+/** 极细分隔线（长表格行内）。 */
+@utility hairline {
+  border-color: color-mix(in oklch, var(--border) 60%, transparent);
+}
+
+/** 细滚动条。 */
+.scroll {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in oklch, var(--border-strong) 70%, transparent) transparent;
+}
+.scroll::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.scroll::-webkit-scrollbar-thumb {
+  border-radius: 9999px;
+  background: color-mix(in oklch, var(--border-strong) 70%, transparent);
+}
+.scroll::-webkit-scrollbar-thumb:hover {
+  background: var(--border-strong);
+}
+.scroll::-webkit-scrollbar-track {
+  background: transparent;
+}

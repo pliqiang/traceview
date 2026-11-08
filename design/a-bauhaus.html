@@ -1,0 +1,689 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="dark">
+<title>traceview · 导入 &amp; 列表</title>
+<style>
+/* ============================================================
+   traceview — 列表页  /  方向 A：包豪斯几何（暗色）
+   规则：几何形态承担结构；三原色只做"信号"，绝不铺面。
+   画布 1600×950，auto-scale + letterbox
+   ============================================================ */
+
+*,*::before,*::after{box-sizing:border-box}
+
+:root{
+  /* ---------- 暗底（青绿倾向） ---------- */
+  --bg:        oklch(20%   .012 195);
+  --bg-2:      oklch(23.4% .013 195);
+  --bg-3:      oklch(27%   .014 195);
+  --bg-head:   oklch(21.8% .012 195);
+  --line:      oklch(32%   .015 195);
+  --line-2:    oklch(27.2% .014 195);
+
+  /* ---------- 墨色（实测对比度：11px 正文 ≥ 4.5:1） ---------- */
+  --ink:       oklch(97%   .005 195);   /* 15.3 : 1 */
+  --ink-2:     oklch(85%   .010 195);   /* 10.6 : 1 */
+  --ink-3:     oklch(75%   .012 195);   /*  7.4 : 1 */
+  --ink-4:     oklch(66%   .012 195);   /*  5.4 : 1  正文最小字重 */
+  --ink-5:     oklch(56%   .010 195);   /*  3.6 : 1  仅装饰 / 分隔 */
+
+  /* ---------- 主色青 ---------- */
+  --cyan:      oklch(78%   .13  210);
+  --cyan-2:    oklch(66%   .11  210);
+
+  /* ---------- 包豪斯三原色（信号色） ---------- */
+  --red:       #E63946;
+  --yellow:    #FFB703;
+  --blue:      #0077B6;
+  --blue-ink:  oklch(70%   .125 240);   /* 仅用于文字，保证对比 */
+
+  --sans: "Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei",sans-serif;
+  --disp: "Century Gothic","Futura","Poppins","Manrope","Segoe UI Variable Display","Microsoft YaHei UI",sans-serif;
+  --mono: "Cascadia Mono",Consolas,"Courier New",monospace;
+}
+
+html,body{height:100%;margin:0}
+body{
+  background:oklch(15.5% .010 195);
+  display:grid;place-items:center;
+  overflow:hidden;
+  font-family:var(--sans);
+  color:var(--ink-2);
+  -webkit-font-smoothing:antialiased;
+  font-variant-numeric:tabular-nums;
+}
+
+/* ---------- 固定画布 ---------- */
+.stage{
+  position:relative;
+  width:1600px;height:950px;
+  padding:34px 40px;
+  background:var(--bg);
+  transform-origin:center center;
+  display:flex;flex-direction:column;
+  overflow:hidden;
+  font-size:13px;line-height:1.45;
+}
+
+/* 背景保持纯色：本页信息密度高，任何背景几何都会在面板接缝处露出硬边，
+   与"几何承担结构"的规则冲突。几何只出现在有语义的位置（logomark / 指标 / 徽章）。 */
+.stage>*{position:relative;z-index:1}
+
+/* ============================================================
+   1. 顶栏
+   ============================================================ */
+.top{
+  height:54px;flex:0 0 54px;
+  display:flex;align-items:center;justify-content:space-between;
+  border-bottom:1px solid var(--line-2);
+}
+.brand{display:flex;align-items:center;gap:14px}
+
+/* logomark：圆 / 三角 / 方 —— 纯 CSS 几何 */
+.mark{position:relative;width:34px;height:34px;flex:0 0 34px}
+.mark i{position:absolute;display:block}
+.mark .m-c{left:0;top:3px;width:15px;height:15px;border-radius:50%;background:var(--cyan)}
+.mark .m-t{left:4px;bottom:2px;width:16px;height:14px;background:var(--yellow);clip-path:polygon(50% 0,100% 100%,0 100%)}
+.mark .m-s{right:0;top:7px;width:14px;height:20px;background:var(--blue)}
+
+.wordmark{
+  font-family:var(--disp);font-size:21px;font-weight:700;
+  letter-spacing:.2px;color:var(--ink);line-height:1;padding-bottom:2px;
+}
+.brand-rule{width:1px;height:20px;background:var(--line);margin:0 2px}
+.brand-sub{
+  font-size:11.5px;color:var(--ink-4);letter-spacing:.2px;
+  display:flex;align-items:center;gap:9px;white-space:nowrap;
+}
+.brand-sub b{color:var(--ink-3);font-weight:500}
+.tick{width:3px;height:3px;background:var(--ink-5);display:block;border-radius:50%}
+
+.top-right{display:flex;align-items:center;gap:12px}
+.parser-chip{
+  display:inline-flex;align-items:center;gap:7px;
+  height:26px;padding:0 10px;border:1px solid var(--line);
+  font-family:var(--mono);font-size:11.5px;color:var(--ink-3);white-space:nowrap;
+}
+.parser-chip i{width:5px;height:5px;background:var(--cyan);display:block}
+.icon-btn{
+  width:30px;height:30px;display:grid;place-items:center;
+  background:transparent;border:1px solid var(--line);color:var(--ink-3);
+  border-radius:2px;cursor:pointer;padding:0;
+}
+.icon-btn:hover{border-color:var(--ink-4);color:var(--ink-2)}
+
+/* ============================================================
+   2. 上传区（整块可拖拽）
+   ============================================================ */
+.upload{
+  margin-top:22px;flex:0 0 132px;
+  display:grid;grid-template-columns:184px 1fr auto;align-items:center;
+  gap:26px;padding:0 28px 0 26px;
+  background:var(--bg-2);border:1px solid var(--line);
+  position:relative;cursor:pointer;
+  transition:background .12s linear,border-color .12s linear;
+}
+.upload:hover,.upload.is-over{border-color:var(--cyan-2);background:var(--bg-3)}
+.upload.is-over{background:oklch(28% .022 200)}
+
+/* 四角裁切标记：几何化的落点提示，替代虚线框 */
+.corner{position:absolute;width:7px;height:7px;background:var(--cyan);opacity:.5}
+.corner.tl{left:-1px;top:-1px}
+.corner.tr{right:-1px;top:-1px}
+.corner.bl{left:-1px;bottom:-1px}
+.corner.br{right:-1px;bottom:-1px}
+.upload:hover .corner,.upload.is-over .corner{opacity:1}
+
+/* 左侧构成：蓝方 + 黄三角 + 青圆 */
+.comp{position:relative;width:118px;height:86px;justify-self:start}
+.comp .sq{position:absolute;left:2px;top:16px;width:52px;height:52px;background:var(--blue)}
+.comp .tr{position:absolute;left:38px;top:2px;width:48px;height:42px;background:var(--yellow);clip-path:polygon(50% 0,100% 100%,0 100%)}
+.comp .ci{position:absolute;left:54px;top:32px;width:44px;height:44px;border-radius:50%;background:var(--cyan)}
+.comp .ln{position:absolute;left:0;bottom:0;width:118px;height:1px;background:var(--line)}
+.comp .pn{position:absolute;left:102px;top:16px;width:16px;height:52px;border:1px solid var(--line);border-left:none}
+
+.upload-copy{min-width:0}
+.upload-copy h1{
+  margin:0 0 7px;font-family:var(--disp);
+  font-size:21px;font-weight:700;letter-spacing:.1px;
+  color:var(--ink);line-height:1.2;
+}
+.upload-copy h1 em{font-style:normal;color:var(--cyan);border-bottom:2px solid var(--cyan);padding-bottom:1px}
+.upload-note{
+  margin:0;font-size:12.5px;color:var(--ink-3);letter-spacing:.2px;
+  display:flex;align-items:center;gap:9px;white-space:nowrap;
+}
+.upload-note .sep{color:var(--cyan-2)}
+.upload-note b{color:var(--ink-2);font-weight:600;font-variant-numeric:tabular-nums}
+
+.upload-cta{display:flex;flex-direction:column;align-items:flex-end;gap:8px}
+.btn-primary{
+  display:inline-flex;align-items:center;gap:9px;
+  height:44px;padding:0 20px;background:var(--blue);
+  color:#fff;border:none;border-radius:2px;
+  font-family:var(--sans);font-size:13.5px;font-weight:600;letter-spacing:.3px;
+  cursor:pointer;white-space:nowrap;
+}
+.btn-primary:hover{background:oklch(50% .13 240)}
+.btn-primary svg{display:block}
+.cta-hint{font-size:11px;color:var(--ink-4);letter-spacing:.2px}
+
+/* ============================================================
+   3. 指标 —— 五格拼图（色条=通道，形状=语义，溢出色块=构成）
+   ============================================================ */
+.metrics{
+  margin-top:18px;flex:0 0 104px;
+  display:grid;grid-template-columns:repeat(5,1fr);
+  gap:1px;background:var(--line-2);border:1px solid var(--line-2);
+}
+.metric{
+  position:relative;overflow:hidden;background:var(--bg-2);
+  padding:13px 18px 12px;
+  display:flex;flex-direction:column;justify-content:space-between;
+}
+/* 顶部 2px 信号条：五格连读就是一条 三原色 索引 */
+.metric::before{
+  content:"";position:absolute;left:0;top:0;height:2px;width:100%;
+  background:var(--sig,var(--ink-2));
+}
+/* 几何构成：圆 / 方 / 三角，纯色 10% 透出 */
+.bleed{position:absolute;pointer-events:none;opacity:.11}
+.bleed.circle{width:120px;height:120px;border-radius:50%;right:-44px;bottom:-58px}
+.bleed.square{width:98px;height:98px;right:-42px;bottom:-48px;transform:rotate(45deg)}
+.bleed.tri{width:124px;height:106px;right:-42px;bottom:-46px;clip-path:polygon(50% 0,100% 100%,0 100%)}
+
+.m-top{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.m-label{font-size:11px;font-weight:600;letter-spacing:1.1px;color:var(--ink-3);white-space:nowrap}
+
+/* 形状语义：方=全集 · 圆=就绪 · 三角=失败 · 菱形=操作 · 点阵=快照 */
+.m-shape{position:relative;width:16px;height:16px;flex:0 0 16px}
+.m-shape i{position:absolute;display:block}
+.s-outline{inset:1px;border:1.5px solid var(--ink-2)}
+.s-circle{inset:1px;border-radius:50%;background:var(--cyan)}
+.s-tri{inset:1px;clip-path:polygon(50% 0,100% 100%,0 100%);background:var(--red);opacity:.85}
+.s-diamond{inset:3px;transform:rotate(45deg);background:var(--yellow)}
+.dots{inset:1px;display:grid;grid-template-columns:1fr 1fr;gap:3px}
+.dots i{position:static;background:var(--yellow);width:100%;height:6px}
+
+.m-num{
+  font-family:var(--disp);font-size:38px;font-weight:700;line-height:.95;
+  color:var(--ink);letter-spacing:-1px;
+  display:flex;align-items:baseline;gap:8px;
+}
+.m-num small{
+  font-family:var(--sans);font-size:11px;font-weight:500;letter-spacing:.6px;
+  color:var(--ink-4);transform:translateY(-2px);
+}
+.m-num.c-cyan{color:var(--cyan)}
+.m-num.c-yellow{color:var(--yellow)}
+.m-num.c-blue{color:var(--blue-ink)}
+.m-num.c-zero{color:var(--ink-4)}
+
+.m-foot{display:flex;align-items:center;gap:6px;height:15px;font-size:11px;color:var(--ink-4);letter-spacing:.2px;white-space:nowrap}
+.pips{display:flex;gap:3px}
+.pips i{width:6px;height:6px;background:var(--cyan);display:block}
+.pips i.off{background:var(--line)}
+
+/* ============================================================
+   4. 表格面板
+   ============================================================ */
+.panel{
+  margin-top:18px;flex:1 1 auto;min-height:0;
+  display:flex;flex-direction:column;
+  background:var(--bg-2);border:1px solid var(--line-2);
+}
+.panel-head{
+  flex:0 0 50px;display:flex;align-items:center;justify-content:space-between;
+  padding:0 20px;border-bottom:1px solid var(--line-2);background:var(--bg-head);
+}
+.panel-title{display:flex;align-items:center;gap:11px}
+
+/* 小节标记 = 2×2 纯色块拼贴（与 logomark 同源） */
+.mosaic{
+  width:18px;height:18px;flex:0 0 18px;
+  display:grid;grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr;gap:2px;
+}
+.mosaic i{display:block}
+.mosaic i:nth-child(1){background:var(--blue)}
+.mosaic i:nth-child(2){background:var(--yellow)}
+.mosaic i:nth-child(3){background:var(--red)}
+.mosaic i:nth-child(4){background:var(--cyan)}
+
+.panel-title h2{margin:0;font-size:13px;font-weight:600;letter-spacing:1.2px;color:var(--ink)}
+.panel-title .count{
+  font-family:var(--mono);font-size:11px;color:var(--ink-3);
+  border:1px solid var(--line);padding:1px 6px;line-height:1.5;
+}
+.panel-tools{display:flex;align-items:center;gap:16px}
+.legend{display:flex;align-items:center;gap:8px;font-size:11px;color:var(--ink-4);white-space:nowrap}
+.legend .pips i{width:7px;height:7px}
+.sort-ish{display:inline-flex;align-items:center;gap:7px;font-size:11.5px;color:var(--ink-3);letter-spacing:.2px;white-space:nowrap}
+.arw{width:0;height:0;border-left:4px solid transparent;border-right:4px solid transparent;border-top:5px solid var(--cyan);display:block}
+
+/* ---- 6 列栅格：合计 1518（面板内宽，实测内容 + 40 内距 + 均分余量） ----
+   名称 566：64 位 sha + .zip 实测 468（mono@12px），再窄就必须截断
+   内容 306：三个定宽子列，数字右对齐 → 跨行竖向对齐，可竖着扫
+   操作 176：按 4 个 28px 图标预留（未来加"下载/重新解析"不动表格结构）
+   名称占比 37%（旧版缺陷为 67%） ---- */
+:root{
+  --col-name:566px;
+  --col-state:124px;
+  --col-body:306px;
+  --col-size:148px;
+  --col-time:198px;
+  --col-act:176px;
+}
+.thead,.trow{
+  display:grid;
+  grid-template-columns:var(--col-name) var(--col-state) var(--col-body) var(--col-size) var(--col-time) var(--col-act);
+  align-items:center;
+}
+.thead{flex:0 0 42px;border-bottom:1px solid var(--line);background:var(--bg-head)}
+.thead>div{
+  padding:0 20px;font-size:11px;font-weight:600;letter-spacing:1.1px;color:var(--ink-4);
+  white-space:nowrap;
+}
+.thead .th-time{display:flex;align-items:center;gap:6px}
+.thead .th-time .arw{border-left-width:3.5px;border-right-width:3.5px;border-top:4.5px solid var(--ink-5)}
+
+.tbody{flex:1 1 auto;min-height:0;display:flex;flex-direction:column}
+.trow{
+  flex:0 0 66px;border-bottom:1px solid var(--line-2);
+  position:relative;cursor:pointer;
+  transition:background .1s linear;
+}
+.trow:last-child{border-bottom:none}
+.trow:hover,.trow.demo{background:var(--bg-3)}
+/* hover 游标 = 左侧 2px 竖线 */
+.trow::before{content:"";position:absolute;left:0;top:0;bottom:0;width:2px;background:transparent}
+.trow:hover::before,.trow.demo::before{background:var(--cyan)}
+.trow>div{padding:0 20px;min-width:0}
+
+/* ---------- 名称：sha 三段着色，前 8 位 = 身份 ---------- */
+.c-name{display:flex;flex-direction:column;justify-content:center;gap:5px}
+.fn{
+  font-family:var(--mono);font-size:12px;line-height:1.15;letter-spacing:-.15px;
+  white-space:nowrap;overflow:hidden;display:flex;align-items:baseline;
+}
+/* 8 位前缀 = 身份（最亮）；中段 = 噪声（压暗）；尾部 = 收束；.zip 最弱
+   中段用 4.0:1 的"弱但仍可读"一级，而不是直接掉到装饰灰 */
+.fn .h{color:var(--ink);font-weight:700}
+.fn .m{color:oklch(62% .010 195)}
+.fn .t{color:var(--ink-4)}
+.fn .z{color:var(--ink-5)}
+
+.fk{display:flex;align-items:center;gap:7px;font-size:11px;line-height:1.3;white-space:nowrap}
+.fk .k{color:var(--ink-5);font-size:11px;letter-spacing:.2px}
+.fk .site{color:var(--ink-4);font-family:var(--mono);font-size:11px;letter-spacing:0}
+.fk .dot{width:3px;height:3px;background:var(--ink-5);display:block;border-radius:50%}
+.fk .v{font-family:var(--mono);font-size:11.5px;color:var(--cyan-2);letter-spacing:.2px}
+
+/* ---------- 状态徽章：单行不折（宽度按最宽状态 "failed" 预留） ---------- */
+.badge{
+  display:inline-flex;align-items:center;gap:6px;
+  height:24px;padding:0 9px 0 8px;border-radius:1px;
+  border:1px solid rgb(117 205 224 / .45);color:var(--cyan);
+  font-family:var(--mono);font-size:11.5px;font-weight:600;letter-spacing:.2px;
+  white-space:nowrap;line-height:1;flex:0 0 auto;
+}
+.badge .sq{width:6px;height:6px;background:var(--cyan);display:block;flex:0 0 6px}
+.badge.failed{border-color:rgb(230 57 70 / .55);color:var(--red)}
+.badge.failed .sq{background:var(--red)}
+
+/* ---------- 内容：三个定宽子列，数字右对齐 → 跨行竖向可扫 ---------- */
+.c-body{
+  display:grid;grid-template-columns:74px 14px 84px 14px 56px;
+  align-items:baseline;justify-content:start;
+  white-space:nowrap;
+}
+.cnt{display:flex;align-items:baseline;justify-content:flex-end;gap:4px}
+.cnt .n{font-family:var(--mono);font-size:13.5px;font-weight:600;color:var(--ink);letter-spacing:-.2px}
+.cnt .u{font-size:11px;color:var(--ink-4);letter-spacing:.4px}
+.cnt.third{justify-content:flex-start}
+.csep{color:var(--cyan-2);opacity:.6;font-size:12px;line-height:1;text-align:center;transform:translateY(-1px)}
+
+/* ---------- 大小：右对齐，数字与单位同基线、不换行 ---------- */
+.c-size{display:flex;align-items:baseline;justify-content:flex-end;gap:5px;white-space:nowrap}
+.c-size .n{font-family:var(--mono);font-size:13px;font-weight:600;color:var(--ink-2)}
+.c-size .u{font-size:11px;color:var(--ink-4);letter-spacing:.4px;min-width:19px;text-align:left}
+.thead .th-num{text-align:right}
+
+/* ---------- 时间：日期 / 时刻 / 秒 三级弱化，严格单行 ---------- */
+.c-time{display:flex;align-items:baseline;justify-content:flex-end;white-space:nowrap;font-family:var(--mono);font-size:12.5px;letter-spacing:-.2px}
+.c-time .d{color:var(--ink-3);margin-right:9px}
+.c-time .tm{color:var(--ink-2)}
+.c-time .s{color:var(--ink-3)}
+.thead .th-time{justify-content:flex-end}
+
+/* ---------- 操作：悬停出现 ---------- */
+.c-act{display:flex;align-items:center;gap:8px}
+.act{
+  width:28px;height:28px;display:grid;place-items:center;
+  background:transparent;border:1px solid var(--line);color:var(--ink-3);
+  border-radius:2px;cursor:pointer;padding:0;opacity:0;
+  transition:opacity .1s linear,border-color .1s linear,color .1s linear;
+}
+.trow:hover .act,.trow.demo .act{opacity:1}
+.act:hover{border-color:var(--cyan-2);color:var(--cyan)}
+.act.del:hover{border-color:rgb(230 57 70 / .65);color:var(--red)}
+.act:focus-visible{opacity:1;outline:2px solid var(--cyan);outline-offset:1px}
+
+/* ---------- 面板脚 ---------- */
+.panel-foot{
+  flex:0 0 44px;display:flex;align-items:center;justify-content:space-between;
+  padding:0 20px;border-top:1px solid var(--line-2);background:var(--bg-head);
+  font-size:11px;color:var(--ink-3);letter-spacing:.3px;
+}
+.panel-foot .l{display:flex;align-items:center;gap:10px;white-space:nowrap}
+.panel-foot b{color:var(--ink);font-weight:600;font-family:var(--mono);font-size:11.5px}
+.panel-foot .dot{width:3px;height:3px;background:var(--ink-5);border-radius:50%;display:block}
+</style>
+</head>
+<body>
+<div class="stage" id="stage">
+
+  <!-- ===== 顶栏 ===== -->
+  <header class="top">
+    <div class="brand">
+      <div class="mark" aria-hidden="true">
+        <i class="m-c"></i><i class="m-t"></i><i class="m-s"></i>
+      </div>
+      <div class="wordmark">traceview</div>
+      <span class="brand-rule"></span>
+      <div class="brand-sub">
+        <span>本地索引</span><span class="tick"></span>
+        <span><b>无登录</b></span><span class="tick"></span>
+        <span>Playwright trace</span>
+      </div>
+    </div>
+    <div class="top-right">
+      <span class="parser-chip"><i></i>traceview/1</span>
+      <button class="icon-btn" aria-label="设置">
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+          <circle cx="8" cy="8" r="2.3"/><path d="M8 1.6v1.9M8 12.5v1.9M1.6 8h1.9M12.5 8h1.9M3.5 3.5l1.3 1.3M11.2 11.2l1.3 1.3M12.5 3.5l-1.3 1.3M4.8 11.2l-1.3 1.3"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- ===== 上传（整块可拖拽） ===== -->
+  <section class="upload" id="upload" role="button" tabindex="0" aria-label="拖入或上传 trace.zip">
+    <span class="corner tl"></span><span class="corner tr"></span>
+    <span class="corner bl"></span><span class="corner br"></span>
+
+    <div class="comp" aria-hidden="true">
+      <i class="sq"></i><i class="tr"></i><i class="ci"></i>
+      <i class="ln"></i><i class="pn"></i>
+    </div>
+
+    <div class="upload-copy">
+      <h1>把 <em>trace.zip</em> 拖到这里</h1>
+      <p class="upload-note">
+        <span>同步解析</span><span class="sep">·</span>
+        <span>单文件 <b>&lt; 200 MB</b></span><span class="sep">·</span>
+        <span>通常 <b>100 ms</b></span>
+      </p>
+    </div>
+
+    <div class="upload-cta">
+      <button class="btn-primary">
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+          <path d="M8 11V2.4M8 2.4L4.6 5.8M8 2.4l3.4 3.4"/><path d="M2.4 10.6v2.2a1 1 0 0 0 1 1h9.2a1 1 0 0 0 1-1v-2.2"/>
+        </svg>
+        上传 trace.zip
+      </button>
+      <span class="cta-hint">或点击选择文件</span>
+    </div>
+  </section>
+
+  <!-- ===== 指标 5 格 ===== -->
+  <section class="metrics">
+    <div class="metric" style="--sig:var(--ink-2)">
+      <i class="bleed square" style="background:var(--ink-2)"></i>
+      <div class="m-top">
+        <span class="m-label">全部 TRACE</span>
+        <span class="m-shape"><i class="s-outline"></i></span>
+      </div>
+      <div class="m-num">6<small>个文件</small></div>
+      <div class="m-foot">索引 6 个 zip 文件</div>
+    </div>
+
+    <div class="metric" style="--sig:var(--cyan)">
+      <i class="bleed circle" style="background:var(--cyan)"></i>
+      <div class="m-top">
+        <span class="m-label">就绪 READY</span>
+        <span class="m-shape"><i class="s-circle"></i></span>
+      </div>
+      <div class="m-num c-cyan">6<small>OF 6</small></div>
+      <div class="m-foot"><span class="pips"><i></i><i></i><i></i><i></i><i></i><i></i></span>全部可打开</div>
+    </div>
+
+    <div class="metric" style="--sig:var(--red)">
+      <i class="bleed tri" style="background:var(--red)"></i>
+      <div class="m-top">
+        <span class="m-label">失败 FAILED</span>
+        <span class="m-shape"><i class="s-tri"></i></span>
+      </div>
+      <div class="m-num c-zero">0<small>个</small></div>
+      <div class="m-foot">无解析失败</div>
+    </div>
+
+    <div class="metric" style="--sig:var(--yellow)">
+      <i class="bleed square" style="background:var(--yellow)"></i>
+      <div class="m-top">
+        <span class="m-label">总操作数 ACTIONS</span>
+        <span class="m-shape"><i class="s-diamond"></i></span>
+      </div>
+      <div class="m-num c-yellow">142<small>条</small></div>
+      <div class="m-foot">均 23.7 / trace</div>
+    </div>
+
+    <div class="metric" style="--sig:var(--blue)">
+      <i class="bleed circle" style="background:var(--blue)"></i>
+      <div class="m-top">
+        <span class="m-label">总快照数 SNAPSHOTS</span>
+        <span class="m-shape dots"><i></i><i></i><i></i><i></i></span>
+      </div>
+      <div class="m-num c-blue">636<small>张</small></div>
+      <div class="m-foot">均 106 / trace</div>
+    </div>
+  </section>
+
+  <!-- ===== 表格 ===== -->
+  <section class="panel">
+    <div class="panel-head">
+      <div class="panel-title">
+        <span class="mosaic" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+        <h2>TRACE 列表</h2>
+        <span class="count">6</span>
+      </div>
+      <div class="panel-tools">
+        <span class="legend">
+          <span class="pips"><i></i><i></i><i></i><i></i><i></i><i></i></span>
+          6 / 6 就绪
+        </span>
+        <span class="sort-ish"><span class="arw"></span>按时间倒序</span>
+      </div>
+    </div>
+
+    <div class="thead" role="row">
+      <div>名称</div>
+      <div>状态</div>
+      <div>内容</div>
+      <div class="th-num">大小</div>
+      <div class="th-time">时间<span class="arw"></span></div>
+      <div>操作</div>
+    </div>
+
+    <div class="tbody">
+
+      <div class="trow" role="row">
+        <div class="c-name">
+          <div class="fn"><span class="h">b4a30bc5</span><span class="m">a80fab0e14ec8c2dcc86901df1030b083280c658</span><span class="t">34c908658c252c78</span><span class="z">.zip</span></div>
+          <div class="fk"><span class="k">trace_key</span><span class="v">b4a30bc5</span><span class="dot"></span><span class="site">open-codereview.ai</span></div>
+        </div>
+        <div><span class="badge"><i class="sq"></i>ready</span></div>
+        <div class="c-body">
+          <span class="cnt"><span class="n">4</span><span class="u">操作</span></span>
+          <span class="csep">·</span>
+          <span class="cnt"><span class="n">7</span><span class="u">快照</span></span>
+          <span class="csep">·</span>
+          <span class="cnt third"><span class="n">1</span><span class="u">帧</span></span>
+        </div>
+        <div class="c-size"><span class="n">1.0</span><span class="u">MB</span></div>
+        <div class="c-time"><span class="d">2026-11-08</span><span class="tm">09:33<span class="s">:15</span></span></div>
+        <div class="c-act">
+          <button class="act" aria-label="打开"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M6.2 2.6H2.6v10.8h10.8V9.8"/><path d="M9.2 2.6h4.2v4.2M13.2 2.8L7.4 8.6"/></svg></button>
+          <button class="act del" aria-label="删除"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.6 4.4h10.8M6.2 2.6h3.6M4.2 4.4l.7 9.2h6.2l.7-9.2"/><path d="M6.6 7v4.2M9.4 7v4.2"/></svg></button>
+        </div>
+      </div>
+
+      <div class="trow" role="row">
+        <div class="c-name">
+          <div class="fn"><span class="h">ab005b51</span><span class="m">c391a1bc934d482abff4e38caa90c4366916d2f9</span><span class="t">3a7191c83e38b169</span><span class="z">.zip</span></div>
+          <div class="fk"><span class="k">trace_key</span><span class="v">ab005b51</span><span class="dot"></span><span class="site">console.box.lenovo.com</span></div>
+        </div>
+        <div><span class="badge"><i class="sq"></i>ready</span></div>
+        <div class="c-body">
+          <span class="cnt"><span class="n">8</span><span class="u">操作</span></span>
+          <span class="csep">·</span>
+          <span class="cnt"><span class="n">15</span><span class="u">快照</span></span>
+          <span class="csep">·</span>
+          <span class="cnt third"><span class="n">1</span><span class="u">帧</span></span>
+        </div>
+        <div class="c-size"><span class="n">19.7</span><span class="u">MB</span></div>
+        <div class="c-time"><span class="d">2026-11-08</span><span class="tm">09:33<span class="s">:15</span></span></div>
+        <div class="c-act">
+          <button class="act" aria-label="打开"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M6.2 2.6H2.6v10.8h10.8V9.8"/><path d="M9.2 2.6h4.2v4.2M13.2 2.8L7.4 8.6"/></svg></button>
+          <button class="act del" aria-label="删除"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.6 4.4h10.8M6.2 2.6h3.6M4.2 4.4l.7 9.2h6.2l.7-9.2"/><path d="M6.6 7v4.2M9.4 7v4.2"/></svg></button>
+        </div>
+      </div>
+
+      <div class="trow" role="row">
+        <div class="c-name">
+          <div class="fn"><span class="h">7d055c01</span><span class="m">64da444935efdaf43a2cf3230dc2d7e94741cfba</span><span class="t">0cdb552d0b00cec2</span><span class="z">.zip</span></div>
+          <div class="fk"><span class="k">trace_key</span><span class="v">7d055c01</span><span class="dot"></span><span class="site">127.0.0.1:1263</span></div>
+        </div>
+        <div><span class="badge"><i class="sq"></i>ready</span></div>
+        <div class="c-body">
+          <span class="cnt"><span class="n">11</span><span class="u">操作</span></span>
+          <span class="csep">·</span>
+          <span class="cnt"><span class="n">20</span><span class="u">快照</span></span>
+          <span class="csep">·</span>
+          <span class="cnt third"><span class="n">1</span><span class="u">帧</span></span>
+        </div>
+        <div class="c-size"><span class="n">11</span><span class="u">KB</span></div>
+        <div class="c-time"><span class="d">2026-11-08</span><span class="tm">09:33<span class="s">:06</span></span></div>
+        <div class="c-act">
+          <button class="act" aria-label="打开"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M6.2 2.6H2.6v10.8h10.8V9.8"/><path d="M9.2 2.6h4.2v4.2M13.2 2.8L7.4 8.6"/></svg></button>
+          <button class="act del" aria-label="删除"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.6 4.4h10.8M6.2 2.6h3.6M4.2 4.4l.7 9.2h6.2l.7-9.2"/><path d="M6.6 7v4.2M9.4 7v4.2"/></svg></button>
+        </div>
+      </div>
+
+      <div class="trow demo" role="row">
+        <div class="c-name">
+          <div class="fn"><span class="h">5a02c4ee</span><span class="m">374fa62141ffcb9daf92dfb88d59a5d6de93091a</span><span class="t">94ddd8da9d0d8c98</span><span class="z">.zip</span></div>
+          <div class="fk"><span class="k">trace_key</span><span class="v">5a02c4ee</span><span class="dot"></span><span class="site">elbe218.lenovows.com</span></div>
+        </div>
+        <div><span class="badge"><i class="sq"></i>ready</span></div>
+        <div class="c-body">
+          <span class="cnt"><span class="n">42</span><span class="u">操作</span></span>
+          <span class="csep">·</span>
+          <span class="cnt"><span class="n">240</span><span class="u">快照</span></span>
+          <span class="csep">·</span>
+          <span class="cnt third"><span class="n">4</span><span class="u">帧</span></span>
+        </div>
+        <div class="c-size"><span class="n">8.9</span><span class="u">MB</span></div>
+        <div class="c-time"><span class="d">2026-11-08</span><span class="tm">09:33<span class="s">:06</span></span></div>
+        <div class="c-act">
+          <button class="act" aria-label="打开" style="opacity:1;border-color:var(--cyan-2);color:var(--cyan)"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M6.2 2.6H2.6v10.8h10.8V9.8"/><path d="M9.2 2.6h4.2v4.2M13.2 2.8L7.4 8.6"/></svg></button>
+          <button class="act del" aria-label="删除" style="opacity:1"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.6 4.4h10.8M6.2 2.6h3.6M4.2 4.4l.7 9.2h6.2l.7-9.2"/><path d="M6.6 7v4.2M9.4 7v4.2"/></svg></button>
+        </div>
+      </div>
+
+      <div class="trow" role="row">
+        <div class="c-name">
+          <div class="fn"><span class="h">53bb7b12</span><span class="m">0ff856c8a488ff1eba544c293c54a57ef9d4cd5f</span><span class="t">ccd17e86c971d39a</span><span class="z">.zip</span></div>
+          <div class="fk"><span class="k">trace_key</span><span class="v">53bb7b12</span><span class="dot"></span><span class="site">172.16.23.87</span></div>
+        </div>
+        <div><span class="badge"><i class="sq"></i>ready</span></div>
+        <div class="c-body">
+          <span class="cnt"><span class="n">69</span><span class="u">操作</span></span>
+          <span class="csep">·</span>
+          <span class="cnt"><span class="n">341</span><span class="u">快照</span></span>
+          <span class="csep">·</span>
+          <span class="cnt third"><span class="n">4</span><span class="u">帧</span></span>
+        </div>
+        <div class="c-size"><span class="n">8.1</span><span class="u">MB</span></div>
+        <div class="c-time"><span class="d">2026-11-08</span><span class="tm">09:33<span class="s">:06</span></span></div>
+        <div class="c-act">
+          <button class="act" aria-label="打开"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M6.2 2.6H2.6v10.8h10.8V9.8"/><path d="M9.2 2.6h4.2v4.2M13.2 2.8L7.4 8.6"/></svg></button>
+          <button class="act del" aria-label="删除"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.6 4.4h10.8M6.2 2.6h3.6M4.2 4.4l.7 9.2h6.2l.7-9.2"/><path d="M6.6 7v4.2M9.4 7v4.2"/></svg></button>
+        </div>
+      </div>
+
+      <div class="trow" role="row">
+        <div class="c-name">
+          <div class="fn"><span class="h">32e052e5</span><span class="m">8ccbc35a8cea825916bcfac6acaaead514001c6a</span><span class="t">38ee11ef8e0dc9fb</span><span class="z">.zip</span></div>
+          <div class="fk"><span class="k">trace_key</span><span class="v">32e052e5</span><span class="dot"></span><span class="site">console.box.lenovo.com</span></div>
+        </div>
+        <div><span class="badge"><i class="sq"></i>ready</span></div>
+        <div class="c-body">
+          <span class="cnt"><span class="n">8</span><span class="u">操作</span></span>
+          <span class="csep">·</span>
+          <span class="cnt"><span class="n">13</span><span class="u">快照</span></span>
+          <span class="csep">·</span>
+          <span class="cnt third"><span class="n">1</span><span class="u">帧</span></span>
+        </div>
+        <div class="c-size"><span class="n">6.1</span><span class="u">MB</span></div>
+        <div class="c-time"><span class="d">2026-11-08</span><span class="tm">09:33<span class="s">:05</span></span></div>
+        <div class="c-act">
+          <button class="act" aria-label="打开"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M6.2 2.6H2.6v10.8h10.8V9.8"/><path d="M9.2 2.6h4.2v4.2M13.2 2.8L7.4 8.6"/></svg></button>
+          <button class="act del" aria-label="删除"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.6 4.4h10.8M6.2 2.6h3.6M4.2 4.4l.7 9.2h6.2l.7-9.2"/><path d="M6.6 7v4.2M9.4 7v4.2"/></svg></button>
+        </div>
+      </div>
+
+    </div>
+
+    <div class="panel-foot">
+      <div class="l">
+        <span><b>6</b> 条 trace</span><span class="dot"></span>
+        <span><b>142</b> 操作</span><span class="dot"></span>
+        <span><b>636</b> 快照</span><span class="dot"></span>
+        <span>索引全部就绪</span>
+      </div>
+      <div class="l">
+        <span>悬停行显示「打开 / 删除」</span><span class="dot"></span>
+        <span>可一次拖入多个 zip</span>
+      </div>
+    </div>
+  </section>
+
+</div>
+
+<script>
+(function () {
+  var stage = document.getElementById('stage');
+  function fit() {
+    var s = Math.min(window.innerWidth / 1600, window.innerHeight / 950);
+    stage.style.transform = 'scale(' + s + ')';
+  }
+  window.addEventListener('resize', fit);
+  fit();
+
+  var up = document.getElementById('upload');
+  ['dragenter', 'dragover'].forEach(function (t) {
+    up.addEventListener(t, function (e) { e.preventDefault(); up.classList.add('is-over'); });
+  });
+  ['dragleave', 'dragend', 'drop'].forEach(function (t) {
+    up.addEventListener(t, function (e) { e.preventDefault(); up.classList.remove('is-over'); });
+  });
+  up.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); up.click(); }
+  });
+})();
+</script>
+</body>
+</html>

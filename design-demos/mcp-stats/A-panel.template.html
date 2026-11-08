@@ -1,0 +1,1045 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>traceview · MCP 调用统计</title>
+<style>
+/* ==========================================================================
+   traceview · MCP 调用统计  ——  面板墙 (panel wall)
+
+   取色全部来自 V2/frontend/src/styles.css 的既有 token（oklch），不发明新颜色。
+   理由是这一屏要和旁边 6 个页面是同一个产品，而不是嵌进来的一张图。
+
+   字体分工：
+     Bahnschrift (DIN 系) → 读数（仪器感，数字必须等宽对齐）
+     Cascadia Mono        → 机器标识（工具名、耗时、方法名）
+     Segoe UI Variable    → 中文正文与标签
+   三者各有职责，不是随便配的。
+
+   布局：1600×950 固定，四行面板占满。所有 SVG 用实测像素做坐标
+   （ResizeObserver 驱动），不做 viewBox 缩放 —— 缩放的代价是文字发虚和刻度错位。
+   ========================================================================== */
+
+:root{
+  --sidebar: oklch(0.16 0.012 195);
+  --bg:      oklch(0.20 0.012 195);
+  --card:    oklch(0.24 0.013 195);
+  --raised:  oklch(0.28 0.014 195);
+
+  --fg:      oklch(0.95 0.008 195);
+  --muted:   oklch(0.70 0.015 195);
+  --faint:   oklch(0.60 0.015 195);
+
+  --border:        oklch(0.32 0.014 195);
+  --border-strong: oklch(0.42 0.016 195);
+
+  --primary: oklch(0.78 0.13 210);
+  --mark:    oklch(0.80 0.135 68);
+  --success: oklch(0.72 0.16 160);
+  --warning: oklch(0.80 0.14 75);
+  --danger:  oklch(0.68 0.19 25);
+  --info:    oklch(0.74 0.11 220);
+
+  --sans: "Segoe UI Variable Text","Segoe UI","Microsoft YaHei",system-ui,sans-serif;
+  --disp: Bahnschrift,"DIN Alternate","Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;
+  --mono: "Cascadia Mono","Cascadia Code",ui-monospace,Consolas,monospace;
+}
+
+*{ box-sizing:border-box; margin:0; padding:0; }
+html,body{ height:100%; }
+body{
+  background:var(--bg); color:var(--fg);
+  font:13px/1.45 var(--sans);
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing:antialiased;
+  overflow:hidden;
+}
+::selection{ background: color-mix(in oklch, var(--primary) 30%, transparent); }
+
+.app{ display:flex; height:100%; min-width:1180px; }
+
+/* ---------- 侧栏 ---------- */
+.sidebar{
+  width:208px; flex:none; background:var(--sidebar);
+  border-right:1px solid var(--border); display:flex; flex-direction:column;
+}
+.brand{
+  height:48px; flex:none; display:flex; align-items:center; gap:8px;
+  padding:0 14px; border-bottom:1px solid var(--border);
+}
+.brand-mark{
+  width:18px; height:18px; border-radius:4px; flex:none;
+  background: linear-gradient(135deg, var(--primary) 0 46%, transparent 46% 54%, var(--mark) 54% 100%);
+}
+.brand-name{ font:600 13px/1 var(--sans); letter-spacing:.02em; }
+.brand-sub{ font:11px/1 var(--mono); color:var(--faint); margin-left:auto; }
+
+.nav{ padding:10px 8px; display:flex; flex-direction:column; gap:12px; }
+.nav-group{ display:flex; flex-direction:column; gap:1px; }
+.nav-label{
+  font:11px/1.6 var(--sans); letter-spacing:.14em; text-transform:uppercase;
+  color:var(--faint); padding:0 8px 3px;
+}
+.nav-item{
+  display:flex; align-items:center; gap:7px; height:26px; padding:0 8px;
+  border-radius:4px; color:var(--muted); font-size:12px;
+  border-left:2px solid transparent; cursor:pointer;
+}
+.nav-item:hover{ background:var(--card); color:var(--fg); }
+.nav-item.on{ background:var(--card); color:var(--fg); border-left-color:var(--primary); font-weight:600; }
+.nav-dot{ width:5px; height:5px; border-radius:50%; background:var(--border-strong); flex:none; }
+.nav-item.on .nav-dot{ background:var(--primary); }
+.sidebar-foot{
+  margin-top:auto; padding:10px 14px; border-top:1px solid var(--border);
+  font:11px/1.6 var(--sans); color:var(--faint);
+}
+
+.main{ flex:1; min-width:0; display:flex; flex-direction:column; }
+
+/* ---------- 顶栏 ---------- */
+.topbar{
+  height:48px; flex:none; display:flex; align-items:center; gap:9px;
+  padding:0 14px; border-bottom:1px solid var(--border);
+}
+.crumb{ font:11px/1 var(--mono); color:var(--faint); letter-spacing:.1em; text-transform:uppercase; }
+.crumb-sep{ color:var(--border-strong); font-size:11px; }
+.topbar h1{ font:600 13px/1 var(--sans); }
+.topbar .sub{ font:11px/1 var(--mono); color:var(--faint); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.topbar .spacer{ flex:1; }
+
+.btn{
+  height:24px; padding:0 9px; border-radius:4px; border:1px solid var(--border);
+  background:transparent; color:var(--muted); font:11px/1 var(--sans);
+  cursor:pointer; display:inline-flex; align-items:center; gap:5px; flex:none;
+}
+.btn:hover{ background:var(--raised); color:var(--fg); border-color:var(--border-strong); }
+.btn .ico{ width:11px; height:11px; display:block; }
+
+/* ---------- 页签 ---------- */
+.tabs{
+  height:40px; flex:none; display:flex; align-items:center; gap:2px;
+  padding:0 14px; border-bottom:1px solid var(--border);
+}
+.tab{
+  height:26px; padding:0 11px; border-radius:5px; border:none; background:transparent;
+  color:var(--muted); font:12px/1 var(--sans); cursor:pointer;
+}
+.tab:hover{ background:var(--card); color:var(--fg); }
+.tab.on{ background:var(--raised); color:var(--fg); font-weight:600; }
+
+/* ---------- 内容区 ----------
+   1600×950：内容区 1392×862，减去上下 14×2 与三条 12 的缝，
+   四行可分配 798 —— 104 + 72 + 350 + 272。这个分配是按每行的最小可读高度倒推的，
+   不是平均分。 */
+.content{
+  flex:1; min-height:0; display:grid;
+  grid-template-rows: 112px 72px minmax(0, 1fr) 266px;
+  gap:12px; padding:14px;
+}
+
+/* ---------- 面板 ---------- */
+.panel{
+  position:relative; min-width:0; min-height:0;
+  background:var(--card); border:1px solid var(--border); border-radius:4px;
+  display:flex; flex-direction:column; overflow:hidden;
+}
+.panel-head{
+  flex:none; height:40px; display:grid; grid-template-columns:1fr auto 1fr;
+  align-items:center; gap:10px; padding:0 12px; border-bottom:1px solid var(--border);
+}
+.panel-title{ font:600 12px/1.2 var(--sans); letter-spacing:.05em; white-space:nowrap; }
+.panel-hint{ font:11px/1.2 var(--sans); color:var(--faint); white-space:nowrap; }
+.panel-head .left{ justify-self:start; min-width:0; display:flex; align-items:center; gap:8px; }
+.panel-head .right{ justify-self:end; min-width:0; display:flex; align-items:center; gap:8px; }
+.panel-body{ flex:1; min-height:0; position:relative; }
+
+/* 四角框线只给主面板：重复装饰等于噪声 */
+.panel.hero::before,.panel.hero::after{
+  content:""; position:absolute; width:9px; height:9px; pointer-events:none; z-index:2;
+  border:0 solid var(--primary); opacity:.6;
+}
+.panel.hero::before{ top:-1px; left:-1px; border-top-width:1px; border-left-width:1px; }
+.panel.hero::after{ bottom:-1px; right:-1px; border-bottom-width:1px; border-right-width:1px; }
+
+/* ---------- 活动带 ---------- */
+.band-body{ display:flex; align-items:stretch; }
+.band-plot{ flex:1; min-width:0; position:relative; }
+.band-side{
+  flex:none; width:210px; border-left:1px solid var(--border);
+  padding:8px 14px; display:flex; flex-direction:column; justify-content:center; gap:5px;
+}
+
+/* ---------- KPI ---------- */
+.kpis{ display:grid; grid-template-columns:repeat(5,1fr); gap:12px; min-height:0; }
+.kpi{
+  background:var(--card); border:1px solid var(--border); border-radius:4px;
+  display:flex; flex-direction:column; justify-content:center;
+  padding:0 13px; min-width:0; overflow:hidden;
+}
+.kpi-label{
+  font:11px/1.2 var(--sans); letter-spacing:.08em; color:var(--faint);
+  text-transform:uppercase; white-space:nowrap;
+}
+.kpi-value{
+  font:600 25px/1.12 var(--disp); letter-spacing:-.02em; margin-top:1px;
+  display:flex; align-items:baseline; gap:5px; white-space:nowrap;
+}
+.kpi-value .unit{ font:11px/1 var(--sans); color:var(--faint); letter-spacing:0; }
+.kpi-foot{
+  font:11px/1.3 var(--sans); color:var(--faint);
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis; margin-top:1px;
+}
+.kpi.warn{ border-color: color-mix(in oklch, var(--danger) 45%, var(--border)); }
+.kpi.warn .kpi-value{ color:var(--danger); }
+.kpi.accent .kpi-value{ color:var(--primary); }
+
+/* ---------- 第二 / 第三行 ---------- */
+.row2{ display:grid; grid-template-columns:822px 1fr; gap:12px; min-height:0; }
+.row3{ display:grid; grid-template-columns:1fr 458px; gap:12px; min-height:0; }
+
+/* ---------- 扇区图 ---------- */
+.donut-note{
+  position:absolute; left:12px; right:12px; bottom:6px; height:15px;
+  font:11px/15px var(--sans); color:var(--faint);
+  display:flex; gap:16px; align-items:center;
+  overflow:hidden; white-space:nowrap; pointer-events:none;
+}
+.donut-note b{ color:var(--muted); font-weight:600; }
+.seg{ cursor:pointer; transition:opacity .14s ease; }
+.grp-label{ cursor:pointer; transition:opacity .14s ease; }
+
+/* ---------- 构成 ---------- */
+.breakdown{ display:grid; grid-template-columns:1fr 1fr; min-height:0; }
+.bd-col{ padding:10px 13px; min-width:0; display:flex; flex-direction:column; gap:8px; }
+.bd-col + .bd-col{ border-left:1px solid var(--border); }
+.bd-head{
+  font:11px/1.2 var(--sans); letter-spacing:.1em; text-transform:uppercase; color:var(--faint);
+  display:flex; align-items:baseline; gap:6px;
+}
+.bd-head b{ font:600 11px/1 var(--mono); color:var(--muted); letter-spacing:0; text-transform:none; }
+.bd-row{ display:grid; grid-template-columns:78px 1fr 30px; align-items:center; gap:8px; }
+.bd-name{ font:11px/1.2 var(--sans); color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.bd-track{ height:8px; border-radius:2px; background: color-mix(in oklch, var(--border) 65%, transparent); overflow:hidden; }
+.bd-fill{ height:100%; border-radius:2px; }
+.bd-val{ font:600 11px/1 var(--mono); color:var(--fg); text-align:right; }
+.bd-note{ font:11px/1.4 var(--sans); color:var(--faint); margin-top:auto; }
+
+/* ---------- 明细表 ---------- */
+.tbl-wrap{ flex:1; min-height:0; overflow:auto; }
+.tbl{ width:100%; border-collapse:collapse; font-size:11px; }
+.tbl thead th{
+  position:sticky; top:0; z-index:1; height:22px;
+  background:var(--card); font:11px/1.2 var(--sans); font-weight:500;
+  color:var(--faint); text-align:right; padding:0 9px; white-space:nowrap;
+  border-bottom:1px solid var(--border-strong);
+}
+.tbl thead th.l{ text-align:left; }
+.tbl tbody td{
+  height:18px; padding:0 9px;
+  border-bottom:1px solid color-mix(in oklch, var(--border) 50%, transparent);
+  text-align:right; white-space:nowrap; color:var(--muted);
+}
+.tbl tbody td.l{ text-align:left; }
+.tbl tbody tr{ cursor:pointer; }
+.tbl tbody tr:hover td{ background:var(--raised); }
+.tbl tbody tr.on td{ background: color-mix(in oklch, var(--primary) 13%, transparent); color:var(--fg); }
+.tbl tbody tr:last-child td{ border-bottom:none; }
+.tool-cell{ display:flex; align-items:center; gap:6px; height:18px; }
+.swatch{ width:7px; height:7px; border-radius:1.5px; flex:none; }
+.swatch.ghost{
+  background: repeating-linear-gradient(45deg, var(--danger) 0 1.5px, transparent 1.5px 3.5px);
+  box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--danger) 70%, transparent);
+}
+.tname{ font:11px/1.2 var(--mono); color:var(--fg); }
+.tname.ghost{ color:var(--danger); }
+.chip{
+  font:10px/1 var(--sans); padding:2px 4px; border-radius:2px;
+  border:1px solid var(--border-strong); color:var(--faint); letter-spacing:.02em;
+}
+.chip.danger{ border-color: color-mix(in oklch, var(--danger) 60%, transparent); color:var(--danger); }
+.share-cell{ display:flex; align-items:center; gap:6px; justify-content:flex-end; }
+.share-bar{ width:42px; height:5px; border-radius:1.5px; background: color-mix(in oklch, var(--border) 65%, transparent); overflow:hidden; flex:none; }
+.share-bar i{ display:block; height:100%; border-radius:1.5px; }
+.zero{ color:var(--faint); }
+.tbl-foot{
+  flex:none; border-top:1px solid var(--border); height:26px; padding:0 12px;
+  font:11px/1.3 var(--sans); color:var(--faint);
+  display:flex; gap:14px; align-items:center; overflow:hidden; white-space:nowrap;
+}
+.tbl-foot b{ color:var(--muted); font-weight:600; }
+
+/* ---------- 单方法耗时 ---------- */
+.single{ display:flex; flex-direction:column; min-height:0; }
+.single-stat{ flex:none; height:44px; display:grid; grid-template-columns:repeat(4,1fr); border-bottom:1px solid var(--border); }
+.ss-item{ padding:5px 10px; min-width:0; }
+.ss-item + .ss-item{ border-left:1px solid var(--border); }
+.ss-k{ font:10px/1.3 var(--sans); color:var(--faint); letter-spacing:.04em; }
+.ss-v{ font:600 15px/1.25 var(--disp); color:var(--fg); letter-spacing:-.01em; white-space:nowrap; }
+.ss-v.dim{ color:var(--faint); font-weight:400; }
+.single-plot{ flex:1; min-height:0; position:relative; }
+.single-foot{
+  flex:none; min-height:36px; padding:5px 12px; font:11px/1.4 var(--sans); color:var(--faint);
+  border-top:1px solid var(--border);
+}
+.single-empty{
+  position:absolute; inset:0; display:flex; flex-direction:column; align-items:center;
+  justify-content:center; gap:6px; text-align:center; padding:0 22px;
+}
+.single-empty .t{ font:12px/1.4 var(--sans); color:var(--muted); }
+.single-empty .s{ font:11px/1.45 var(--sans); color:var(--faint); }
+
+/* ---------- 窗口切换 ---------- */
+.wins{ display:inline-flex; align-items:center; gap:1px; padding:1px; border:1px solid var(--border); border-radius:5px; background:var(--bg); }
+.win{
+  height:20px; padding:0 8px; border:none; background:transparent; border-radius:3px;
+  color:var(--muted); font:11px/1 var(--sans); cursor:pointer;
+}
+.win:hover{ background:var(--raised); color:var(--fg); }
+.win.on{ background:var(--primary); color: oklch(0.17 0.03 210); font-weight:600; }
+
+.scroll{ scrollbar-width:thin; scrollbar-color: color-mix(in oklch, var(--border-strong) 70%, transparent) transparent; }
+.scroll::-webkit-scrollbar{ width:8px; height:8px; }
+.scroll::-webkit-scrollbar-thumb{ border-radius:99px; background: color-mix(in oklch, var(--border-strong) 70%, transparent); }
+.scroll::-webkit-scrollbar-track{ background:transparent; }
+
+.mono{ font-family: var(--mono); }
+</style>
+</head>
+<body>
+<div class="app">
+
+  <aside class="sidebar">
+    <div class="brand">
+      <span class="brand-mark"></span>
+      <span class="brand-name">traceview</span>
+      <span class="brand-sub">v2</span>
+    </div>
+    <nav class="nav">
+      <div class="nav-group">
+        <div class="nav-label">trace</div>
+        <a class="nav-item"><span class="nav-dot"></span>导入 &amp; 列表</a>
+        <a class="nav-item"><span class="nav-dot"></span>操作详情</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-label">系统</div>
+        <a class="nav-item on"><span class="nav-dot"></span>MCP 接入</a>
+        <a class="nav-item"><span class="nav-dot"></span>健康状态</a>
+      </div>
+    </nav>
+    <div class="sidebar-foot">Playwright trace 解析<br>+ AI 定位视图</div>
+  </aside>
+
+  <div class="main">
+    <header class="topbar">
+      <span class="crumb">traceview</span>
+      <span class="crumb-sep">/</span>
+      <h1>MCP 接入</h1>
+      <span class="sub" id="topbar-sub">—</span>
+      <span class="spacer"></span>
+      <button class="btn" id="btn-refresh">
+        <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+          <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path d="M13.5 2v3h-3"/>
+        </svg>
+        刷新
+      </button>
+    </header>
+
+    <nav class="tabs">
+      <button class="tab">状态与配置</button>
+      <button class="tab">工具与档位</button>
+      <button class="tab on">调用统计</button>
+    </nav>
+
+    <div class="content" id="content">
+
+      <!-- 活动带 -->
+      <section class="panel">
+        <div class="panel-head">
+          <div class="left">
+            <span class="panel-hint" id="band-range">—</span>
+          </div>
+          <div class="panel-title">调用时间分布</div>
+          <div class="right"><span class="wins" id="wins"></span></div>
+        </div>
+        <div class="panel-body band-body">
+          <div class="band-plot" id="band-plot"></div>
+          <div class="band-side" id="band-side"></div>
+        </div>
+      </section>
+
+      <!-- KPI -->
+      <div class="kpis" id="kpis"></div>
+
+      <!-- 第二行 -->
+      <div class="row2">
+        <section class="panel hero">
+          <div class="panel-head">
+            <div class="left"><span class="panel-hint" id="donut-hint">扇区面积 = 调用次数占比</span></div>
+            <div class="panel-title">方法调用次数占比</div>
+            <div class="right"><span class="panel-hint mono" id="donut-total">—</span></div>
+          </div>
+          <div class="panel-body">
+            <div id="donut" style="position:absolute;inset:0"></div>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <div class="left"><span class="panel-hint">按失败类型 / 调用身份</span></div>
+            <div class="panel-title">构成</div>
+            <div class="right"><span class="panel-hint mono" id="bd-total">—</span></div>
+          </div>
+          <div class="panel-body">
+            <div class="breakdown">
+              <div class="bd-col" id="bd-errors"></div>
+              <div class="bd-col" id="bd-identity"></div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- 第三行 -->
+      <div class="row3">
+        <section class="panel">
+          <div class="panel-head">
+            <div class="left"><span class="panel-hint">含 0 次调用与未注册工具名</span></div>
+            <div class="panel-title">全部方法 · 调用明细</div>
+            <div class="right"><span class="panel-hint mono" id="tbl-hint">—</span></div>
+          </div>
+          <div class="panel-body tbl-wrap scroll">
+            <table class="tbl">
+              <thead>
+                <tr>
+                  <th class="l">方法</th>
+                  <th class="l">档位</th>
+                  <th>调用</th>
+                  <th class="l">占比</th>
+                  <th>成功</th>
+                  <th>失败</th>
+                  <th>P50</th>
+                  <th>P95</th>
+                  <th>最长</th>
+                </tr>
+              </thead>
+              <tbody id="tbl-body"></tbody>
+            </table>
+          </div>
+          <div class="tbl-foot" id="tbl-foot"></div>
+        </section>
+
+        <section class="panel single">
+          <div class="panel-head">
+            <div class="left"><span class="panel-hint">只画选中的那一个</span></div>
+            <div class="panel-title">单方法耗时</div>
+            <div class="right"><span class="panel-hint mono" id="single-tool">—</span></div>
+          </div>
+          <div class="single-stat" id="single-stat"></div>
+          <div class="single-plot" id="single-plot"></div>
+          <div class="single-foot" id="single-foot"></div>
+        </section>
+      </div>
+
+    </div>
+  </div>
+</div>
+
+<script>
+window.__WINDOWS__ = /*__WINDOWS__*/null;
+window.__CONFIG__  = /*__CONFIG__*/null;
+</script>
+<script>
+"use strict";
+
+const DATA = window.__WINDOWS__;
+const CONFIG = window.__CONFIG__;
+const $ = (id) => document.getElementById(id);
+
+const WINDOWS = [
+  ["1h", "1 小时"], ["6h", "6 小时"], ["24h", "24 小时"],
+  ["7d", "7 天"], ["30d", "30 天"], ["all", "全部"],
+];
+
+const state = { win: "24h", tool: null };
+
+const SERIES = [
+  "var(--primary)", "var(--success)", "var(--mark)",
+  "var(--info)", "var(--warning)", "var(--border-strong)",
+];
+const GHOST = "var(--danger)";
+
+const cur = () => DATA[state.win];
+const winLabel = (w) => (WINDOWS.find((x) => x[0] === w) || [w, w])[1];
+
+/* 未注册工具名：by_tool 里 tier 为空。它不是注册工具，
+   而是"有人调了这个名字" —— 这个区别必须看得见。 */
+const isGhost = (d) => !d.tier;
+
+function colorOf(list, tool) {
+  const i = list.findIndex((d) => d.tool === tool);
+  if (i < 0) return SERIES[0];
+  return isGhost(list[i]) ? GHOST : SERIES[i % SERIES.length];
+}
+
+/* ---------- 格式化 ---------- */
+function fmtMs(v) {
+  if (v === null || v === undefined) return "—";
+  if (v < 0.1) return "<0.1ms";
+  if (v < 1) return v.toFixed(2) + "ms";
+  if (v < 10) return v.toFixed(1) + "ms";
+  if (v < 1000) return Math.round(v) + "ms";
+  return (v / 1000).toFixed(2) + "s";
+}
+const pct = (n, total) => (total ? ((n / total) * 100).toFixed(1) + "%" : "0.0%");
+const num = (n) => (n || 0).toLocaleString("en-US");
+
+const KIND_LABEL = {
+  denied: "越档拒绝", bad_arguments: "参数错误", not_found: "目标不存在",
+  unknown_tool: "未知工具", parse_error: "解析失败", import_rejected: "导入被拒",
+  too_large: "文件过大", http_error: "HTTP 错误", tool_error: "执行异常",
+};
+
+const svgEl = (w, h) =>
+  `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" ` +
+  `style="position:absolute;inset:0;display:block">`;
+
+/* ==========================================================================
+   1. 活动带 —— 24 小时 / N 个桶
+   ========================================================================== */
+function renderBand() {
+  const d = cur();
+  const s = d.series;
+  const host = $("band-plot");
+  const W = host.clientWidth, H = host.clientHeight;
+  if (!W || !H) return;
+
+  const max = Math.max(1, ...s.map((p) => p.calls));
+  const padL = 10, padR = 10, padT = 20, padB = 15;
+  const plotH = H - padT - padB;
+  const bw = (W - padL - padR) / s.length;
+
+  // head 里写真实日期跨度：24h 窗口的首尾桶标签都是 18:30，只写标签会看起来像坏的
+  const fmtT = (epoch) => {
+    const dt = new Date(epoch * 1000);
+    const mm = String(dt.getMonth() + 1).padStart(2, "0");
+    const dd = String(dt.getDate()).padStart(2, "0");
+    const hh = String(dt.getHours()).padStart(2, "0");
+    const mi = String(dt.getMinutes()).padStart(2, "0");
+    return `${mm}-${dd} ${hh}:${mi}`;
+  };
+  $("band-range").textContent = s.length
+    ? `${fmtT(s[0].t)} → ${fmtT(s[s.length - 1].t + d.bucket_s)} · ${s.length} 个桶 · 每桶 ${d.bucket_s >= 3600 ? (d.bucket_s / 3600) + " 小时" : (d.bucket_s / 60) + " 分"}`
+    : "";
+
+  let out = svgEl(W, H);
+  out += `<line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="var(--border-strong)" stroke-width="1" opacity=".5"/>`;
+
+  let runs = [], runStart = -1;
+  s.forEach((p, i) => {
+    const x = padL + i * bw;
+    const w = Math.max(1.5, bw - 1.5);
+    if (p.calls === 0) {
+      if (runStart < 0) runStart = i;
+      // 空桶画一根贴地刻度：必须可见，否则"没数据"和"没画"分不清
+      out += `<rect x="${x.toFixed(1)}" y="${padT + plotH - 1.5}" width="${w.toFixed(1)}" height="1.5" fill="var(--border)" opacity=".9"/>`;
+      return;
+    }
+    if (runStart >= 0) { runs.push([runStart, i - 1]); runStart = -1; }
+    const h = Math.max(3, (p.calls / max) * plotH);
+    const y = padT + plotH - h;
+    const eh = p.calls ? (p.error / p.calls) * h : 0;
+    out += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" fill="var(--primary)" opacity=".85"><title>${p.label} · ${p.calls} 次调用 · ${p.error} 次失败</title></rect>`;
+    if (eh > 0.5) {
+      out += `<rect x="${x.toFixed(1)}" y="${(padT + plotH - eh).toFixed(1)}" width="${w.toFixed(1)}" height="${eh.toFixed(1)}" fill="var(--danger)" opacity=".95"/>`;
+    }
+  });
+  if (runStart >= 0) runs.push([runStart, s.length - 1]);
+
+  // 最大空档：这份数据最该被看见的事实，用一条括注说出来
+  const big = runs.filter((r) => r[1] - r[0] >= 2)
+                  .sort((a, b) => (b[1] - b[0]) - (a[1] - a[0]))[0];
+  if (big) {
+    const x1 = padL + big[0] * bw + 1, x2 = padL + (big[1] + 1) * bw - 1;
+    const n = big[1] - big[0] + 1;
+    if (x2 - x1 > 150) {
+      out += `<line x1="${x1.toFixed(1)}" y1="6" x2="${x2.toFixed(1)}" y2="6" stroke="var(--border-strong)" stroke-width="1" stroke-dasharray="3 3"/>`;
+      out += `<line x1="${x1.toFixed(1)}" y1="2" x2="${x1.toFixed(1)}" y2="11" stroke="var(--border-strong)" stroke-width="1"/>`;
+      out += `<line x1="${x2.toFixed(1)}" y1="2" x2="${x2.toFixed(1)}" y2="11" stroke="var(--border-strong)" stroke-width="1"/>`;
+      out += `<text x="${((x1 + x2) / 2).toFixed(1)}" y="19" text-anchor="middle" font-size="10"
+        font-family="var(--sans)" fill="var(--faint)">${n} 个连续空桶 · 0 次调用</text>`;
+    }
+  }
+
+  const step = Math.max(1, Math.ceil(s.length / 9));
+  s.forEach((p, i) => {
+    if (i % step !== 0 && i !== s.length - 1) return;
+    const x = padL + i * bw + bw / 2;
+    out += `<text x="${x.toFixed(1)}" y="${H - 3}" text-anchor="${i === 0 ? "start" : i === s.length - 1 ? "end" : "middle"}"
+      font-size="10" font-family="var(--mono)" fill="var(--faint)">${p.label}</text>`;
+  });
+
+  out += `</svg>`;
+  host.innerHTML = out;
+
+  const peak = s.reduce((a, b) => (b.calls > a.calls ? b : a), s[0]);
+  const busy = s.filter((p) => p.calls > 0).length;
+  const empty = s.length - busy;
+
+  $("band-side").innerHTML =
+    `<div style="display:flex;align-items:baseline;gap:6px">
+       <span style="font:600 20px/1 var(--disp);color:var(--fg);letter-spacing:-.02em">${num(d.totals.calls)}</span>
+       <span style="font:11px/1 var(--sans);color:var(--faint)">次调用 / ${winLabel(state.win)}</span>
+     </div>
+     <div style="font:11px/1.55 var(--sans);color:var(--faint)">
+       峰值 <b style="color:var(--muted);font-family:var(--mono);font-weight:600">${peak.label}</b>
+       · ${peak.calls} 次（失败 ${peak.error}）<br>
+       <b style="color:var(--muted);font-weight:600">${empty}</b> / ${s.length} 个桶是空的
+     </div>`;
+}
+
+/* ==========================================================================
+   2. KPI
+   ========================================================================== */
+function renderKpis() {
+  const d = cur(), t = d.totals;
+  const ghosts = d.by_tool.filter(isGhost);
+  const registered = d.by_tool.filter((x) => !isGhost(x));
+  const slow = d.by_tool.filter((x) => x.max_ms !== null).sort((a, b) => b.max_ms - a.max_ms)[0];
+
+  const items = [
+    { label: "调用总数", value: num(t.calls), unit: "次",
+      foot: `${winLabel(state.win)}窗口 · ${d.series.length} 个桶`, cls: "" },
+    { label: "失败", value: num(t.error), unit: "次",
+      foot: `失败率 ${(t.error_rate * 100).toFixed(1)}% · 成功 ${num(t.success)}`,
+      cls: t.error > 0 ? "warn" : "" },
+    { label: "涉及方法", value: String(d.by_tool.length), unit: "个",
+      foot: `${registered.length} 注册 · ${ghosts.length} 未注册`, cls: "" },
+    { label: "最慢单次", value: slow ? fmtMs(slow.max_ms) : "—", unit: "",
+      foot: slow ? slow.tool : "无样本", cls: "accent" },
+    { label: "记录覆盖", value: num(d.coverage.total_rows), unit: `/ ${num(d.coverage.max_rows)}`,
+      foot: d.coverage.dropped > 0 ? `丢弃 ${d.coverage.dropped} 条` : "丢弃 0 · 未抽样", cls: "" },
+  ];
+
+  $("kpis").innerHTML = items.map((k) =>
+    `<div class="kpi ${k.cls}">
+       <div class="kpi-label">${k.label}</div>
+       <div class="kpi-value">${k.value}${k.unit ? `<span class="unit">${k.unit}</span>` : ""}</div>
+       <div class="kpi-foot">${k.foot}</div>
+     </div>`).join("");
+}
+
+/* ==========================================================================
+   3. 扇区图（面积 = 调用次数占比，引线点名）
+   ========================================================================== */
+function renderDonut() {
+  const d = cur();
+  const total = d.totals.calls;
+  const all = d.by_tool;
+  const parts = all.filter((x) => x.calls > 0);
+  const zero = all.filter((x) => x.calls === 0);
+  const host = $("donut");
+
+  const W = host.clientWidth, H = host.clientHeight;
+  if (!W || !H) return;
+
+  $("donut-total").textContent = `${num(total)} 次 / ${winLabel(state.win)}`;
+
+  if (!total) {
+    host.innerHTML = `<div class="single-empty">
+      <div class="t">这个时间窗口内没有任何工具调用</div>
+      <div class="s">换一个窗口，或让客户端先调一次工具。</div></div>`;
+    return;
+  }
+
+  const NOTE_H = 20;
+  const plotH = H - NOTE_H;
+  const cx = W / 2, cy = plotH / 2;
+  // 上下各留 26 给两行标签，环半径由剩余高度决定
+  const R = Math.max(52, Math.min(104, plotH / 2 - 26, W / 2 - 176));
+  const IR = R * 0.58;
+
+  const GAP = parts.length > 1 ? 0.014 : 0;
+  let a = -Math.PI / 2;
+  const segs = parts.map((p) => {
+    const span = Math.PI * 2 * (p.calls / total);
+    const s = { d: p, a0: a + GAP / 2, a1: a + span - GAP / 2, mid: a + span / 2 };
+    a += span;
+    return s;
+  });
+
+  const left = segs.filter((s) => Math.cos(s.mid) < 0).sort((p, q) => Math.sin(p.mid) - Math.sin(q.mid));
+  const right = segs.filter((s) => Math.cos(s.mid) >= 0).sort((p, q) => Math.sin(p.mid) - Math.sin(q.mid));
+
+  const TOP = 22, BOT = plotH - 22;
+  const layout = (g, side) => {
+    const n = g.length;
+    const step = n > 1 ? Math.min(36, (BOT - TOP) / (n - 1)) : 0;
+    const start = cy - (step * (n - 1)) / 2;
+    return g.map((s, i) => {
+      const ly = n === 1 ? cy : start + i * step;
+      const ox = cx + R * Math.cos(s.mid), oy = cy + R * Math.sin(s.mid);
+      const kx = cx + (R + 14) * Math.cos(s.mid), ky = cy + (R + 14) * Math.sin(s.mid);
+      const bendX = side === "left" ? cx - R - 40 : cx + R + 40;
+      return { ...s, side, ly, p1: [ox, oy], p2: [kx, ky], bendX,
+               textX: side === "left" ? bendX - 7 : bendX + 7 };
+    });
+  };
+  const labels = [...layout(left, "left"), ...layout(right, "right")];
+
+  const arc = (ro, ri, a0, a1) => {
+    const pt = (ang, r) => [cx + r * Math.cos(ang), cy + r * Math.sin(ang)];
+    const large = a1 - a0 > Math.PI ? 1 : 0;
+    const [x0, y0] = pt(a0, ro), [x1, y1] = pt(a1, ro);
+    const [x2, y2] = pt(a1, ri), [x3, y3] = pt(a0, ri);
+    return `M${x0.toFixed(2)},${y0.toFixed(2)} A${ro.toFixed(2)},${ro.toFixed(2)} 0 ${large} 1 ${x1.toFixed(2)},${y1.toFixed(2)}` +
+           ` L${x2.toFixed(2)},${y2.toFixed(2)} A${ri.toFixed(2)},${ri.toFixed(2)} 0 ${large} 0 ${x3.toFixed(2)},${y3.toFixed(2)} Z`;
+  };
+
+  const sel = state.tool;
+
+  let out = svgEl(W, H);
+  out += `<defs>
+    <pattern id="hatch" width="4" height="4" patternTransform="rotate(45)" patternUnits="userSpaceOnUse">
+      <rect width="4" height="4" fill="var(--danger)" opacity=".22"/>
+      <line x1="0" y1="0" x2="0" y2="4" stroke="var(--danger)" stroke-width="1.5" opacity=".85"/>
+    </pattern></defs>`;
+
+  segs.forEach((s) => {
+    const on = sel === s.d.tool;
+    const fill = isGhost(s.d) ? "url(#hatch)" : colorOf(all, s.d.tool);
+    out += `<path class="seg" d="${arc(R, IR, s.a0, s.a1)}" fill="${fill}"
+      data-tool="${s.d.tool}"
+      ${on ? `stroke="var(--fg)" stroke-width="1.6"` : ""}>
+      <title>${s.d.tool} · ${s.d.calls} 次 · ${pct(s.d.calls, total)}</title></path>`;
+  });
+
+  out += `<text x="${cx}" y="${cy - 4}" text-anchor="middle" font-size="28" font-weight="600"
+    font-family="var(--disp)" fill="var(--fg)" letter-spacing="-.02em">${num(total)}</text>`;
+  out += `<text x="${cx}" y="${cy + 15}" text-anchor="middle" font-size="10.5"
+    font-family="var(--sans)" fill="var(--faint)">次调用</text>`;
+
+  labels.forEach((l) => {
+    const on = sel === l.d.tool;
+    const col = isGhost(l.d) ? GHOST : colorOf(all, l.d.tool);
+    const anchor = l.side === "left" ? "end" : "start";
+    const bw = 158, bx = l.side === "left" ? l.textX - bw + 4 : l.textX - 4;
+    const hitX = Math.min(bx, l.bendX) - 4;
+    const hitW = Math.max(bx + bw, l.bendX) - hitX + 4;
+    out += `<g class="grp-label" data-tool="${l.d.tool}">`;
+    if (on) out += `<rect x="${bx}" y="${l.ly - 15}" width="${bw}" height="30" rx="3" fill="var(--raised)"/>`;
+    const leader = `M${l.p1[0].toFixed(1)},${l.p1[1].toFixed(1)} L${l.p2[0].toFixed(1)},${l.p2[1].toFixed(1)} L${l.bendX},${l.ly}`;
+    out += `<path d="${leader}" fill="none" stroke="${on ? "var(--primary)" : "var(--border-strong)"}" stroke-width="${on ? 1.6 : 1}" opacity=".9"/>`;
+    out += `<path d="${leader}" fill="none" stroke="transparent" stroke-width="12" pointer-events="stroke"/>`;
+    out += `<circle cx="${l.p1[0].toFixed(1)}" cy="${l.p1[1].toFixed(1)}" r="2.3" fill="${col}"/>`;
+    out += `<text x="${l.textX}" y="${l.ly - 1}" text-anchor="${anchor}" font-size="11.5"
+      font-weight="${on ? 600 : 400}" font-family="var(--mono)" pointer-events="all"
+      fill="${isGhost(l.d) ? GHOST : "var(--fg)"}">${l.d.tool}</text>`;
+    out += `<text x="${l.textX}" y="${l.ly + 11}" text-anchor="${anchor}" font-size="10.5"
+      font-family="var(--mono)" fill="var(--faint)">${l.d.calls} 次 · ${pct(l.d.calls, total)}</text>`;
+    out += `<rect x="${hitX.toFixed(1)}" y="${l.ly - 15}" width="${hitW.toFixed(1)}" height="30"
+      fill="transparent" pointer-events="all"/>`;
+    out += `</g>`;
+  });
+
+  out += `</svg>`;
+  host.innerHTML = out;
+
+  const note = [];
+  if (zero.length) note.push(`未占扇区（窗口内 0 次）：<b>${zero.map((z) => z.tool).join("、")}</b>`);
+  if (parts.some(isGhost)) note.push(`斜纹 = <b>未注册的工具名</b>，不是注册工具，而是"有人调了这个名字"`);
+
+  host.insertAdjacentHTML("beforeend",
+    `<div class="donut-note">${note.map((x) => `<span>${x}</span>`).join("")}</div>`);
+
+  host.querySelectorAll(".seg, .grp-label").forEach((el) => {
+    el.addEventListener("click", () => {
+      state.tool = el.dataset.tool;
+      renderAll();
+    });
+  });
+}
+
+/* ==========================================================================
+   4. 构成（失败类型 / 身份）
+   ========================================================================== */
+function renderBreakdown() {
+  const d = cur();
+  const errs = Object.entries(d.error_types || {}).sort((a, b) => b[1] - a[1]);
+  const idents = Object.entries(d.identities || {}).sort((a, b) => b[1] - a[1]);
+  const errTotal = errs.reduce((s, x) => s + x[1], 0);
+  const idTotal = idents.reduce((s, x) => s + x[1], 0);
+
+  $("bd-total").textContent = `失败 ${num(errTotal)} / 调用 ${num(idTotal)}`;
+
+  const idLabel = { anonymous: "匿名", oauth: "OAuth", default: "默认身份" };
+
+  const rows = (arr, total, palette, nameFn) => arr.map(([k, v], i) => {
+    const w = total ? (v / total) * 100 : 0;
+    return `<div class="bd-row">
+      <span class="bd-name" title="${k}">${nameFn ? nameFn(k) : k}</span>
+      <span class="bd-track"><i class="bd-fill" style="width:${w.toFixed(1)}%;background:${palette[i % palette.length]}"></i></span>
+      <span class="bd-val">${num(v)}</span>
+    </div>`;
+  }).join("");
+
+  $("bd-errors").innerHTML =
+    `<div class="bd-head">失败构成 <b>${errTotal} 次</b></div>` +
+    (errs.length
+      ? rows(errs, errTotal, ["var(--danger)", "var(--warning)", "var(--mark)", "var(--info)", "var(--border-strong)"],
+             (k) => KIND_LABEL[k] || k)
+      : `<div class="bd-note">这个窗口内没有失败调用。</div>`) +
+    (errs.length ? `<div class="bd-note">分类只用于分组；原始消息在 <span class="mono">mcp_calls</span> 表里。</div>` : "");
+
+  $("bd-identity").innerHTML =
+    `<div class="bd-head">调用身份 <b>${idTotal} 次</b></div>` +
+    (idents.length
+      ? rows(idents, idTotal, ["var(--primary)", "var(--success)", "var(--mark)"], (k) => idLabel[k] || k)
+      : `<div class="bd-note">没有身份记录。</div>`) +
+    `<div class="bd-note">${identNote(idents, idTotal)}</div>`;
+}
+
+function identNote(idents, total) {
+  const anon = idents.find((x) => x[0] === "anonymous");
+  if (!anon) return "身份来自 token 的解析结果。";
+  const p = total ? Math.round((anon[1] / total) * 100) : 0;
+  return `匿名占 ${p}%：多数调用没带 token，等于走默认档位。`;
+}
+
+/* ==========================================================================
+   5. 明细表
+   ========================================================================== */
+function renderTable() {
+  const d = cur();
+  const total = d.totals.calls;
+  const all = d.by_tool;
+  const sel = state.tool;
+  const maxSuccess = Math.max(0, ...all.map((x) => x.success));
+
+  $("tbl-hint").textContent = `${all.length} 行 · 按调用次数降序`;
+
+  $("tbl-body").innerHTML = all.map((x) => {
+    const on = sel === x.tool;
+    const empty = x.calls === 0;
+    const noOk = x.calls > 0 && x.success === 0;
+    const fewP50 = !empty && !noOk && x.p50_ms === null;
+
+    let badge = "";
+    if (empty) badge += `<span class="chip">未被调用</span>`;
+    else if (noOk) badge += `<span class="chip danger">无成功样本</span>`;
+    else if (fewP50) badge += `<span class="chip">样本不足</span>`;
+    if (isGhost(x)) badge += `<span class="chip danger">未注册</span>`;
+
+    const w = total ? (x.calls / total) * 100 : 0;
+    const col = isGhost(x) ? GHOST : colorOf(all, x.tool);
+    const p95Title = (x.p95_ms === null && x.success > 0 && x.success < 20)
+      ? `成功样本 ${x.success} 个，P95 需 ≥20 个才计算` : "";
+
+    return `<tr class="${on ? "on" : ""}" data-tool="${x.tool}">
+      <td class="l"><span class="tool-cell">
+        <i class="swatch ${isGhost(x) ? "ghost" : ""}" style="${isGhost(x) ? "" : `background:${col}`}"></i>
+        <span class="tname ${isGhost(x) ? "ghost" : ""}">${x.tool}</span>${badge}
+      </span></td>
+      <td class="l zero">${x.tier || "—"}</td>
+      <td class="${empty ? "zero" : ""}"${empty ? "" : ` style="color:var(--fg)"`}>${empty ? "—" : num(x.calls)}</td>
+      <td class="l"><span class="share-cell">
+        <span class="share-bar"><i style="width:${w.toFixed(1)}%;background:${col}"></i></span>
+        <span class="mono ${empty ? "zero" : ""}" style="width:34px;text-align:right">${empty ? "—" : w.toFixed(1) + "%"}</span>
+      </span></td>
+      <td class="${empty ? "zero" : ""}">${empty ? "—" : num(x.success)}</td>
+      <td class="${x.error ? "danger" : empty ? "zero" : ""}"${x.error ? ` style="color:var(--danger)"` : ""}>${empty ? "—" : num(x.error)}</td>
+      <td class="${empty || noOk || fewP50 ? "zero" : ""}">${fmtMs(x.p50_ms)}</td>
+      <td class="zero"${p95Title ? ` title="${p95Title}"` : ""}>${fmtMs(x.p95_ms)}</td>
+      <td class="${empty || noOk ? "zero" : ""}">${fmtMs(x.max_ms)}</td>
+    </tr>`;
+  }).join("");
+
+  $("tbl-body").querySelectorAll("tr").forEach((tr) => {
+    tr.addEventListener("click", () => {
+      state.tool = tr.dataset.tool;
+      renderAll();
+    });
+  });
+
+  $("tbl-foot").innerHTML =
+    `<span><b>P50 需 ≥5 个成功样本、P95 需 ≥20 个</b>；窗口内单方法成功样本最多 ${maxSuccess} 个，故 P95 全部未给。</span>` +
+    `<span class="mono" style="margin-left:auto">最早 ${d.coverage.oldest_at
+      ? new Date(d.coverage.oldest_at * 1000).toLocaleString("zh-CN", { hour12: false })
+      : "—"}</span>`;
+}
+
+/* ==========================================================================
+   6. 单方法耗时（只画一个）
+   ========================================================================== */
+function renderSingle() {
+  const d = cur();
+  const x = d.by_tool.find((t) => t.tool === state.tool) || d.by_tool[0];
+  if (!x) return;
+
+  $("single-tool").textContent = x.tool;
+
+  const cells = [
+    ["调用", num(x.calls)],
+    ["成功 / 失败", `${num(x.success)} / ${num(x.error)}`],
+    ["P50", fmtMs(x.p50_ms)],
+    ["最长", fmtMs(x.max_ms)],
+  ];
+  $("single-stat").innerHTML = cells.map(([k, v]) =>
+    `<div class="ss-item"><div class="ss-k">${k}</div>
+     <div class="ss-v ${v === "—" ? "dim" : ""}">${v}</div></div>`).join("");
+
+  const plot = $("single-plot");
+  const calls = (d.recent || []).filter((c) => c.tool === x.tool);
+
+  const say = (t, s, foot) => {
+    plot.innerHTML = `<div class="single-empty"><div class="t">${t}</div><div class="s">${s}</div></div>`;
+    $("single-foot").innerHTML = foot;
+  };
+
+  if (x.calls === 0)
+    return say("这个方法在整个窗口内一次都没被调用", "没有调用就没有耗时 —— 空白是结论，不是缺数据。",
+      "「没人用」本身是排障信息：它在工具列表里，但没人调它。");
+  if (x.success === 0)
+    return say(`${x.calls} 次调用全部失败，没有一次进入执行`, "耗时分布无从谈起 —— 失败发生在参数校验或鉴权阶段，不是在工具体内。",
+      "这不是「样本不足」，是「一次都没成过」。两者必须分开说。");
+  if (!calls.length)
+    return say(`最近 30 条调用里没有 ${x.tool}`, `窗口内有 ${x.calls} 次调用，但都发生在更早的时间段。`,
+      "逐次分布取自后端返回的最新 30 条；聚合值仍取自整个窗口。");
+
+  const W = plot.clientWidth, H = plot.clientHeight;
+  if (!W || !H) return;
+
+  // 对数刻度：耗时跨两个数量级，线性刻度会把 0.2ms 和 2.3s 压成一根线
+  const LO = 0.1, HI = 3000;
+  const TICKS = [0.1, 1, 10, 100, 1000, 3000];
+  
+  const TLBL = ["0.1ms", "1ms", "10ms", "100ms", "1s", "3s"];
+  const padL = 12, padR = 26;
+  const pos = (v) =>
+    padL + ((Math.log(Math.max(LO, Math.min(HI, v))) - Math.log(LO)) / (Math.log(HI) - Math.log(LO))) * (W - padL - padR);
+
+  // 纵向分区（自上而下）：图例 14 | 成功向上 upH | 轴 | 失败向下 downH | 刻度 16
+  const legendH = 16;
+  const downH = 22;
+  const axisY = H - 16 - downH;
+  const upH = Math.max(24, axisY - legendH - 8);
+
+  let out = svgEl(W, H);
+
+  // 图例（右上角）：不占轴区，避免和刻度打架
+  out += `<rect x="${W - padR - 118}" y="4" width="7" height="7" rx="1" fill="var(--success)" opacity=".8"/>`;
+  out += `<text x="${W - padR - 107}" y="10.5" font-size="9.5" font-family="var(--sans)" fill="var(--faint)">成功</text>`;
+  out += `<rect x="${W - padR - 74}" y="4" width="7" height="7" rx="1" fill="var(--danger)" opacity=".8"/>`;
+  out += `<text x="${W - padR - 63}" y="10.5" font-size="9.5" font-family="var(--sans)" fill="var(--faint)">失败</text>`;
+  out += `<text x="${padL}" y="10.5" font-size="9.5" font-family="var(--sans)" fill="var(--faint)">成功向上 · 失败向下（越快 = 越早被拒）</text>`;
+
+  // 轴 + 刻度（刻度标签在轴下方 downH 区域之外，不会被柱子压住）
+  out += `<line x1="${padL}" y1="${axisY}" x2="${W - padR}" y2="${axisY}" stroke="var(--border-strong)" stroke-width="1" opacity=".55"/>`;
+  TICKS.forEach((tv, i) => {
+    const px = pos(tv);
+    out += `<line x1="${px.toFixed(1)}" y1="${axisY}" x2="${px.toFixed(1)}" y2="${axisY + 3}" stroke="var(--border-strong)" stroke-width="1"/>`;
+    out += `<text x="${px.toFixed(1)}" y="${H - 4}" text-anchor="${i === 0 ? "start" : i === TICKS.length - 1 ? "end" : "middle"}"
+      font-size="9.5" font-family="var(--mono)" fill="var(--faint)">${TLBL[i]}</text>`;
+    // 竖向发丝线：把刻度与图面联系起来，替代被压住的标签位置
+    out += `<line x1="${px.toFixed(1)}" y1="${legendH + 2}" x2="${px.toFixed(1)}" y2="${axisY}"
+      stroke="var(--border)" stroke-width="1" opacity=".45"/>`;
+  });
+
+  // P50 / 最长 参照线
+  if (x.p50_ms !== null) {
+    const px = pos(x.p50_ms);
+    out += `<line x1="${px.toFixed(1)}" y1="${legendH + 2}" x2="${px.toFixed(1)}" y2="${axisY + downH + 2}"
+      stroke="var(--primary)" stroke-width="1" stroke-dasharray="3 2" opacity=".8"/>`;
+    out += `<text x="${(px + 5).toFixed(1)}" y="${axisY - upH + 12}" font-size="9.5"
+      font-family="var(--mono)" fill="var(--primary)">P50 ${fmtMs(x.p50_ms)}</text>`;
+  }
+
+  // 逐次调用：成功在上、失败在下。两端各自说明同一件事的两面。
+  const seen = new Map();
+  calls.forEach((c) => {
+    const px = pos(c.duration_ms);
+    const ok = c.result === "success";
+    const k = Math.round(px / 3) + (ok ? "u" : "d");
+    const n = (seen.get(k) || 0) + 1;
+    seen.set(k, n);
+    const off = Math.min(9, (n - 1) * 3);
+    const x1 = px + off;
+    if (ok) {
+      out += `<line x1="${x1.toFixed(1)}" y1="${axisY - 2}" x2="${x1.toFixed(1)}" y2="${axisY - 2 - upH}"
+        stroke="var(--success)" stroke-width="2" opacity=".7"><title>${new Date(c.started_at * 1000).toLocaleTimeString("zh-CN", { hour12: false })} · ${c.duration_ms.toFixed(2)}ms · 成功</title></line>`;
+    } else {
+      out += `<line x1="${x1.toFixed(1)}" y1="${axisY + 2}" x2="${x1.toFixed(1)}" y2="${axisY + 2 + downH}"
+        stroke="var(--danger)" stroke-width="2" opacity=".8"><title>${new Date(c.started_at * 1000).toLocaleTimeString("zh-CN", { hour12: false })} · ${c.duration_ms.toFixed(2)}ms · ${KIND_LABEL[c.error_type] || c.error_type}</title></line>`;
+    }
+  });
+
+  out += `</svg>`;
+  plot.innerHTML = out;
+
+  const okN = calls.filter((c) => c.result === "success").length;
+  const errN = calls.length - okN;
+  $("single-foot").innerHTML =
+    `逐次 = 最近 30 条里的 ${x.tool}（${calls.length} 条：成功 ${okN} / 失败 ${errN}）；` +
+    `虚线 P50 取自窗口内全部 ${x.calls} 次调用。<b>两者样本不同，不要互相印证。</b>`;
+}
+
+/* ==========================================================================
+   7. 装载
+   ========================================================================== */
+function renderWins() {
+  $("wins").innerHTML = WINDOWS.map(([v, label]) =>
+    `<button class="win ${state.win === v ? "on" : ""}" data-win="${v}">${label}</button>`).join("");
+  $("wins").querySelectorAll(".win").forEach((b) => {
+    b.addEventListener("click", () => {
+      if (state.win === b.dataset.win) return;
+      state.win = b.dataset.win;
+      state.tool = null;
+      renderAll();
+    });
+  });
+}
+
+function defaultTool() {
+  const d = cur();
+  const f = d.by_tool.find((x) => x.calls > 0 && x.success > 0) || d.by_tool.find((x) => x.calls > 0);
+  return f ? f.tool : null;
+}
+
+function renderAll() {
+  const d = cur();
+  if (state.tool && !d.by_tool.some((x) => x.tool === state.tool)) state.tool = defaultTool();
+  if (!state.tool) state.tool = defaultTool();
+
+  renderWins();
+  renderBand();
+  renderKpis();
+  renderDonut();
+  renderBreakdown();
+  renderTable();
+  renderSingle();
+
+  const t = d.totals;
+  $("topbar-sub").textContent =
+    `${CONFIG.endpoint} · ${CONFIG.auth.oauth_enabled ? "OAuth" : "无鉴权"} · mcp ${CONFIG.sdk_version}` +
+    ` · ${num(t.calls)} 次调用 / ${num(t.error)} 失败`;
+}
+
+$("btn-refresh").addEventListener("click", () => {
+  const b = $("btn-refresh");
+  b.style.opacity = ".5";
+  setTimeout(() => { b.style.opacity = "1"; renderAll(); }, 160);
+});
+
+renderAll();
+
+/* SVG 用实测像素做坐标，所以尺寸变了要重画 —— 但只在真的变了时重画，避免死循环 */
+let lastSize = "";
+new ResizeObserver(() => {
+  const sig = [$("band-plot"), $("donut"), $("single-plot")]
+    .map((e) => `${e.clientWidth}x${e.clientHeight}`).join("|");
+  if (sig === lastSize) return;
+  lastSize = sig;
+  renderBand(); renderDonut(); renderSingle();
+}).observe($("content"));
+</script>
+</body>
+</html>

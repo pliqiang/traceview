@@ -1,0 +1,1082 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>traceview — Trace 列表</title>
+<style>
+  /* ============================================================
+     traceview · 列表页
+     参照：Vercel Dashboard / Deployments 列表（结构同构）
+     语言层：Linear 的暗面纪律（层叠表面 + 单一强调色 + 紧凑节奏）
+     ============================================================ */
+
+  :root{
+    /* 表面：三层，青绿倾向，oklch 统一色相 195 */
+    --bg:          oklch(20% 0.012 195);
+    --bg-deep:     oklch(17.6% 0.012 195);
+    --panel:       oklch(23.6% 0.012 195);
+    --panel-hi:    oklch(26.6% 0.013 195);
+    --panel-lo:    oklch(22% 0.012 195);
+
+    /* 线：只在需要分层的地方出现 */
+    --line:        oklch(30.5% 0.010 195);
+    --line-soft:   oklch(27.5% 0.010 195);
+    --line-strong: oklch(38% 0.012 195);
+
+    /* 文字：四级 */
+    --ink:         oklch(96% 0.006 195);
+    --ink-2:       oklch(85% 0.008 195);
+    --ink-3:       oklch(72% 0.010 195);
+    --ink-4:       oklch(59% 0.011 195);
+
+    /* 主色青 + 状态色 */
+    --accent:      oklch(78% 0.13 210);
+    --accent-soft: oklch(78% 0.13 210 / 0.12);
+    --accent-line: oklch(78% 0.13 210 / 0.26);
+    --accent-ink:  oklch(21% 0.030 210);
+    --ok:          oklch(78% 0.14 160);
+    --ok-ink:      oklch(87% 0.11 160);
+    --danger:      oklch(68% 0.17 22);
+
+    --sans: "Inter", "Segoe UI Variable Text", "Segoe UI", "PingFang SC",
+            "Microsoft YaHei UI", "Noto Sans SC", sans-serif;
+    --mono: ui-monospace, "Cascadia Mono", "SF Mono", "JetBrains Mono",
+            "Consolas", "Menlo", monospace;
+
+    /* 列宽：按内容定宽 + space-between 均分剩余空间为列距。
+       名称列 520/1518 ≈ 34%（旧版 902px / 67%），元信息簇不再被挤压 */
+    --cols: 520px 140px 240px 130px 176px 118px;
+  }
+
+  *{ box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body{
+    width: 1600px; height: 950px;
+    overflow: hidden;
+  }
+
+  body{
+    background: var(--bg);
+    font-variant-numeric: tabular-nums;
+    background-image:
+      radial-gradient(1100px 340px at 46% -14%, oklch(34% 0.030 210 / 0.30), transparent 72%),
+      linear-gradient(180deg, oklch(21.5% 0.013 195), oklch(19.4% 0.012 195) 62%);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 13px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  .num{ font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+  .app{ display: flex; flex-direction: column; height: 950px; }
+
+  /* ---------------- 顶栏 ---------------- */
+  .topbar{
+    height: 60px; flex: 0 0 60px;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 40px;
+    border-bottom: 1px solid var(--line-soft);
+    background: oklch(21.2% 0.012 195 / 0.7);
+    backdrop-filter: blur(8px);
+  }
+
+  .brand{ display: flex; align-items: center; gap: 10px; }
+  .brand-mark{
+    width: 28px; height: 28px; border-radius: 8px;
+    display: grid; place-items: center;
+    background: linear-gradient(160deg, oklch(80% 0.13 210 / 0.18), oklch(78% 0.13 210 / 0.05));
+    border: 1px solid var(--accent-line);
+    color: var(--accent);
+  }
+  .brand-name{
+    font-size: 14.5px; font-weight: 560; letter-spacing: -0.012em;
+    color: var(--ink);
+  }
+  .brand-sep{ width: 1px; height: 14px; background: var(--line); margin: 0 2px; }
+  .brand-scope{ font-size: 12.5px; color: var(--ink-3); letter-spacing: 0.005em; }
+
+  .top-right{ display: flex; align-items: center; gap: 12px; }
+
+  .local-chip{
+    display: inline-flex; align-items: center; gap: 7px;
+    height: 26px; padding: 0 11px 0 9px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: var(--panel-lo);
+    font-size: 11.5px; color: var(--ink-3);
+    letter-spacing: 0.01em;
+  }
+  .local-chip .dot{
+    width: 6px; height: 6px; border-radius: 50%;
+    background: var(--ok);
+    box-shadow: 0 0 0 3px oklch(78% 0.14 160 / 0.12);
+  }
+
+  .path{
+    display: inline-flex; align-items: center; gap: 7px;
+    height: 26px; padding: 0 11px;
+    border-radius: 7px;
+    border: 1px solid var(--line-soft);
+    background: var(--bg-deep);
+    font-family: var(--mono); font-size: 11.5px;
+    color: var(--ink-3);
+  }
+  .path svg{ color: var(--ink-4); }
+
+  .icon-btn{
+    width: 28px; height: 28px;
+    display: grid; place-items: center;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--ink-3);
+    cursor: pointer;
+    transition: background .12s ease, color .12s ease, border-color .12s ease;
+  }
+  .icon-btn:hover{ background: var(--panel-hi); color: var(--ink); border-color: var(--line-soft); }
+  .icon-btn:focus-visible{ outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  /* ---------------- 主区 ---------------- */
+  main{
+    flex: 1 1 auto; min-height: 0;
+    display: flex; flex-direction: column;
+    padding: 22px 40px 22px;
+    gap: 16px;
+  }
+
+  /* 页头 */
+  .head{
+    flex: 0 0 40px;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .head-l{ display: flex; align-items: baseline; gap: 10px; }
+  .head h1{
+    font-size: 20px; font-weight: 560; letter-spacing: -0.018em;
+    color: var(--ink, #fff);
+  }
+  .count-chip{
+    font-family: var(--mono); font-variant-numeric: tabular-nums;
+    font-size: 11px; color: var(--ink-3);
+    background: var(--panel-hi);
+    border: 1px solid var(--line-soft);
+    border-radius: 5px;
+    padding: 1px 6px;
+    transform: translateY(-1px);
+  }
+  .head-sub{
+    font-size: 12px; color: var(--ink-4);
+    display: inline-flex; align-items: center; gap: 6px;
+    margin-left: 4px;
+  }
+  .head-sub .dot{
+    width: 5px; height: 5px; border-radius: 50%;
+    background: var(--ok);
+  }
+  .head-r{ display: flex; align-items: center; gap: 8px; }
+
+  .btn{
+    display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+    height: 30px; padding: 0 12px;
+    border-radius: 7px;
+    font-family: inherit; font-size: 12.5px; font-weight: 500;
+    letter-spacing: 0.005em;
+    cursor: pointer;
+    transition: background .12s ease, border-color .12s ease, color .12s ease, transform .06s ease;
+  }
+  .btn.ghost{
+    background: var(--panel-lo);
+    border: 1px solid var(--line);
+    color: var(--ink-2);
+  }
+  .btn.ghost:hover{ background: var(--panel-hi); border-color: var(--line-strong); color: var(--ink); }
+  .btn.ghost:active{ transform: translateY(0.5px); }
+  .btn:focus-visible{ outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  /* ---------------- 上传区 ---------------- */
+  .dropzone{
+    flex: 0 0 136px;
+    position: relative;
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 24px;
+    padding: 0 26px 0 24px;
+    border-radius: 14px;
+    border: 1px dashed oklch(40% 0.020 195);
+    background:
+      linear-gradient(180deg, oklch(25.2% 0.014 195 / 0.94), oklch(22.4% 0.012 195 / 0.94));
+    box-shadow: inset 0 1px 0 oklch(100% 0 0 / 0.028);
+    cursor: pointer;
+    transition: border-color .16s ease, background .16s ease;
+  }
+  .dropzone::after{
+    content: "";
+    position: absolute; inset: 0;
+    border-radius: 14px;
+    background: radial-gradient(520px 120px at 8% 50%, oklch(78% 0.13 210 / 0.07), transparent 70%);
+    pointer-events: none;
+  }
+  .dropzone:hover{ border-color: var(--accent-line); }
+
+  .dz-left{ display: flex; align-items: center; gap: 18px; position: relative; z-index: 1; }
+
+  .dz-icon{
+    width: 46px; height: 46px; flex: 0 0 46px;
+    display: grid; place-items: center;
+    border-radius: 12px;
+    background: linear-gradient(165deg, oklch(78% 0.13 210 / 0.20), oklch(78% 0.13 210 / 0.06));
+    border: 1px solid var(--accent-line);
+    color: var(--accent);
+    box-shadow: 0 0 0 1px oklch(78% 0.13 210 / 0.05), 0 6px 18px oklch(0% 0 0 / 0.22);
+  }
+
+  .dz-text{ display: flex; flex-direction: column; gap: 5px; }
+  .dz-title{ font-size: 14.5px; font-weight: 520; color: var(--ink); letter-spacing: -0.004em; }
+  .dz-title .file{ font-family: var(--mono); font-size: 13px; color: var(--accent); }
+  .dz-meta{
+    font-size: 12.5px; color: var(--ink-3);
+    display: flex; align-items: center; gap: 8px;
+  }
+  .dz-meta .sep{ color: var(--ink-4); opacity: .55; }
+  .dz-meta .num{ font-size: 12px; color: var(--ink-2); }
+
+  .dz-right{
+    display: flex; flex-direction: column; align-items: flex-end; gap: 7px;
+    position: relative; z-index: 1;
+  }
+  .btn-primary{
+    height: 38px; padding: 0 17px 0 15px;
+    border-radius: 9px;
+    border: 1px solid oklch(88% 0.10 210 / 0.55);
+    background: linear-gradient(180deg, oklch(82% 0.13 210), oklch(75% 0.13 210));
+    color: var(--accent-ink);
+    font-family: inherit; font-size: 13px; font-weight: 600;
+    letter-spacing: 0.005em;
+    display: inline-flex; align-items: center; gap: 8px;
+    cursor: pointer;
+    box-shadow:
+      0 1px 0 oklch(100% 0 0 / 0.35) inset,
+      0 8px 22px oklch(78% 0.13 210 / 0.16);
+    transition: filter .12s ease, transform .06s ease;
+  }
+  .btn-primary:hover{ filter: brightness(1.06); }
+  .btn-primary:active{ transform: translateY(0.5px); filter: brightness(0.98); }
+  .btn-primary:focus-visible{ outline: 2px solid var(--ink); outline-offset: 3px; }
+
+  .dz-hint{ font-size: 11px; color: var(--ink-4); letter-spacing: 0.01em; }
+
+  /* ---------------- 指标带 ---------------- */
+  .metrics{
+    flex: 0 0 92px;
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    border-radius: 12px;
+    border: 1px solid var(--line);
+    background: linear-gradient(180deg, var(--panel), oklch(22.6% 0.012 195));
+    box-shadow: inset 0 1px 0 oklch(100% 0 0 / 0.028), 0 1px 2px oklch(0% 0 0 / 0.18);
+    overflow: hidden;
+  }
+  .metric{
+    padding: 0 24px;
+    display: flex; flex-direction: column; justify-content: center; gap: 7px;
+    position: relative;
+  }
+  .metric + .metric::before{
+    content: "";
+    position: absolute; left: 0; top: 22px; bottom: 22px;
+    width: 1px; background: var(--line-soft);
+  }
+  .m-label{
+    display: flex; align-items: baseline; gap: 7px;
+    white-space: nowrap;
+  }
+  .m-en{
+    font-family: var(--mono);
+    font-size: 11px;
+    letter-spacing: 0.10em;
+    color: var(--ink-4);
+    text-transform: uppercase;
+  }
+  .m-zh{ font-size: 11.5px; color: var(--ink-3); letter-spacing: 0.01em; }
+  .m-value{
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 26px; font-weight: 500;
+    line-height: 1; letter-spacing: -0.012em;
+    color: var(--ink);
+  }
+  .m-value.is-zero{ color: var(--ink-3); font-weight: 400; }
+  .m-value .unit{
+    font-size: 12px; font-weight: 400; color: var(--ink-4);
+    margin-left: 4px; letter-spacing: 0;
+  }
+
+  /* ---------------- 表格 ---------------- */
+  .table-panel{
+    flex: 1 1 auto; min-height: 0;
+    display: flex; flex-direction: column;
+    border-radius: 12px;
+    border: 1px solid var(--line);
+    background: var(--panel);
+    box-shadow:
+      inset 0 1px 0 oklch(100% 0 0 / 0.03),
+      0 1px 2px oklch(0% 0 0 / 0.22),
+      0 18px 44px oklch(0% 0 0 / 0.20);
+    overflow: hidden;
+  }
+
+  /* 工具条 */
+  .toolbar{
+    flex: 0 0 54px;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 18px 0 22px;
+    border-bottom: 1px solid var(--line-soft);
+  }
+  .tb-left{ display: flex; align-items: center; gap: 9px; }
+  .tb-title{ font-size: 13px; font-weight: 530; color: var(--ink); letter-spacing: -0.004em; }
+  .tb-sort-note{
+    font-family: var(--mono); font-size: 11px; color: var(--ink-4);
+    padding-left: 10px; margin-left: 2px;
+    border-left: 1px solid var(--line);
+  }
+  .tb-right{ display: flex; align-items: center; gap: 8px; }
+
+  .search{
+    display: flex; align-items: center; gap: 7px;
+    width: 244px; height: 30px;
+    padding: 0 10px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--bg-deep);
+    color: var(--ink-4);
+    transition: border-color .14s ease, box-shadow .14s ease;
+  }
+  .search:focus-within{
+    border-color: oklch(78% 0.13 210 / 0.55);
+    box-shadow: 0 0 0 3px oklch(78% 0.13 210 / 0.10);
+  }
+  .search input{
+    flex: 1; min-width: 0;
+    background: transparent; border: 0; outline: 0;
+    font-family: inherit; font-size: 12.5px; color: var(--ink);
+    letter-spacing: 0.005em;
+  }
+  .search input::placeholder{ color: var(--ink-4); }
+  .search kbd{
+    font-family: var(--mono); font-size: 11px;
+    color: var(--ink-4);
+    border: 1px solid var(--line-soft);
+    border-radius: 4px;
+    padding: 0 4px;
+    line-height: 15px;
+  }
+
+  .sort-btn{
+    display: inline-flex; align-items: center; gap: 6px;
+    height: 30px; padding: 0 10px 0 11px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--panel-lo);
+    color: var(--ink-2);
+    font-family: inherit; font-size: 12px;
+    cursor: pointer;
+    transition: background .12s ease, border-color .12s ease;
+  }
+  .sort-btn:hover{ background: var(--panel-hi); border-color: var(--line-strong); }
+  .sort-btn svg{ color: var(--ink-4); }
+  .sort-btn:focus-visible{ outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  /* 表头 */
+  .thead{
+    flex: 0 0 38px;
+    display: grid;
+    grid-template-columns: var(--cols);
+    justify-content: space-between;
+    align-items: center;
+    border-bottom: 1px solid var(--line);
+    background: oklch(22.4% 0.012 195);
+  }
+  .th{
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 0.075em;
+    color: var(--ink-4);
+    padding: 0;
+    white-space: nowrap;
+    display: flex; align-items: center; gap: 5px;
+  }
+  .th-name{ padding-left: 22px; }
+  .th-actions{ justify-content: flex-end; padding-right: 12px; }
+  .th .sort-caret{ color: var(--accent); opacity: .85; }
+
+  /* 行 */
+  .rows{ flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+
+  .row{
+    position: relative;
+    flex: 1 1 0;
+    min-height: 58px;
+    display: grid;
+    grid-template-columns: var(--cols);
+    justify-content: space-between;
+    align-items: center;
+    border-bottom: 1px solid var(--line-soft);
+    cursor: pointer;
+    transition: background .10s ease;
+  }
+  .row:last-child{ border-bottom: 0; }
+  .row::before{
+    content: "";
+    position: absolute; left: 0; top: 9px; bottom: 9px;
+    width: 2px; border-radius: 2px;
+    background: var(--accent);
+    opacity: 0;
+    transition: opacity .12s ease;
+  }
+  .row:hover{ background: var(--panel-hi); }
+  .row:hover::before{ opacity: .9; }
+  .row:focus-within{ background: var(--panel-hi); }
+  .row:focus-within::before{ opacity: .9; }
+  /* 静态稿演示：第 2 行处于 hover 态，展示行内动作图标 */
+  .row.is-hover{ background: var(--panel-hi); }
+  .row.is-hover::before{ opacity: .9; }
+  .row.is-hover .act{ opacity: 1; transform: none; }
+
+  .cell{ padding: 0; min-width: 0; }
+  .cell-name{ padding-left: 22px; display: flex; flex-direction: column; gap: 3px; }
+
+  .trace-id{
+    display: flex; align-items: baseline; gap: 1px;
+    white-space: nowrap;
+  }
+  .trace-key{
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 13.5px;
+    font-weight: 500;
+    letter-spacing: 0.012em;
+    color: var(--accent);
+  }
+  .trace-ext{
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--ink-4);
+    letter-spacing: 0.01em;
+  }
+  .trace-tail{
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--ink-4);
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+    opacity: .9;
+  }
+  /* ★ 名称列自动退化（实测 6/6 条 zip 都是 sha 命名）。
+     当 original_name 就是 trace_key + ".zip" 时，第二行不再显示 sha ——
+     否则同一个值在一行里出现两次，第二次零信息。
+     人类命名的 zip（"操作追踪 - test_xxx_PASSED.zip"）才需要第二行。 */
+  .row[data-degenerate="1"] .trace-tail{ display: none; }
+  .row[data-degenerate="1"] .trace-id{ font-size: 13.5px; }
+  .row[data-degenerate="1"] .cell-name{ justify-content: center; gap: 0; }
+
+  .trace-tail .lbl{
+    font-family: var(--sans);
+    font-size: 11px;
+    color: oklch(48% 0.010 195);
+    margin-right: 5px;
+    letter-spacing: 0.02em;
+  }
+
+  /* 状态徽章：定宽 + 不换行（修缺陷 1） */
+  .badge{
+    display: inline-flex; align-items: center; gap: 7px;
+    height: 24px;
+    min-width: 84px;
+    padding: 0 11px 0 9px;
+    border-radius: 999px;
+    border: 1px solid oklch(78% 0.14 160 / 0.22);
+    background: oklch(78% 0.14 160 / 0.08);
+    color: var(--ok-ink);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    letter-spacing: 0.02em;
+    white-space: nowrap;          /* 关键：永不折行 */
+    flex-wrap: nowrap;
+    flex: 0 0 auto;
+  }
+    /* ★ 大小列的体量条（取 C 版手法）：
+     数字本身要读，横向长度一眼比。19.7MB 那条在本产品里是异常样本
+     （15 个全量快照、无 delta），没有条就要逐个读数字才能发现它。
+     条宽按 log 压缩，否则 11KB 会缩成看不见的点。 */
+  .cell-size{ display: flex; align-items: center; gap: 10px; }
+  .size-bar{
+    flex: 0 0 54px; height: 2px; border-radius: 1px;
+    background: var(--line);
+    position: relative; overflow: hidden;
+  }
+  .size-bar > i{
+    position: absolute; inset: 0 auto 0 0;
+    background: color-mix(in oklch, var(--ink-3) 70%, transparent);
+    border-radius: 1px;
+  }
+  .row.is-hover .size-bar > i{ background: var(--accent); }
+
+  /* ★ 失败行的第二行（真实数据里 6/6 是 ready，这条是为将来准备的）
+     正常行不留空位 —— 只有 failed 才多一行，否则每行高度会不一致。 */
+  .row[data-status="failed"] .cell-name{ gap: 3px; }
+  .row[data-status="failed"] .trace-err{
+    font-size: 11px; color: var(--danger);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+.badge .bdot{
+    width: 6px; height: 6px; flex: 0 0 6px;
+    border-radius: 50%;
+    background: var(--ok);
+    box-shadow: 0 0 0 3px oklch(78% 0.14 160 / 0.13);
+  }
+
+  /* 徽章后置的百分比：与徽章同一列，弱化呈现 */
+  .status-cell{ display: flex; align-items: center; gap: 8px; }
+  /* 内容列：三段等宽数字右对齐，纵向可扫列 */
+  .content{
+    display: flex; align-items: baseline;
+    white-space: nowrap;
+    font-size: 12.5px;
+    color: var(--ink-3);
+  }
+  .content .n{
+    display: inline-block;
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 12.5px;
+    color: var(--ink-2);
+    text-align: right;
+    margin-right: 4px;
+  }
+  .content .n.n1{ width: 2.1ch; }
+  .content .n.n2{ width: 3.1ch; }
+  .content .n.n3{ width: 1.1ch; }
+  .content .sep{
+    color: var(--ink-4);
+    opacity: .5;
+    margin: 0 8px;
+    font-size: 12px;
+  }
+
+  /* 大小列：整数部分右对齐 2ch，小数落位对齐；单位固定列宽，保证 MB/KB 同一竖线 */
+  .size{
+    display: inline-flex;
+    align-items: baseline;
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 12.5px;
+    color: var(--ink-2);
+    white-space: nowrap;
+  }
+  .size .sv{
+    display: inline-block;
+    width: 4.2ch;
+    text-align: left;
+  }
+  .size .u{ color: var(--ink-4); margin-left: 5px; font-size: 11.5px; }
+
+  .time{
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 12px;
+    color: var(--ink-2);
+    white-space: nowrap;
+    letter-spacing: -0.005em;
+  }
+  .time .date{ color: var(--ink-4); }
+  .time .hm{ color: var(--ink-2); }
+
+  /* ★ 操作槽位：始终占位（min-width），悬停才显色。
+     这样加第 3、4 个图标不需要改表格结构，列宽也不会跳动。 */
+  .cell-actions{
+    display: flex; align-items: center; justify-content: flex-end; gap: 3px;
+    padding-right: 12px;
+    min-width: 116px;
+  }
+  .row .act{
+    width: 26px; height: 26px;
+    display: grid; place-items: center;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--ink-3);
+    cursor: pointer;
+    opacity: 0;
+    transform: translateX(3px);
+    transition: opacity .13s ease, transform .13s ease, background .12s ease, color .12s ease;
+  }
+  .row:hover .act,
+  .row:focus-within .act{ opacity: 1; transform: none; }
+  .row .act:hover{ background: oklch(33% 0.014 195); color: var(--ink); border-color: var(--line); }
+  .row .act.del:hover{ color: var(--danger); border-color: oklch(68% 0.17 22 / 0.32); background: oklch(68% 0.17 22 / 0.10); }
+  .row .act:focus-visible{ opacity: 1; transform: none; outline: 2px solid var(--accent); outline-offset: 1px; }
+
+  /* 页脚 */
+  .panel-foot{
+    flex: 0 0 46px;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 22px;
+    border-top: 1px solid var(--line-soft);
+    background: oklch(22.2% 0.012 195);
+    font-size: 11.5px;
+    color: var(--ink-4);
+  }
+  .pf-left{ display: flex; align-items: center; gap: 9px; }
+  .pf-left .n{
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-3);
+  }
+  .pf-left .sep{ opacity: .45; }
+  .pf-right{ display: flex; align-items: center; gap: 7px; }
+  .pf-right .dot{
+    width: 5px; height: 5px; border-radius: 50%;
+    background: var(--ok);
+  }
+  .pf-right .n{ font-family: var(--mono); color: var(--ink-3); }
+</style>
+</head>
+<body>
+<div class="app">
+
+  <!-- ================= 顶栏 ================= -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg width="21" height="21" viewBox="0 0 24 24" fill="none"
+             stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M9 3.2H5.6A2.4 2.4 0 0 0 3.2 5.6V9" opacity=".55"/>
+          <path d="M15 3.2h3.4A2.4 2.4 0 0 1 20.8 5.6V9" opacity=".55"/>
+          <path d="M20.8 15v3.4a2.4 2.4 0 0 1-2.4 2.4H15" opacity=".55"/>
+          <path d="M3.2 15v3.4a2.4 2.4 0 0 0 2.4 2.4H9" opacity=".55"/>
+          <path d="M6.4 12h2.9l1.6-3 2.2 6 1.7-3h2.8"/>
+        </svg>
+      </span>
+      <span class="brand-name">traceview</span>
+      <span class="brand-sep" aria-hidden="true"></span>
+      <span class="brand-scope">本地工作区</span>
+    </div>
+
+    <div class="top-right">
+      <span class="local-chip"><span class="dot" aria-hidden="true"></span>本地运行 · 无登录</span>
+      <span class="path">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+             stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+        </svg>
+        ~/traceview_data
+      </span>
+      <button class="icon-btn" aria-label="设置">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+             stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+          <path d="M4 7h9M17.5 7H20M4 17h3.5M12 17h8"/>
+          <circle cx="15" cy="7" r="2.4"/><circle cx="9.5" cy="17" r="2.4"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <main>
+    <!-- ================= 页头 ================= -->
+    <div class="head">
+      <div class="head-l">
+        <h1>Trace 列表</h1>
+        <span class="count-chip">6</span>
+        <span class="head-sub"><span class="dot" aria-hidden="true"></span>解析完成 · 全部 ready</span>
+      </div>
+      <div class="head-r">
+        <button class="btn ghost">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+               stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+            <path d="M12 11.5v5M9.5 14h5"/>
+          </svg>
+          批量导入
+        </button>
+        <button class="btn ghost">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+               stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20.5 12a8.5 8.5 0 1 1-2.6-6.1"/>
+            <path d="M20.5 4.5V9H16"/>
+          </svg>
+          刷新
+        </button>
+      </div>
+    </div>
+
+    <!-- ================= 上传区 ================= -->
+    <section class="dropzone" aria-label="上传 trace.zip">
+      <div class="dz-left">
+        <span class="dz-icon" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+               stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 16.5V4.5"/>
+            <path d="M7.5 9 12 4.5 16.5 9"/>
+            <path d="M4 15.5v2.8A2.2 2.2 0 0 0 6.2 20.5h11.6A2.2 2.2 0 0 0 20 18.3v-2.8"/>
+          </svg>
+        </span>
+        <div class="dz-text">
+          <div class="dz-title">拖入 <span class="file">trace.zip</span>，或点击选择文件</div>
+          <div class="dz-meta">
+            <span>同步解析</span>
+            <span class="sep">·</span>
+            <span>单文件 <span class="num">&lt; 200MB</span></span>
+            <span class="sep">·</span>
+            <span>通常 <span class="num">100ms</span> 出结果</span>
+          </div>
+        </div>
+      </div>
+      <div class="dz-right">
+        <button class="btn-primary">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+               stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 16V5"/><path d="M7.5 9.5 12 5l4.5 4.5"/>
+            <path d="M4.5 16v2a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-2"/>
+          </svg>
+          上传 trace.zip
+        </button>
+        <span class="dz-hint">支持多选 · 仅本地解析，不外传</span>
+      </div>
+    </section>
+
+    <!-- ================= 指标 ================= -->
+    <section class="metrics" aria-label="统计指标">
+      <div class="metric">
+        <div class="m-label"><span class="m-en">Trace</span><span class="m-zh">全部</span></div>
+        <div class="m-value">6</div>
+      </div>
+      <div class="metric">
+        <div class="m-label"><span class="m-en">Ready</span><span class="m-zh">就绪</span></div>
+        <div class="m-value">6</div>
+      </div>
+      <div class="metric">
+        <div class="m-label"><span class="m-en">Failed</span><span class="m-zh">失败</span></div>
+        <div class="m-value is-zero">0</div>
+      </div>
+      <div class="metric">
+        <div class="m-label"><span class="m-en">Actions</span><span class="m-zh">总操作数</span></div>
+        <div class="m-value">142</div>
+      </div>
+      <div class="metric">
+        <div class="m-label"><span class="m-en">Snapshots</span><span class="m-zh">总快照数</span></div>
+        <div class="m-value">636</div>
+      </div>
+    </section>
+
+    <!-- ================= 表格 ================= -->
+    <section class="table-panel" aria-label="Trace 列表">
+      <div class="toolbar">
+        <div class="tb-left">
+          <span class="tb-title">全部 trace</span>
+          <span class="count-chip">6</span>
+          <span class="tb-sort-note">按时间倒序</span>
+        </div>
+        <div class="tb-right">
+          <div class="search">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                 stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="6.6"/><path d="m16 16 4 4"/>
+            </svg>
+            <input type="text" placeholder="搜索 trace_key 或文件名" aria-label="搜索 trace">
+            <kbd>/</kbd>
+          </div>
+          <button class="sort-btn">
+            最新优先
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                 stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m6 9 6 6 6-6"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="thead" role="row">
+        <div class="th th-name" role="columnheader">名称</div>
+        <div class="th" role="columnheader">状态</div>
+        <div class="th" role="columnheader">内容</div>
+        <div class="th" role="columnheader">大小</div>
+        <div class="th" role="columnheader">时间
+          <svg class="sort-caret" width="10" height="10" viewBox="0 0 24 24" fill="none"
+               stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"
+               aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+        </div>
+        <div class="th th-actions" role="columnheader">操作</div>
+      </div>
+
+      <div class="rows" role="rowgroup">
+
+        <!-- 53bb7b12 -->
+        <div class="row" role="row" tabindex="0">
+          <div class="cell cell-name">
+            <div class="trace-id">
+              <span class="trace-key">53bb7b12</span><span class="trace-ext">.zip</span>
+            </div>
+            <div class="trace-tail"><span class="lbl">sha256</span>53bb7b120ff856c8a488ff1eba544c293c54a57ef9d4cd5fccd17e86c971d39a</div>
+          </div>
+          <div class="cell"><span class="badge"><span class="bdot" aria-hidden="true"></span>ready</span></div>
+          <div class="cell">
+            <div class="content">
+              <span><span class="n n1">69</span>操作</span><span class="sep">·</span>
+              <span><span class="n n2">341</span>快照</span><span class="sep">·</span>
+              <span><span class="n n3">4</span>帧</span>
+            </div>
+          </div>
+          <div class="cell cell-size"><span class="size"><span class="sv">8.1</span><span class="u">MB</span></span><span class="size-bar" aria-hidden="true" style="--p:91%"><i style="width:91%"></i></span></div>
+          <div class="cell"><span class="time"><span class="date">2026-11-08</span> <span class="hm">09:41</span></span></div>
+          <div class="cell cell-actions">
+            <button class="act" aria-label="打开 trace 53bb7b12">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                   stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M13.5 4H20v6.5"/><path d="M20 4 11 13"/>
+                <path d="M18 14.5v4a2 2 0 0 1-2 2H5.5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/>
+              </svg>
+            </button>
+            <button class="act del" aria-label="删除 trace 53bb7b12">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                   stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 7h16"/><path d="M9.5 7V5.2A1.2 1.2 0 0 1 10.7 4h2.6a1.2 1.2 0 0 1 1.2 1.2V7"/>
+                <path d="m6.5 7 1 12a2 2 0 0 0 2 1.9h5a2 2 0 0 0 2-1.9l1-12"/>
+                <path d="M10.5 11v6M13.5 11v6"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- 5a02c4ee -->
+        <div class="row is-hover" role="row" tabindex="0">
+          <div class="cell cell-name">
+            <div class="trace-id">
+              <span class="trace-key">5a02c4ee</span><span class="trace-ext">.zip</span>
+            </div>
+            <div class="trace-tail"><span class="lbl">sha256</span>5a02c4ee374fa62141ffcb9daf92dfb88d59a5d6de93091a94ddd8da9d0d8c98</div>
+          </div>
+          <div class="cell"><span class="badge"><span class="bdot" aria-hidden="true"></span>ready</span></div>
+          <div class="cell">
+            <div class="content">
+              <span><span class="n n1">42</span>操作</span><span class="sep">·</span>
+              <span><span class="n n2">240</span>快照</span><span class="sep">·</span>
+              <span><span class="n n3">4</span>帧</span>
+            </div>
+          </div>
+          <div class="cell cell-size"><span class="size"><span class="sv">8.9</span><span class="u">MB</span></span><span class="size-bar" aria-hidden="true" style="--p:92%"><i style="width:92%"></i></span></div>
+          <div class="cell"><span class="time"><span class="date">2026-11-08</span> <span class="hm">09:33</span></span></div>
+          <div class="cell cell-actions">
+            <button class="act" aria-label="打开 trace 5a02c4ee">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                   stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M13.5 4H20v6.5"/><path d="M20 4 11 13"/>
+                <path d="M18 14.5v4a2 2 0 0 1-2 2H5.5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/>
+              </svg>
+            </button>
+            <button class="act del" aria-label="删除 trace 5a02c4ee">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                   stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 7h16"/><path d="M9.5 7V5.2A1.2 1.2 0 0 1 10.7 4h2.6a1.2 1.2 0 0 1 1.2 1.2V7"/>
+                <path d="m6.5 7 1 12a2 2 0 0 0 2 1.9h5a2 2 0 0 0 2-1.9l1-12"/>
+                <path d="M10.5 11v6M13.5 11v6"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- 32e052e5 -->
+        <div class="row" role="row" tabindex="0">
+          <div class="cell cell-name">
+            <div class="trace-id">
+              <span class="trace-key">32e052e5</span><span class="trace-ext">.zip</span>
+            </div>
+            <div class="trace-tail"><span class="lbl">sha256</span>32e052e58ccbc35a8cea825916bcfac6acaaead514001c6a38ee11ef8e0dc9fb</div>
+          </div>
+          <div class="cell"><span class="badge"><span class="bdot" aria-hidden="true"></span>ready</span></div>
+          <div class="cell">
+            <div class="content">
+              <span><span class="n n1">8</span>操作</span><span class="sep">·</span>
+              <span><span class="n n2">13</span>快照</span><span class="sep">·</span>
+              <span><span class="n n3">1</span>帧</span>
+            </div>
+          </div>
+          <div class="cell cell-size"><span class="size"><span class="sv">6.1</span><span class="u">MB</span></span><span class="size-bar" aria-hidden="true" style="--p:88%"><i style="width:88%"></i></span></div>
+          <div class="cell"><span class="time"><span class="date">2026-11-08</span> <span class="hm">09:27</span></span></div>
+          <div class="cell cell-actions">
+            <button class="act" aria-label="打开 trace 32e052e5">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                   stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M13.5 4H20v6.5"/><path d="M20 4 11 13"/>
+                <path d="M18 14.5v4a2 2 0 0 1-2 2H5.5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/>
+              </svg>
+            </button>
+            <button class="act del" aria-label="删除 trace 32e052e5">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                   stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 7h16"/><path d="M9.5 7V5.2A1.2 1.2 0 0 1 10.7 4h2.6a1.2 1.2 0 0 1 1.2 1.2V7"/>
+                <path d="m6.5 7 1 12a2 2 0 0 0 2 1.9h5a2 2 0 0 0 2-1.9l1-12"/>
+                <path d="M10.5 11v6M13.5 11v6"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- ab005b51 -->
+        <div class="row" role="row" tabindex="0">
+          <div class="cell cell-name">
+            <div class="trace-id">
+              <span class="trace-key">ab005b51</span><span class="trace-ext">.zip</span>
+            </div>
+            <div class="trace-tail"><span class="lbl">sha256</span>ab005b51c391a1bc934d482abff4e38caa90c4366916d2f93a7191c83e38b169</div>
+          </div>
+          <div class="cell"><span class="badge"><span class="bdot" aria-hidden="true"></span>ready</span></div>
+          <div class="cell">
+            <div class="content">
+              <span><span class="n n1">8</span>操作</span><span class="sep">·</span>
+              <span><span class="n n2">15</span>快照</span><span class="sep">·</span>
+              <span><span class="n n3">1</span>帧</span>
+            </div>
+          </div>
+          <div class="cell cell-size"><span class="size"><span class="sv">19.7</span><span class="u">MB</span></span><span class="size-bar" aria-hidden="true" style="--p:100%"><i style="width:100%"></i></span></div>
+          <div class="cell"><span class="time"><span class="date">2026-11-08</span> <span class="hm">09:19</span></span></div>
+          <div class="cell cell-actions">
+            <button class="act" aria-label="打开 trace ab005b51">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                   stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M13.5 4H20v6.5"/><path d="M20 4 11 13"/>
+                <path d="M18 14.5v4a2 2 0 0 1-2 2H5.5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/>
+              </svg>
+            </button>
+            <button class="act del" aria-label="删除 trace ab005b51">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                   stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 7h16"/><path d="M9.5 7V5.2A1.2 1.2 0 0 1 10.7 4h2.6a1.2 1.2 0 0 1 1.2 1.2V7"/>
+                <path d="m6.5 7 1 12a2 2 0 0 0 2 1.9h5a2 2 0 0 0 2-1.9l1-12"/>
+                <path d="M10.5 11v6M13.5 11v6"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- 7d055c01 -->
+        <div class="row" role="row" tabindex="0">
+          <div class="cell cell-name">
+            <div class="trace-id">
+              <span class="trace-key">7d055c01</span><span class="trace-ext">.zip</span>
+            </div>
+            <div class="trace-tail"><span class="lbl">sha256</span>7d055c0164da444935efdaf43a2cf3230dc2d7e94741cfba0cdb552d0b00cec2</div>
+          </div>
+          <div class="cell"><span class="badge"><span class="bdot" aria-hidden="true"></span>ready</span></div>
+          <div class="cell">
+            <div class="content">
+              <span><span class="n n1">11</span>操作</span><span class="sep">·</span>
+              <span><span class="n n2">20</span>快照</span><span class="sep">·</span>
+              <span><span class="n n3">1</span>帧</span>
+            </div>
+          </div>
+          <div class="cell cell-size"><span class="size"><span class="sv">11</span><span class="u">KB</span></span><span class="size-bar" aria-hidden="true" style="--p:24%"><i style="width:24%"></i></span></div>
+          <div class="cell"><span class="time"><span class="date">2026-11-08</span> <span class="hm">09:12</span></span></div>
+          <div class="cell cell-actions">
+            <button class="act" aria-label="打开 trace 7d055c01">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                   stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M13.5 4H20v6.5"/><path d="M20 4 11 13"/>
+                <path d="M18 14.5v4a2 2 0 0 1-2 2H5.5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/>
+              </svg>
+            </button>
+            <button class="act del" aria-label="删除 trace 7d055c01">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                   stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 7h16"/><path d="M9.5 7V5.2A1.2 1.2 0 0 1 10.7 4h2.6a1.2 1.2 0 0 1 1.2 1.2V7"/>
+                <path d="m6.5 7 1 12a2 2 0 0 0 2 1.9h5a2 2 0 0 0 2-1.9l1-12"/>
+                <path d="M10.5 11v6M13.5 11v6"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- b4a30bc5 -->
+        <div class="row" role="row" tabindex="0">
+          <div class="cell cell-name">
+            <div class="trace-id">
+              <span class="trace-key">b4a30bc5</span><span class="trace-ext">.zip</span>
+            </div>
+            <div class="trace-tail"><span class="lbl">sha256</span>b4a30bc5a80fab0e14ec8c2dcc86901df1030b083280c65834c908658c252c78</div>
+          </div>
+          <div class="cell"><span class="badge"><span class="bdot" aria-hidden="true"></span>ready</span></div>
+          <div class="cell">
+            <div class="content">
+              <span><span class="n n1">4</span>操作</span><span class="sep">·</span>
+              <span><span class="n n2">7</span>快照</span><span class="sep">·</span>
+              <span><span class="n n3">1</span>帧</span>
+            </div>
+          </div>
+          <div class="cell cell-size"><span class="size"><span class="sv">1.0</span><span class="u">MB</span></span><span class="size-bar" aria-hidden="true" style="--p:70%"><i style="width:70%"></i></span></div>
+          <div class="cell"><span class="time"><span class="date">2026-11-08</span> <span class="hm">09:04</span></span></div>
+          <div class="cell cell-actions">
+            <button class="act" aria-label="打开 trace b4a30bc5">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                   stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M13.5 4H20v6.5"/><path d="M20 4 11 13"/>
+                <path d="M18 14.5v4a2 2 0 0 1-2 2H5.5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/>
+              </svg>
+            </button>
+            <button class="act del" aria-label="删除 trace b4a30bc5">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                   stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 7h16"/><path d="M9.5 7V5.2A1.2 1.2 0 0 1 10.7 4h2.6a1.2 1.2 0 0 1 1.2 1.2V7"/>
+                <path d="m6.5 7 1 12a2 2 0 0 0 2 1.9h5a2 2 0 0 0 2-1.9l1-12"/>
+                <path d="M10.5 11v6M13.5 11v6"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+      </div>
+
+      <div class="panel-foot">
+        <div class="pf-left">
+          <span><span class="n">6</span> 个 trace</span>
+          <span class="sep">·</span>
+          <span><span class="n">142</span> 操作</span>
+          <span class="sep">·</span>
+          <span><span class="n">636</span> 快照</span>
+          <span class="sep">·</span>
+          <span>合计 <span class="n">43.8</span> MB</span>
+        </div>
+        <div class="pf-right">
+          <span class="dot" aria-hidden="true"></span>
+          解析完成 <span class="n">6/6</span> · 拖入 zip 即可继续
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<script>
+  /* 名称列自动退化（实测 6/6 条 zip 都是 sha 命名）。
+
+     判据：第二行显示的 sha 前缀是否与第一行的 trace-key 相同。
+     相同 → 说明文件名就是 trace_key 本身，第二行零信息，藏掉。
+     不同 → 人类命名的 zip，保留完整文件名（第二行信息是真的）。
+
+     用「显示内容」判断而不是另存一份 data 属性：
+     少一处数据能不同步的地方。 */
+  document.querySelectorAll('.row').forEach(function (row) {
+    var keyEl = row.querySelector('.trace-key');
+    var tailEl = row.querySelector('.trace-tail');
+    if (!keyEl || !tailEl) return;
+    var key = keyEl.textContent.trim();
+    var tail = tailEl.querySelector('.lbl') ? tailEl.textContent.slice(tailEl.querySelector('.lbl').textContent.length) : tailEl.textContent; tail = tail.trim();
+    if (key && tail.toLowerCase().indexOf(key.toLowerCase()) === 0) {
+      row.setAttribute('data-degenerate', '1');
+      row.title = key + '.zip';
+    }
+  });
+</script>
+</body>
+</html>

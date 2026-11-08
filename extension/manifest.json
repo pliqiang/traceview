@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "Trace 录制（rebuild）",
+  "version": "0.1.0",
+  "description": "在真实浏览器里操作页面，把点击/输入/导航采集为 Playwright 兼容的 trace.zip，直接上传到 traceview（rebuild）平台",
+  "permissions": ["activeTab", "storage", "scripting", "webNavigation", "tabs", "webRequest"],
+  "host_permissions": ["http://127.0.0.1:9411/*", "http://localhost:9411/*", "<all_urls>"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "录制 trace"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  }
+}
