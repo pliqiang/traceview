@@ -154,10 +154,44 @@ def imported(client, tmp_path):
     return int(body["trace_id"]), str(body["trace_key"])
 
 
+@pytest.fixture
+def same_page(client, tmp_path):
+    """同一页面上两屏快照 —— 用于验证"新归档追加在目录树末尾"。"""
+    path = tmp_path / "same.zip"
+    lines: list[dict] = [{"type": "context-options", "platform": "chrome-extension"}]
+    for i, call in ((1, "call@1"), (2, "call@2")):
+        html = ["HTML", {}, ["BODY", {}, ["H1", {}, f"同页 {i}"]]]
+        lines += _action(call, "goto", "https://same.test/a", 1000 * i)
+        lines.append(_snap(call, "https://same.test/a", html, 1000 * i + 100))
+
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("trace.trace", "\n".join(json.dumps(x) for x in lines) + "\n")
+        z.writestr("trace.network", "")
+
+    with path.open("rb") as fh:
+        r = client.post("/api/traces", files={"file": ("same.zip", fh, "application/zip")})
+    assert r.status_code == 200, r.text
+    return int(r.json()["trace_id"])
+
+
 def _archive(client, trace_id: int, **extra) -> dict:
     r = client.post(f"/api/traces/{trace_id}/archives", json=extra)
     assert r.status_code == 200, r.text
     return r.json()
+
+
+def _set_created(archive_key: str, ts: str) -> None:
+    """改写 manifest 的 created_at。
+
+    真实创建常常落在同一秒里，用时钟断"先后"会 flaky；这里显式给时间戳，
+    测的是**排序规则**而不是秒级分辨率的运气。
+    """
+    from traceview.store import layout
+
+    path = layout.archive_manifest(archive_key)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["created_at"] = ts
+    path.write_text(json.dumps(data), encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -287,6 +321,28 @@ def test_tree_groups_by_host_and_pattern(client, imported):
     assert set(hosts) == {"ex.test", "other.test"}
     assert hosts["other.test"]["patterns"][0]["path_pattern"] == "/list/:id"
     assert hosts["other.test"]["patterns"][0]["archive_count"] == 1
+
+
+def test_tree_appends_new_archives_at_the_bottom(client, same_page):
+    """目录树里"新归档"追加在末尾，不是插到最前。
+
+    插到最前的直接后果：刚归档的那一屏把别人挤下去，人得重新找自己刚才看的
+    节点；真正"刚加的东西"应当出现在最低处（V2 的形态也是这样）。
+    """
+    k1 = _archive(client, same_page, action_key="call@1")["archive_key"]
+    k2 = _archive(client, same_page, action_key="call@2")["archive_key"]
+    _set_created(k1, "2026-01-01T00:00:01Z")
+    _set_created(k2, "2026-01-01T00:00:02Z")
+
+    tree = client.get("/api/pages/tree").json()
+    pattern = tree["hosts"][0]["patterns"][0]
+    assert pattern["path_pattern"] == "/a"
+    keys = [a["archive_key"] for a in pattern["archives"]]
+    assert keys == [k1, k2], "早归档的在前：新归档应追加在下面"
+
+    # 同一份数据从扁平列表看也是升序（同一套顺序，不各排各的）
+    listing = client.get("/api/archives").json()
+    assert [a["archive_key"] for a in listing["items"]] == [k1, k2]
 
 
 # ---------------------------------------------------------------------------

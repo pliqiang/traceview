@@ -371,21 +371,31 @@ def _read_manifest(archive_key: str) -> dict | None:
 def list_archives() -> list[dict]:
     """扫归档根目录的 manifest（不查 DB —— 归档本来没有表）。
 
-    新建在前。读到坏 manifest 的目录**跳过而不是 500**：一个残留目录
+    **升序（早的在前）**：目录树里"新归档"应当追加在末尾，而不是插到最前 ——
+    插到最前的直接后果是"刚归档的那一屏把别人挤下去"，人得重新找自己刚才
+    看的那个节点。读到坏 manifest 的目录**跳过而不是 500**：一个残留目录
     不该让整个列表不可用。
     """
     root = layout.archives_root()
     if not root.is_dir():
         return []
-    out: list[dict] = []
+    rows: list[tuple[str, int, dict]] = []
     for child in root.iterdir():
         if not child.is_dir() or child.name.endswith(".partial"):
             continue
         manifest = _read_manifest(child.name)
-        if manifest is not None:
-            out.append(manifest)
-    out.sort(key=lambda m: str(m.get("created_at") or ""), reverse=True)
-    return out
+        if manifest is None:
+            continue
+        try:
+            # created_at 只有秒精度；同秒内连归档两屏（很常见：before/after）
+            # 靠目录 mtime 定先后。staging 目录写完三个文件再 rename，
+            # 所以 mtime 就是"这一屏落盘的时刻"。
+            mtime = child.stat().st_mtime_ns
+        except OSError:
+            mtime = 0
+        rows.append((str(manifest.get("created_at") or ""), mtime, manifest))
+    rows.sort(key=lambda r: (r[0], r[1]))
+    return [m for _, _, m in rows]
 
 
 def page_tree() -> dict:
@@ -393,6 +403,9 @@ def page_tree() -> dict:
 
     树是归档的**投影**：节点存在 ⇔ 有归档挂在它下面。所以"添加一个页面"
     等于"把某个快照归档进来"，不会出现"注册了但没有任何内容"的空节点。
+
+    归档顺序沿用 :func:`list_archives` 的升序（新归档在末尾），这里不再重排 ——
+    重排会把同秒的先后信息丢掉一次。
 
     没有 URL 的归档（帧元信息无 url，罕见）归到 ``host=""`` 并标注，
     不丢弃也不编造。
@@ -407,11 +420,7 @@ def page_tree() -> dict:
     for host in sorted(groups):
         patterns = []
         for pattern in sorted(groups[host]):
-            archives = sorted(
-                groups[host][pattern],
-                key=lambda m: str(m.get("created_at") or ""),
-                reverse=True,
-            )
+            archives = groups[host][pattern]
             patterns.append(
                 {
                     "path_pattern": pattern,

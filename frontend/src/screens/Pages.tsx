@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -317,8 +317,17 @@ function PatternNode({
 }
 
 function ArchiveRow({ archive, active }: { archive: ArchiveManifest; active: boolean }) {
+  const ref = useRef<HTMLButtonElement>(null);
+
+  // 归档追加在树的末尾（升序），刚归档的那一屏常常落在可视区之外 ——
+  // 归档完刷新出来却"没看见"，人会以为没成功。选中即滚进视野。
+  useEffect(() => {
+    if (active) ref.current?.scrollIntoView({ block: "nearest" });
+  }, [active]);
+
   return (
     <button
+      ref={ref}
       type="button"
       onClick={() => navigate(`/pages?arch=${archive.archive_key}`)}
       title={`${archive.label}\n${archive.source_trace_key}`}

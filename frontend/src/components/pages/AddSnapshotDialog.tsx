@@ -23,7 +23,7 @@ import { readSnapshotMemory, rememberSnapshot } from "@/lib/memory";
  * ```
  * ┌─ 选择 Snapshot · <页面或"全部页面"> ─── [搜索] ──── ┐
  * ├── 左：按 trace 折叠 ──────┬── 右：预览 + 相位页签 ──┤
- * │ ▸ trace-a · 42            │  <固定 800×450 预览台> │
+ * │ ▸ trace-a · 42            │  <固定 960×540 预览台> │
  * │ ▸ trace-b · 18            │                        │
  * │ ▾ trace-c · 9   ← 上次用的 │                        │
  * │    #12 click  btn.x       │                        │
@@ -41,12 +41,14 @@ import { readSnapshotMemory, rememberSnapshot } from "@/lib/memory";
  */
 
 /**
- * 预览台尺寸，固定 16:9。
+ * 预览台尺寸，固定里取大的 16:9。
  *
- * 1280×720 的 trace 正好压到 0.625 铺满；更高的视口（如 1920×960）会
- * 等比缩放后在上下留白 —— 留白比"被拉伸"诚实。
+ * 1280×720 的 trace 正好压到 0.75 铺满（800×450 时是 0.625，明显偏小）；
+ * 更高的视口（如 1920×960）等比缩放后上下留白 —— 留白比"被拉伸"诚实。
+ * 再往上（比如 1120×630）弹框就要 1464px 宽，1440 的窗口会被 `max-w-[96vw]`
+ * 裁掉，所以停在 960×540。
  */
-const STAGE = { w: 800, h: 450 };
+const STAGE = { w: 960, h: 540 };
 
 /** 真实视口还没回来时的兜底。Playwright 默认就是 1280×720，比猜 1600×900 更常见。 */
 const FALLBACK_VP = { w: 1280, h: 720 };
@@ -88,6 +90,25 @@ export function AddSnapshotDialog({
   const [expanded, setExpanded] = useState<Record<number, boolean>>({});
 
   const { data, isLoading } = useSnapshotCandidates(open);
+
+  /**
+   * 不变式：**有选中 ⇒ 它所在的那一支是展开的**。
+   *
+   * 否则右侧在预览一条左侧已经看不见的 action —— "选中"和"看得见"分家。
+   * 正常路径由 restore / 点击保证，这条兜住以后新增的入口。
+   */
+  useEffect(() => {
+    if (!selected) return;
+    const id = selected.traceId;
+    setExpanded((prev) => (prev[id] === true ? prev : { ...prev, [id]: true }));
+  }, [selected]);
+
+  /** 展开/收起一份 trace。收起正在预览的那一支时连选中一起清掉（见上面的不变式）。 */
+  const toggleTrace = (traceId: number) => {
+    const isOpen = expanded[traceId] === true;
+    setExpanded((o) => ({ ...o, [traceId]: !isOpen }));
+    if (isOpen && selected?.traceId === traceId) setSelected(null);
+  };
 
   // 每次关闭后重置本地挑选状态，避免带着上一次的搜索/选中进来
   useEffect(() => {
@@ -209,7 +230,7 @@ export function AddSnapshotDialog({
 
   const vw = previewView.data?.viewport?.w || FALLBACK_VP.w;
   const vh = previewView.data?.viewport?.h || FALLBACK_VP.h;
-  // 只缩不放：预览台是固定的 800×450，小视口等比缩进去
+  // 只缩不放：预览台是固定的 960×540，小视口等比缩进去
   const scale = Math.min(STAGE.w / vw, STAGE.h / vh);
 
   const htmlUrl =
@@ -330,7 +351,7 @@ export function AddSnapshotDialog({
                   <div key={t.trace_id} className="mb-1">
                     <button
                       type="button"
-                      onClick={() => setExpanded((o) => ({ ...o, [t.trace_id]: !isOpen }))}
+                      onClick={() => toggleTrace(t.trace_id)}
                       className="flex w-full items-center gap-1 rounded px-1.5 py-1 text-left hover:bg-accent/60"
                     >
                       {isOpen ? (

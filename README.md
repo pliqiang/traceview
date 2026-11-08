@@ -181,6 +181,8 @@ traceview_data/archives/{archive_key}/      # archive_key = sha256(trace_key|fra
 - **不建表**。`trace_key` 本身就是内容哈希，归档同构于它即可：列表扫目录、删除 rmtree。
   旧系统为此加了 20 列的表 + 指向 `page_registry` 的外键，那正是被剥离的复杂度。
 - **树是归档的投影**。节点存在 ⇔ 有归档挂在它下面 —— 没有"先注册空页面再塞内容"的状态。
+- **新归档追加在末尾**（按 `created_at` 升序，同秒内用目录 mtime 定序）。插到最前
+  会让刚归档的那一屏把别人挤下去，人得重新找自己刚才看的节点。
 - **页面身份来自 `actions.page_url`**，不是 `frames.url`。`frames.url` 只存「该帧首个非空 URL」，
   同一帧 `goto` 到别的页面后它仍是旧值，拿它当页面身份会让整份 trace 的所有快照归到第一页
   （实测踩过，合成夹具覆盖在 `test_archives.py::test_manifest_carries_page_identity`）。
