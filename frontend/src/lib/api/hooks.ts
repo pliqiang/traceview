@@ -18,6 +18,9 @@ export const keys = {
   mcpConfig: () => ["mcp-config"] as const,
   mcpStats: (window: import("./types").McpStatsWindow) => ["mcp-stats", window] as const,
   extension: () => ["extension"] as const,
+  pageTree: () => ["page-tree"] as const,
+  archives: () => ["archives"] as const,
+  snapshotCandidates: () => ["snapshot-candidates"] as const,
 };
 
 /**
@@ -228,6 +231,72 @@ export function useReparse() {
       void qc.invalidateQueries({ queryKey: ["context", id] });
       void qc.invalidateQueries({ queryKey: ["view", id] });
       void qc.invalidateQueries({ queryKey: ["screenshot", id] });
+    },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// DOM 页面归档
+// ---------------------------------------------------------------------------
+
+/**
+ * 左栏 URL 目录树。
+ *
+ * `staleTime` 不长：归档/删除都是本页发起的显式动作，树必须立刻反映它们。
+ * 但仍然缓存 —— 在树节点之间来回点时不该反复扫归档目录。
+ */
+export function usePageTree() {
+  return useQuery({
+    queryKey: keys.pageTree(),
+    queryFn: () => api.pageTree(),
+    staleTime: 5_000,
+  });
+}
+
+/** 归档列表（扁平，用于交叉引用；树用 `usePageTree`）。 */
+export function useArchives() {
+  return useQuery({
+    queryKey: keys.archives(),
+    queryFn: () => api.archives(),
+    staleTime: 5_000,
+  });
+}
+
+/**
+ * 选择弹框的候选快照。
+ *
+ * 只在弹框打开时才拉（`enabled`）：跨全部 trace 的候选在 trace 多时并不小，
+ * 而绝大多数时间用户并不在选快照。
+ */
+export function useSnapshotCandidates(enabled: boolean) {
+  return useQuery({
+    queryKey: keys.snapshotCandidates(),
+    queryFn: () => api.snapshotCandidates(),
+    enabled,
+    staleTime: 10_000,
+  });
+}
+
+/** 物化当前快照。成功后同时失效树与列表。 */
+export function useCreateArchive() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (v: { id: number; body: import("./types").ArchiveCreateBody }) =>
+      api.archiveCreate(v.id, v.body),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: keys.pageTree() });
+      void qc.invalidateQueries({ queryKey: keys.archives() });
+    },
+  });
+}
+
+export function useDeleteArchive() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (key: string) => api.archiveDelete(key),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: keys.pageTree() });
+      void qc.invalidateQueries({ queryKey: keys.archives() });
     },
   });
 }

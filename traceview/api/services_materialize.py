@@ -1,0 +1,476 @@
+"""DOM 页面归档：把快照**完全物化**成独立副本，并按 URL 聚合成目录树。
+
+为什么需要它
+============
+
+``/api/traces/{id}/html`` 每次都要回原始 zip 里读资源；trace 一旦删除，
+那份"页面长什么样"就永久消失。归档的用途是**留基准**，所以它必须自包含：
+HTML 里不再引用 ``/api/resources/{trace_key}/…``，资源字节被复制进归档目录。
+
+与旧系统（``V2/plugins/archive/materialize.py``）的差异
+=====================================================
+
+1. **不建表**：旧系统为此加了 ``page_snapshot_archives``（20 列 + 指向
+   ``page_registry`` 的外键）。这里 ``trace_key`` 本身就是内容哈希，归档
+   同构于它即可：``archives/{archive_key}/`` + ``manifest.json``。
+   列表 = 扫目录，删除 = rmtree。
+2. **页面身份从 URL 推导**（host + 归一化路径），不引入 ``page_registry``
+   实体表。左栏树的节点**由归档产生**：有归档才有节点，不会出现空壳页面。
+3. **只复制被引用的资源**：整包镜像会把与这一屏无关的几百个资源一起搬走。
+
+落盘结构::
+
+    archives/{archive_key}/
+    ├── page.html       资源 URL 已改写为 /api/archives/{key}/resources/{sha1}
+    ├── view.json.gz    冻结视图（与 /view 完全同形）
+    ├── manifest.json   页面身份 + 来源指针 + 计数 + 版本
+    └── resources/{sha1}
+
+原子性（顺序不能换）::
+
+    清 partial → 建 partial → 复制资源 → 写三件 → os.rename
+"""
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import os
+import re
+import shutil
+import time
+from pathlib import Path
+
+from traceview.api import serializers, services, services_html
+from traceview.model import NotFound
+from traceview.parse.network import split_page_url
+from traceview.parse.zip_reader import read_resource
+from traceview.store import index_db, layout, reader
+
+#: archive_key 取 sha256 前 16 位（64 bit）。**内容寻址**，不是随机 id：
+#: 同一 (trace_key, frame_id, seq) 永远得到同一个 key，重复归档天然幂等。
+_ARCHIVE_KEY_LEN = 16
+
+#: 渲染器产物版本。渲染逻辑一变，旧归档就不再等价于"今天的渲染器会产出什么"。
+#: 写进 manifest 是为了将来能判断"要不要重物化"，而不是让人去猜。
+RENDER_VERSION = "rebuild/1"
+
+#: 资源名安全白名单。★ 必须校验：``sha1`` 来自**被测页面产生的 HTML**，
+#: 恶意 trace 可以把 ``../../etc/passwd`` 写进 src，直接拼路径就是目录穿越。
+#: **必须以字母数字开头** —— ``[A-Za-z0-9._-]`` 会放行 ``..``，而那正是穿越原语。
+_SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+
+
+def archive_key_for(trace_key: str, frame_id: str, seq: int) -> str:
+    raw = f"{trace_key}|{frame_id}|{seq}".encode()
+    return hashlib.sha256(raw).hexdigest()[:_ARCHIVE_KEY_LEN]
+
+
+# ---------------------------------------------------------------------------
+# 候选（选择弹框的数据源）
+# ---------------------------------------------------------------------------
+
+
+def snapshot_candidates() -> dict:
+    """跨全部 trace 的可归档快照，按 `trace → action` 分组。
+
+    分组放在服务端做，是因为弹框的呈现形态（按 trace 折叠、每个 action 带
+    可用相位）是**契约**：前端或 MCP 复用同一份分组，不必各自再写一遍。
+    每个 action 下把 ``before/input/after`` 合成一条（``phases`` 列出可用的），
+    而不是三条并列 —— 否则同一操作会占三行，选起来更慢。
+    """
+    rows = index_db.list_snapshot_candidates()
+
+    traces: dict[int, dict] = {}
+    groups: dict[tuple[int, str], dict] = {}
+
+    for row in rows:
+        trace_id = int(row["trace_id"])
+        host, pattern = split_page_url(row.get("page_url") or "")
+
+        trace = traces.get(trace_id)
+        if trace is None:
+            trace = {
+                "trace_id": trace_id,
+                "trace_key": row["trace_key"],
+                "original_name": row["original_name"],
+                "actions": [],
+            }
+            traces[trace_id] = trace
+
+        # 同 call 的多相位合成一条；call 为空时用 (frame,seq) 当身份，
+        # 这类快照没有对应 action，仍然可以归档（用户可能就想看那一帧）。
+        call_id = row.get("call_id") or ""
+        key = (trace_id, call_id or f"{row['frame_id']}#{row['seq']}")
+        group = groups.get(key)
+        if group is None:
+            group = {
+                "action_key": call_id,
+                "frame_id": row["frame_id"],
+                "seq": int(row["seq"]),
+                "method": row.get("method") or row.get("action_class") or "",
+                "selector": row.get("selector") or "",
+                "seq_no": row.get("seq_no"),
+                "error": row.get("action_error"),
+                "page_url": row.get("page_url") or "",
+                "host": host,
+                "path_pattern": pattern,
+                "phases": [],
+                "phase_seqs": {},
+            }
+            groups[key] = group
+            trace["actions"].append(group)
+
+        phase = row.get("phase") or ""
+        if phase and phase not in group["phases"]:
+            group["phases"].append(phase)
+            group["phase_seqs"][phase] = int(row["seq"])
+        # 让"最深一帧"作为默认 seq：同一 action 的 after 往往在更大 seq
+        if int(row["seq"]) >= int(group["seq"]):
+            group["seq"] = int(row["seq"])
+
+    for trace in traces.values():
+        trace["actions"].sort(key=lambda a: (a.get("seq_no") is None, a.get("seq_no") or 0))
+        trace["action_count"] = len(trace["actions"])
+
+    ordered = sorted(traces.values(), key=lambda t: -t["trace_id"])
+    return {
+        "trace_count": len(ordered),
+        "action_count": sum(t["action_count"] for t in ordered),
+        "traces": ordered,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 物化
+# ---------------------------------------------------------------------------
+
+
+def materialize(
+    trace_id: int,
+    *,
+    frame_id: str = "",
+    seq: int = -1,
+    action_key: str = "",
+    phase: str = "after",
+    label: str = "",
+) -> dict:
+    """把一份快照完全物化。返回 manifest（含 ``archive_key`` 与页面身份）。
+
+    快照定位复用 :func:`services.resolve_ref` 的**同一条**三入口策略
+    （显式 frame+seq → action+phase → 主帧最后一个 after），与 ``/html``、
+    ``/view`` 完全一致：归档必须就是"你在页面上看到的那一屏"。
+    """
+    trace = index_db.get_trace(trace_id)
+    trace_key = trace["trace_key"]
+
+    frames = index_db.list_frames(trace_id)
+    action = index_db.get_action(trace_id, action_key) if action_key else None
+    if action_key and action is None:
+        raise NotFound(f"action {action_key} 不存在")
+
+    ref = services.resolve_ref(trace_id, frames, frame_id, seq, action, phase)
+    # 没显式给 action 时，用 ref 的 call_id 反查 —— **页面身份必须来自 action**。
+    # ``frames.url`` 只存"该帧首个非空 URL"，同一帧 goto 到别的页面后它仍是旧值；
+    # 拿它当页面身份，整份 trace 的所有快照都会被归到第一页。
+    if action is None and ref.call_id:
+        action = index_db.get_action(trace_id, ref.call_id)
+    archive_key = archive_key_for(trace_key, ref.frame_id, ref.seq)
+
+    # 幂等：已归档过就返回既有 manifest（不重算、不重复占盘）
+    existing = _read_manifest(archive_key)
+    if existing is not None:
+        return existing
+
+    # 1) 渲染 HTML —— 与 /html 端点同一函数，保证"归档 = 看到的那一屏"
+    html = services_html.build_html(
+        trace_id=trace_id, ref=ref, include_children=True, inline_css=True
+    )
+
+    # 2) 冻结视图 —— 与 /view 同一份序列化，前端复用同一个 View 类型
+    view = services.build_view(
+        trace_id=trace_id,
+        ref=ref,
+        frames=frames,
+        action=action,
+        mode="full",
+        include_children=True,
+    )
+    view_dict = serializers.view_to_dict(view)
+
+    page_url = ((action or {}).get("page_url") or "").strip() or _frame_url(
+        frames, ref.frame_id
+    )
+    host, path_pattern = split_page_url(page_url)
+
+    resource_names = _referenced_resources(html, trace_key)
+    rewritten = _rewrite_resource_urls(html, trace_key, archive_key)
+
+    partial = _stage(archive_key)
+    try:
+        copied, missing = _copy_resources_into(partial, trace_key, resource_names)
+
+        manifest = {
+            "archive_key": archive_key,
+            "label": label or _default_label(trace, ref),
+            "page_url": page_url,
+            "host": host,
+            "path_pattern": path_pattern,
+            "source_trace_key": trace_key,
+            "source_trace_id": trace_id,
+            "source_original_name": trace.get("original_name") or "",
+            "source_frame_id": ref.frame_id,
+            "source_seq": ref.seq,
+            "source_phase": ref.phase,
+            "source_action_key": (action or {}).get("action_key") or action_key,
+            "viewport_w": (view_dict.get("viewport") or {}).get("w"),
+            "viewport_h": (view_dict.get("viewport") or {}).get("h"),
+            "element_count": view_dict.get("total_elements")
+            or len(view_dict.get("elements") or []),
+            "html_bytes": len(rewritten.encode("utf-8")),
+            "resource_count": copied,
+            "resource_total": len(resource_names),
+            "missing_resources": missing,
+            "missing_resource_count": len(missing),
+            "render_version": RENDER_VERSION,
+            "created_at": _now_iso(),
+        }
+
+        (partial / "page.html").write_text(rewritten, encoding="utf-8")
+        with gzip.open(partial / "view.json.gz", "wt", encoding="utf-8") as fh:
+            fh.write(json.dumps(view_dict, ensure_ascii=False))
+        (partial / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+        _commit(archive_key, partial)
+    except Exception:
+        shutil.rmtree(partial, ignore_errors=True)
+        raise
+
+    return manifest
+
+
+# ---------------------------------------------------------------------------
+# 暂存 / 提交
+# ---------------------------------------------------------------------------
+
+
+def _stage(archive_key: str) -> Path:
+    layout.archives_root().mkdir(parents=True, exist_ok=True)
+    partial = layout.archive_partial_dir(archive_key)
+    if partial.exists():
+        shutil.rmtree(partial, ignore_errors=True)
+    partial.mkdir(parents=True)
+    # resources 即使为空也建出来：缺图时前端拿到的是 404（"这张图没有"），
+    # 而不是一个不存在的目录（"这个归档坏了"）。
+    (partial / "resources").mkdir(exist_ok=True)
+    return partial
+
+
+def _commit(archive_key: str, partial: Path) -> None:
+    final = layout.archive_dir(archive_key)
+    if final.exists():          # 并发归档同一 key → 先清再 rename
+        shutil.rmtree(final, ignore_errors=True)
+    os.rename(partial, final)
+
+
+def _copy_resources_into(
+    partial: Path, trace_key: str, names: list[str]
+) -> tuple[int, list[str]]:
+    """把被引用的资源字节复制进暂存目录，返回 ``(复制数, 缺失列表)``。
+
+    缺失**如实返回**：47 个资源的页面少了 3 张图，用户看到破图，
+    manifest 里必须能解释"为什么破"。
+    """
+    if not names:
+        return 0, []
+
+    res_dir = partial / "resources"
+    copied = 0
+    missing: list[str] = []
+    z = reader.open_raw_zip(trace_key)
+    try:
+        for sha1 in names:
+            if not _SAFE_NAME.match(sha1):
+                missing.append(sha1)
+                continue
+            got = read_resource(z, sha1)
+            if got is None:
+                missing.append(sha1)
+                continue
+            data, _entry = got
+            (res_dir / sha1).write_bytes(data)
+            copied += 1
+    finally:
+        z.close()
+    return copied, missing
+
+
+# ---------------------------------------------------------------------------
+# HTML 资源改写
+# ---------------------------------------------------------------------------
+
+
+def _resource_pattern(trace_key: str) -> re.Pattern[str]:
+    """匹配 HTML 里的 ``/api/resources/{trace_key}/{name}``。
+
+    ★ 名字的字符集必须**严格**限制为 ``[A-Za-z0-9._-]``，不能用
+    ``[^"\\s)#]`` 这种"排除法"：嵌套 iframe 是用 ``srcdoc="…"`` 内联的，
+    里面的 URL 已被 HTML 转义成 ``…/abc123&quot;``，排除法会把
+    ``&quot;`` / ``&gt;&lt;/div&gt;`` 一起当成资源名 —— 于是
+    "zip 里明明有却全被记为缺失"，改写出来的地址也是坏的。
+    实测真实 trace 上 7 个资源全部因此被判缺失。
+
+    资源名的真实形态是 ``content._sha1``（纯十六进制，偶尔带扩展名），
+    所以这个字符集不会误伤。
+    """
+    return re.compile(r"/api/resources/" + re.escape(trace_key) + r"/([A-Za-z0-9._-]+)")
+
+
+def _referenced_resources(html: str, trace_key: str) -> list[str]:
+    """HTML 里真实引用到的资源名（去重、稳定序）。
+
+    刻意**不做**整包复制：trace 里绝大多数资源与这一屏无关，搬过去只是
+    让归档变大、变慢。
+    """
+    return sorted(set(_resource_pattern(trace_key).findall(html)))
+
+
+def _rewrite_resource_urls(html: str, trace_key: str, archive_key: str) -> str:
+    return _resource_pattern(trace_key).sub(
+        lambda m: f"/api/archives/{archive_key}/resources/{m.group(1)}", html
+    )
+
+
+# ---------------------------------------------------------------------------
+# 列表 / 目录树 / 读取 / 删除
+# ---------------------------------------------------------------------------
+
+
+def read_manifest(archive_key: str) -> dict:
+    manifest = _read_manifest(archive_key)
+    if manifest is None:
+        raise NotFound(f"归档 {archive_key} 不存在")
+    return manifest
+
+
+def _read_manifest(archive_key: str) -> dict | None:
+    if not _SAFE_NAME.match(archive_key):
+        return None
+    path = layout.archive_manifest(archive_key)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def list_archives() -> list[dict]:
+    """扫归档根目录的 manifest（不查 DB —— 归档本来没有表）。
+
+    新建在前。读到坏 manifest 的目录**跳过而不是 500**：一个残留目录
+    不该让整个列表不可用。
+    """
+    root = layout.archives_root()
+    if not root.is_dir():
+        return []
+    out: list[dict] = []
+    for child in root.iterdir():
+        if not child.is_dir() or child.name.endswith(".partial"):
+            continue
+        manifest = _read_manifest(child.name)
+        if manifest is not None:
+            out.append(manifest)
+    out.sort(key=lambda m: str(m.get("created_at") or ""), reverse=True)
+    return out
+
+
+def page_tree() -> dict:
+    """按 **host → 归一化路径** 聚合归档，供左栏 URL 目录树。
+
+    树是归档的**投影**：节点存在 ⇔ 有归档挂在它下面。所以"添加一个页面"
+    等于"把某个快照归档进来"，不会出现"注册了但没有任何内容"的空节点。
+
+    没有 URL 的归档（帧元信息无 url，罕见）归到 ``host=""`` 并标注，
+    不丢弃也不编造。
+    """
+    groups: dict[str, dict[str, list[dict]]] = {}
+    for manifest in list_archives():
+        host = str(manifest.get("host") or "")
+        pattern = str(manifest.get("path_pattern") or "/")
+        groups.setdefault(host, {}).setdefault(pattern, []).append(manifest)
+
+    hosts: list[dict] = []
+    for host in sorted(groups):
+        patterns = []
+        for pattern in sorted(groups[host]):
+            archives = sorted(
+                groups[host][pattern],
+                key=lambda m: str(m.get("created_at") or ""),
+                reverse=True,
+            )
+            patterns.append(
+                {
+                    "path_pattern": pattern,
+                    "archive_count": len(archives),
+                    "archives": archives,
+                }
+            )
+        hosts.append(
+            {
+                "host": host,
+                "archive_count": sum(p["archive_count"] for p in patterns),
+                "patterns": patterns,
+            }
+        )
+
+    return {"hosts": hosts, "archive_count": sum(h["archive_count"] for h in hosts)}
+
+
+def delete_archive(archive_key: str) -> None:
+    if not _SAFE_NAME.match(archive_key):
+        raise NotFound(f"归档 {archive_key} 不存在")
+    directory = layout.archive_dir(archive_key)
+    partial = layout.archive_partial_dir(archive_key)
+    if not directory.is_dir() and not partial.is_dir():
+        raise NotFound(f"归档 {archive_key} 不存在")
+    shutil.rmtree(directory, ignore_errors=True)
+    shutil.rmtree(partial, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# 小工具
+# ---------------------------------------------------------------------------
+
+
+def _frame_url(frames: list, frame_id: str) -> str:
+    """该帧对应的页面 URL（页面身份的唯一来源）。取不到返回空串。"""
+    for f in frames:
+        if f.frame_id == frame_id:
+            return (f.url or "").strip()
+    return ""
+
+
+def _default_label(trace: dict, ref) -> str:
+    name = (trace.get("original_name") or trace.get("trace_key", "")[:12])[:24]
+    phase = f"{ref.phase}@" if ref.phase else ""
+    return f"{name} · {phase}{ref.seq}"
+
+
+def _now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+__all__ = [
+    "RENDER_VERSION",
+    "archive_key_for",
+    "snapshot_candidates",
+    "materialize",
+    "list_archives",
+    "page_tree",
+    "read_manifest",
+    "delete_archive",
+]

@@ -384,6 +384,119 @@ export interface NetworkDetail extends Omit<NetworkItem, "rel_ms"> {
 }
 
 // ---------------------------------------------------------------------------
+// DOM 页面归档（/api/archives · /api/pages/tree）
+// ---------------------------------------------------------------------------
+
+/**
+ * 一份归档的元信息，字段与后端写的 `manifest.json` 一一对应。
+ *
+ * ★ 归档是**完全物化**的：删掉源 trace 之后 `page.html` / `view` / 资源
+ * 仍然可读。所以 `source_*` 只是**溯源信息**，不是可用外键 ——
+ * 不要拿 `source_trace_id` 去反查 trace，那个 id 可能已经不存在。
+ */
+export interface ArchiveManifest {
+  archive_key: string;
+  label: string;
+  /** 归档那一屏的完整 URL（含参数）。 */
+  page_url: string;
+  /** 页面身份：host + 归一化路径。左栏树按它聚合。 */
+  host: string;
+  path_pattern: string;
+  source_trace_key: string;
+  source_trace_id: number | null;
+  source_original_name: string;
+  source_frame_id: string;
+  source_seq: number;
+  source_phase: string;
+  source_action_key: string;
+  viewport_w: number | null;
+  viewport_h: number | null;
+  element_count: number;
+  html_bytes: number;
+  /** 实际复制进归档的资源数。 */
+  resource_count: number;
+  /** 这一屏引用到的资源总数（含缺失）。 */
+  resource_total: number;
+  /** 引用到但 zip 里没有字节的资源名。**必须显示**：那是破图的唯一解释。 */
+  missing_resources: string[];
+  missing_resource_count: number;
+  /** 渲染器版本。渲染逻辑变了，旧归档就不再等价于"今天会产出什么"。 */
+  render_version: string;
+  created_at: string;
+}
+
+export interface ArchiveList {
+  total: number;
+  items: ArchiveManifest[];
+}
+
+/** 一条归一化路径下的归档集合。 */
+export interface PagePatternNode {
+  path_pattern: string;
+  archive_count: number;
+  archives: ArchiveManifest[];
+}
+
+export interface PageHostNode {
+  host: string;
+  archive_count: number;
+  patterns: PagePatternNode[];
+}
+
+/**
+ * 左栏 URL 目录树。
+ *
+ * 节点**由归档产生**：有归档才有节点。所以它没有"先注册页面再塞内容"的
+ * 空壳状态 —— 那正是旧系统 `page_registry` 带来的复杂度。
+ */
+export interface PageTree {
+  hosts: PageHostNode[];
+  archive_count: number;
+}
+
+/** 选择弹框里的一个候选操作（同一 call 的多相位合成一条）。 */
+export interface SnapshotCandidate {
+  /** 空串表示这条快照没有对应 action（只有帧+序号）。 */
+  action_key: string;
+  frame_id: string;
+  /** 默认归档用的 seq（该 action 里最大的一帧）。 */
+  seq: number;
+  method: string;
+  selector: string;
+  seq_no: number | null;
+  error: string | null;
+  page_url: string;
+  host: string;
+  path_pattern: string;
+  /** 可用的相位，如 `["before","after"]`。 */
+  phases: string[];
+  /** 相位 → 该相位对应的 seq。 */
+  phase_seqs: Record<string, number>;
+}
+
+export interface SnapshotCandidateTrace {
+  trace_id: number;
+  trace_key: string;
+  original_name: string;
+  action_count: number;
+  actions: SnapshotCandidate[];
+}
+
+export interface SnapshotCandidates {
+  trace_count: number;
+  action_count: number;
+  traces: SnapshotCandidateTrace[];
+}
+
+export interface ArchiveCreateBody {
+  frame_id?: string;
+  seq?: number;
+  action_key?: string;
+  phase?: Phase;
+  label?: string;
+}
+
+// ---------------------------------------------------------------------------
 // MCP 配置面
 // ---------------------------------------------------------------------------
 

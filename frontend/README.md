@@ -26,14 +26,39 @@
 
 ---
 
-## 四屏
+## 五屏
 
 ```
 #/                    Traces     上传 Hero + 指标卡 + 表格
 #/t/{id}?a={action}   Inspector  action 列表 / 真实页面预览 / 右侧抽屉
+#/pages?arch={key}    Pages      URL 目录树 + 归档 DOM 展示（完全物化）
 #/t/{id}/frames       Frames     全量 (frame_id, seq) 槽位
 #/health              Health     服务状态
 ```
+
+### Pages（DOM 页面归档台）
+
+```
+┌─ 侧边栏 ─┬─ URL 目录 300 ──────┬─ DOM 展示 ────────────────────────┐
+│ 230px    │ example.com     12  │ [页面 URL] [新窗口] [删除]        │
+│ TRACE    │   /dashboard     5  │ ┌───────────────────────────────┐ │
+│  导入列表│     traceA after@29 │ │  归档静态页（iframe）          │ │
+│  操作详情│   /users/:id     7  │ │  资源已本地化：删源 trace 仍在  │ │
+│  DOM 页面│     traceB after@4  │ └───────────────────────────────┘ │
+│ 系统     │                     │ 源 traceA · 27/27 资源 · 7.9MB     │
+│  MCP     │                     │                                   │
+└──────────┴─────────────────────┴───────────────────────────────────┘
+```
+
+- **树是归档的投影**：节点 = `host → 归一化路径`（`/users/:id`），有归档才有节点。
+  页面身份来自后端 `actions.page_url`，不是帧 URL。
+- **只看归档页**：不做"临时预览某个 trace 的快照"。看到的东西 = 存下来的东西。
+- **添加 = 选 Snapshot 弹框**（交互照旧系统 `snapshot-picker-dialog`）：
+  左侧按 trace 折叠、右侧实时预览 + 相位页签、底部「归档这一屏」。
+  确认时传**显式 `frame_id + seq`** —— 只传 `action_key + phase` 时，相位缺失会让
+  后端退回"该帧最后一个 after"，静默归档成另一屏。
+- 弹框用原生 `<dialog>`（`components/ui/modal.tsx`）：Esc / 焦点陷阱 / backdrop
+  浏览器已经给好，不值得为它引入 `@radix-ui/react-dialog`。
 
 ### Inspector（核心，布局对照旧版）
 
@@ -177,7 +202,7 @@ src/
 │   ├── ui/             shadcn 7 个原语
 │   ├── traces/         UploadHero（迁移）/ StatsBar（迁移）
 │   └── inspector/      Preview（迁移重写）/ Drawer（新增）
-└── screens/            Traces / Inspector / Frames / Health
+└── screens/            Traces / Inspector / Pages / Frames / Health
 ```
 
 依赖 **15 个**（旧版 52 个）。

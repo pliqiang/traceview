@@ -92,13 +92,21 @@ export const api = {
 
   view: (
     id: number,
-    opts: { frameId?: string; seq?: number; actionKey?: string; phase?: string } = {},
+    opts: {
+      frameId?: string;
+      seq?: number;
+      actionKey?: string;
+      phase?: string;
+      /** `lite` 只留 i/tag/sel/text，用于"只要视口和元素数"的场景。 */
+      mode?: "full" | "interactive" | "lite";
+    } = {},
   ) => {
     const q = new URLSearchParams();
     if (opts.frameId) q.set("frame_id", opts.frameId);
     if (opts.seq !== undefined && opts.seq >= 0) q.set("seq", String(opts.seq));
     if (opts.actionKey) q.set("action_key", opts.actionKey);
     if (opts.phase) q.set("phase", opts.phase);
+    if (opts.mode) q.set("mode", opts.mode);
     return request<import("./types").View>(`/api/traces/${id}/view?${q}`);
   },
 
@@ -188,6 +196,44 @@ export const api = {
   /** 一条请求的详情。响应体由后端按需从 zip 读（默认上限 256KB）。 */
   networkDetail: (id: number, seqNo: number) =>
     request<import("./types").NetworkDetail>(`/api/traces/${id}/network/${seqNo}`),
+
+  // -------------------------------------------------------------------------
+  // DOM 页面归档
+  // -------------------------------------------------------------------------
+
+  /**
+   * 把一个快照**完全物化**成独立副本。
+   *
+   * 幂等：同一 `(trace_key, frame_id, seq)` 永远得到同一个 `archive_key`。
+   */
+  archiveCreate: (id: number, body: import("./types").ArchiveCreateBody = {}) =>
+    request<import("./types").ArchiveManifest>(`/api/traces/${id}/archives`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+
+  /** 左栏 URL 目录树（节点由归档产生）。 */
+  pageTree: () => request<import("./types").PageTree>("/api/pages/tree"),
+
+  /** 选择弹框的候选：跨全部 trace，按 trace → action 分组。 */
+  snapshotCandidates: () =>
+    request<import("./types").SnapshotCandidates>("/api/snapshot-candidates"),
+
+  archives: () => request<import("./types").ArchiveList>("/api/archives"),
+
+  archive: (key: string) =>
+    request<import("./types").ArchiveManifest>(`/api/archives/${key}`),
+
+  /** 删除归档。只删归档目录，**不动**源 trace。 */
+  archiveDelete: (key: string) =>
+    request<{ deleted: string }>(`/api/archives/${key}`, { method: "DELETE" }),
+
+  /** 归档静态页 URL（`<iframe src>` / 新窗口直用，不经 fetch）。 */
+  archivePageUrl: (key: string) => `/api/archives/${key}/page.html`,
+
+  /** 冻结视图，与 `/api/traces/{id}/view` 同形。 */
+  archiveView: (key: string) => request<import("./types").View>(`/api/archives/${key}/view`),
 
   // -------------------------------------------------------------------------
   // MCP 配置面

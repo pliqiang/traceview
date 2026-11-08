@@ -4,6 +4,7 @@ import { Health } from "@/screens/Health";
 import { Inspector } from "@/screens/Inspector";
 import { Mcp } from "@/screens/Mcp";
 import { Network } from "@/screens/Network";
+import { Pages } from "@/screens/Pages";
 import { Traces } from "@/screens/Traces";
 
 export function App() {
@@ -11,6 +12,7 @@ export function App() {
 
   if (route.screen === "health") return <Health />;
   if (route.screen === "mcp") return <Mcp />;
+  if (route.screen === "pages") return <Pages />;
   if (route.screen === "inspector") {
     return <Inspector key={`i${route.traceId}`} traceId={route.traceId} />;
   }

@@ -153,6 +153,22 @@ def _host(url: str) -> str:
     return parsed.netloc or parsed.hostname or ""
 
 
+def split_page_url(url: str) -> tuple[str, str]:
+    """``https://x.test/users/42?tab=a`` → ``("x.test", "/users/:id")``。
+
+    「页面身份」= host + 归一化路径。左栏 URL 目录树靠它把**不同 trace** 里
+    同一个页面的归档聚到一起；参数、fragment、末尾斜杠都不参与身份，
+    否则同一页面会因 ``?tab=a`` 裂成两个节点。
+
+    归一化直接复用 :func:`normalize_route`（同一套判据）。两处各写一份的话，
+    "接口聚合"与"页面树"会对同一个 URL 给出两个不同的页面身份。
+    """
+    url = (url or "").strip()
+    if not url:
+        return "", "/"
+    return _host(url), normalize_route(url)
+
+
 def build_item(snap: dict, seq_no: int, base_ms: float | None) -> dict:
     """一条请求的列表表述（不含 headers / body —— 那些按需读）。"""
     req = snap.get("request") or {}

@@ -343,6 +343,52 @@ def list_frames(trace_id: int, conn=None) -> list[FrameInfo]:
     ]
 
 
+def list_snapshot_candidates(
+    *,
+    main_frames_only: bool = True,
+    conn: sqlite3.Connection | None = None,
+) -> list[dict]:
+    """跨**全部 trace** 的快照候选清单（归档选择弹框的数据源）。
+
+    为什么是一条 SQL 而不是"先列 trace、再逐个查帧、再逐个查快照"：
+    19 份 trace × 4 帧 ≈ 76 次往返，而候选弹框是**每次点开都要跑**的。
+    这里一次 JOIN 拿全，实测量级在数千行、毫秒级。
+
+    ``main_frames_only``：默认只要主帧。子帧快照属于 iframe 内部文档，
+    拿它当"一个 DOM 页面"归档会得到一张只有局部内容的页面 ——
+    那不是用户想归档的东西。
+
+    排序刻意是 **trace 倒序 + 帧 + seq**：最新导入的 trace 在最前面，
+    与"刚导入就想归档"的实际使用顺序一致。
+    """
+    c = connect(conn)
+    where = "WHERE f.is_main = 1" if main_frames_only else ""
+    rows = c.execute(
+        f"""SELECT s.trace_id, s.frame_id, s.seq, s.phase, s.call_id,
+                   s.captured_at,
+                   -- ★ 页面 URL 必须取 action 的，不能取 frames.url：
+                   -- frames.url 只存"该帧首个非空 URL"，同一帧 goto 到别的页面后
+                   -- 它仍是旧值，于是整份 trace 的页面身份都会被算成第一页。
+                   COALESCE(a.page_url, f.url) AS page_url,
+                   t.trace_key      AS trace_key,
+                   t.original_name  AS original_name,
+                   a.action_key     AS action_key,
+                   a.method         AS method,
+                   a.class          AS action_class,
+                   a.selector       AS selector,
+                   a.seq_no         AS seq_no,
+                   a.error          AS action_error
+              FROM snapshots s
+              JOIN frames f ON f.trace_id = s.trace_id AND f.frame_id = s.frame_id
+              JOIN traces t ON t.trace_id = s.trace_id
+              LEFT JOIN actions a ON a.trace_id = s.trace_id AND a.call_id = s.call_id
+              {where}
+             ORDER BY s.trace_id DESC, s.frame_id, s.seq""",
+        (),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
 __all__ = [
     "insert_trace", "get_trace", "get_trace_by_key", "list_traces",
     "delete_trace", "delete_trace_children",
@@ -350,4 +396,5 @@ __all__ = [
     "insert_snapshots", "find_snapshot", "find_by_call", "list_snapshots_of_frame",
     "insert_events", "list_events",
     "insert_frames", "list_frames",
+    "list_snapshot_candidates",
 ]

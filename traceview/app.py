@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 
 from traceview import __version__
 from traceview.api import (
+    routes_archives,
     routes_extension,
     routes_import,
     routes_mcp,
@@ -94,6 +95,7 @@ def create_app() -> FastAPI:
     app.include_router(routes_import.router)
     app.include_router(routes_read.router)
     app.include_router(routes_read.resource_router)
+    app.include_router(routes_archives.router)
     app.include_router(routes_extension.router)
     app.include_router(routes_mcp.router)
     app.include_router(routes_mcp_config.router)

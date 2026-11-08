@@ -44,6 +44,15 @@ uv run python -m tests.traceview.acceptance
 | GET·POST | `/mcp/ai` | HTTP 工具面（7 个工具，无鉴权） |
 | GET·POST | `/mcp` | 真 MCP 协议（Streamable HTTP + OAuth，两档权限） |
 | GET | `/api/resources/{trace_key}/{sha1}` | 从 raw zip 直读 |
+| GET | `/api/snapshot-candidates` | 跨全部 trace 的可归档快照（按 trace → action 分组） |
+| POST | `/api/traces/{id}/archives` | 把一屏快照**完全物化**成独立副本 |
+| GET | `/api/pages/tree` | 按 `host → 归一化路径` 聚合的 URL 目录树（节点由归档产生） |
+| GET | `/api/archives` | 归档列表（扫 manifest，无表） |
+| GET | `/api/archives/{key}` | 归档 manifest |
+| DELETE | `/api/archives/{key}` | 删除归档目录（不动源 trace） |
+| GET | `/api/archives/{key}/page.html` | 归档静态页（资源已本地化，删源 trace 后仍可读） |
+| GET | `/api/archives/{key}/view` | 冻结视图，与 `/api/traces/{id}/view` 同形 |
+| GET | `/api/archives/{key}/resources/{sha1}` | 归档内资源字节 |
 | GET | `/api/extension` | 扩展包状态（能否下载 / 版本 / 预填的平台地址） |
 | GET | `/api/extension/zip` | 下载**预配置**扩展包（`DEFAULT_SERVER` = 请求地址，`?server=` 可覆盖） |
 
@@ -97,7 +106,7 @@ traceview/
 ├── parse/        1185   zip 读取 / 单遍事件分发 / 推导链 / 截图帧 / 网络请求
 ├── store/         972   布局 / 原子写 / SQLite / 随机读 / 帧 LRU
 ├── view/         1468   delta 展开 / 投影 / 跨帧合并 / target / 渲染
-└── api/          2060   上传 + 读取端点 + 工具面
+└── api/          2440   上传 + 读取端点 + 工具面 + **DOM 页面归档**
 ```
 
 **依赖方向（唯一架构约束，`test_layers.py` 强制）**：
@@ -119,7 +128,15 @@ settings / model 是共享叶子
     meta.json
     frames/{frame_id}.jsonl             小快照（<64KB），行内字节偏移
     frames/{frame_id}/{seq}.json.gz     大快照（≥64KB），单独 gzip
+  archives/{archive_key}/               归档（完全物化的独立副本）
+    page.html                           资源 URL 已本地化
+    view.json.gz                        冻结视图（与 /view 同形）
+    manifest.json                       页面身份 + 来源指针 + 计数 + render_version
+    resources/{sha1}                    只含这一屏引用到的资源
 ```
+
+★ `archives/` **不在** `traces/` 之下：`delete_files` 会整目录删 `traces/{key}`，
+放进去等于把归档一起删掉，正好否定了它存在的理由。
 
 **为什么分层**：实测 `ab005b51` 的 `trace.trace` 是 106MB（15 个 ~7MB 全量树），
 未压缩落盘 = zip 的 **6.43x**；gzip 后 **2.00x**。而小快照（median 62KB）
@@ -141,7 +158,12 @@ settings / model 是共享叶子
 
 ## 明确不做
 
-标注 / 漂移 / locator 库 / 归档 / filmstrip / 代码生成 / 插件体系 /
+标注 / 漂移 / locator 库 / filmstrip / 代码生成 / 插件体系 /
 `project_id`（第一阶段砍掉）/ 旧代码任何修改。
+
+**归档做了**，但只做"完全物化的独立副本 + URL 目录树"这一层：不建表
+（目录 + manifest）、不引入 `page_registry` / `page_snapshots` 实体。
+页面身份由 `actions.page_url` 推导（host + 归一化路径）。
+DOM 区域切分与区域级 diff 尚未实现。
 
 MCP **做**了：`/mcp` 是真协议端点（OAuth 两档），`/mcp/ai` 是无鉴权 HTTP 工具面。

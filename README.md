@@ -144,6 +144,15 @@ settings / model 是共享叶子
 | `GET /api/traces/{id}/network` | 这份 trace 调过的**接口请求全景**（`trace.network`）：清单 + 汇总（按路由聚合、P95、错误率、慢请求）。`q=` / `resource_type=` / `only_api=` / `only_errors=` / `limit=` 可收窄 |
 | `GET /api/traces/{id}/network/{seq_no}` | 单条请求详情：请求/响应头、query、请求体、响应体（按需从 zip 只读前 256KB） |
 | `GET /api/resources/{trace_key}/{sha1}` | 从 raw zip 直读资源 |
+| `GET /api/snapshot-candidates` | 跨全部 trace 的可归档快照，按 trace → action 分组（选择弹框数据源；同 call 的多相位合成一条） |
+| `POST /api/traces/{id}/archives` | **把一屏快照完全物化**成独立副本（HTML + 引用到的资源 + 冻结视图）。定位与 `/html` 一致：`frame_id+seq` → `action_key+phase` → 主帧最后一个 after |
+| `GET /api/pages/tree` | 左栏 **URL 目录树**：按 `host → 归一化路径`（`/users/:id`）聚合归档。**节点由归档产生** |
+| `GET /api/archives` | 归档扁平列表（扫 `archives/*/manifest.json`，**没有数据库表**） |
+| `GET /api/archives/{key}` | 归档元信息（manifest 原文） |
+| `DELETE /api/archives/{key}` | 删除归档目录。**不动**源 trace |
+| `GET /api/archives/{key}/page.html` | 归档静态页（资源 URL 已改写为 `/api/archives/{key}/resources/…`，删源 trace 后仍可打开） |
+| `GET /api/archives/{key}/view` | 冻结视图，形状与 `/api/traces/{id}/view` **完全相同**（前端复用同一 `View` 类型） |
+| `GET /api/archives/{key}/resources/{sha1}` | 归档内资源字节（`immutable`） |
 | `POST /api/traces/{id}/reparse` | **用当前解析器重新解析**（`trace_id` 不变）。导入是按 sha256 幂等的，重复上传不重解析 —— 这是解析层改进作用于存量 trace 的唯一入口 |
 | `POST /api/traces/import-path` | 按**服务器本地路径**导入（CI 产物已在盘上）。需配 `TRACEVIEW_IMPORT_ROOT` 白名单 |
 | `POST /api/traces/import-url` | 按**URL 下载**导入（Jenkins artifacts 等），只支持 http/https |
@@ -153,6 +162,41 @@ settings / model 是共享叶子
 | `POST /api/mcp/default-token` · `.../rotate` | 确保 / 换发默认身份 token |
 | `GET /mcp/ai` · `POST /mcp/ai` | **HTTP 工具面**（7 个工具，无鉴权，本机调试用） |
 | `GET /mcp` · `POST /mcp` | **真 MCP 协议**（Streamable HTTP + OAuth），给 AI 客户端接 |
+
+### DOM 页面归档（完全物化 + URL 目录树）
+
+`/api/traces/{id}/html` 每次都要回原始 zip 里读资源，trace 一删那份「页面长什么样」就没了。
+归档解决的正是这件事：**把一屏快照复制成自包含目录**，再按 URL 聚成左栏的目录树。
+
+```
+traceview_data/archives/{archive_key}/      # archive_key = sha256(trace_key|frame_id|seq)[:16]
+├── page.html       资源 URL 已改写为 /api/archives/{key}/resources/{sha1}
+├── view.json.gz    冻结视图（与 /view 同形）
+├── manifest.json   页面身份(host/path_pattern) + 来源指针 + 计数 + render_version
+└── resources/{sha1}  只含这一屏**引用到**的资源
+```
+
+四个刻意的决定：
+
+- **不建表**。`trace_key` 本身就是内容哈希，归档同构于它即可：列表扫目录、删除 rmtree。
+  旧系统为此加了 20 列的表 + 指向 `page_registry` 的外键，那正是被剥离的复杂度。
+- **树是归档的投影**。节点存在 ⇔ 有归档挂在它下面 —— 没有"先注册空页面再塞内容"的状态。
+- **页面身份来自 `actions.page_url`**，不是 `frames.url`。`frames.url` 只存「该帧首个非空 URL」，
+  同一帧 `goto` 到别的页面后它仍是旧值，拿它当页面身份会让整份 trace 的所有快照归到第一页
+  （实测踩过，合成夹具覆盖在 `test_archives.py::test_manifest_carries_page_identity`）。
+- **删 trace 不级联删归档**。归档根在 `traceview_data/archives/`，**不在** `traces/` 之下，
+  因为 `delete_files` 会整目录删 `traces/{key}`。
+
+⚠️ **资源名的字符集必须严格**（`[A-Za-z0-9._-]`，不能用"排除法"）：嵌套 iframe 是
+`srcdoc="…"` 内联的，里面的 URL 已被 HTML 转义成 `…/abc123&quot;`。用排除法匹配会把
+`&quot;` / `&gt;&lt;/div&gt;` 当成资源名的一部分 —— 真实 trace 上 7 个资源**全部**被判缺失、
+改写出的地址也是坏的。回归：`test_archives.py::test_resource_names_survive_html_escaping`。
+
+已知约束：
+
+- 归档里的 `elements` 来自现有投影（`view/project.py`），只含**可交互元素 + iframe 容器**，
+  不是全部 DOM 节点。要做"按 header/aside/弹框切分"，需要另一种包含结构容器的投影模式。
+- 一份 1920×960 的富页面，归档约 7.9MB HTML + 27 个资源（实测 `open-codereview.ai` 文档站）。
 
 ### 读侧修复（P1：让存量 trace 也受益）
 

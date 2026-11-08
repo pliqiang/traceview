@@ -67,6 +67,51 @@ def _safe(frame_id: str) -> str:
     return frame_id.replace("@", "__").replace("/", "_")
 
 
+def archives_root() -> Path:
+    """DOM 页面归档的根目录。
+
+    ★ 刻意**不在** ``traces/`` 之下：归档是"完全物化"的独立副本，
+    删 trace 时 ``delete_files`` 会整目录 rmtree ``traces/{key}``，
+    放进那里就等于把归档一起删了 —— 那正好否定了归档存在的理由。
+    """
+    return root() / "archives"
+
+
+def archive_dir(archive_key: str) -> Path:
+    return archives_root() / archive_key
+
+
+def archive_partial_dir(archive_key: str) -> Path:
+    """归档写入中的临时目录（与 ``traces/{key}.partial`` 同一手法）。"""
+    return archives_root() / f"{archive_key}.partial"
+
+
+def archive_html(archive_key: str) -> Path:
+    return archive_dir(archive_key) / "page.html"
+
+
+def archive_view_json(archive_key: str) -> Path:
+    """冻结的视图（``serializers.view_to_dict`` 的形状，gzip）。
+
+    存**与 ``/view`` 完全相同的契约**而不是自造一份 elements.json：
+    归档一旦脱离源文件，"当时元素是什么样"就只能靠这份冻结数据回答，
+    而它必须能被现有的前端 ``View`` 类型直接消费，否则就是第二套契约。
+    """
+    return archive_dir(archive_key) / "view.json.gz"
+
+
+def archive_manifest(archive_key: str) -> Path:
+    return archive_dir(archive_key) / "manifest.json"
+
+
+def archive_resources_dir(archive_key: str) -> Path:
+    return archive_dir(archive_key) / "resources"
+
+
+def archive_resource(archive_key: str, sha1: str) -> Path:
+    return archive_resources_dir(archive_key) / sha1
+
+
 def render_cache_json(trace_key: str) -> Path:
     """渲染用的 URL→sha1 索引 + CSS 包缓存。
 

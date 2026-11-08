@@ -1,9 +1,9 @@
-import { Activity, Boxes, LayoutList, Plug, Waves } from "lucide-react";
+import { Activity, Boxes, LayoutList, MonitorPlay, Plug, Waves } from "lucide-react";
 
 import { href } from "@/lib/router";
 
 /**
- * 侧边栏。迁移自旧版 `app-sidebar.tsx`，但只有 2 组 4 项 ——
+ * 侧边栏。迁移自旧版 `app-sidebar.tsx`，但只有 2 组 5 项 ——
  * 旧版 3 组 9 项里，标注/审阅/素材库/覆盖率/监控/设置/漂移在 rebuild
  * 里没有任何端点，留着就是一堆通向空页面的链接。
  *
@@ -14,15 +14,17 @@ const GROUPS = [
   {
     label: "TRACE",
     items: [
-      { title: "导入 & 列表", route: "/", icon: Boxes },
-      { title: "操作详情", route: "/t/0", icon: LayoutList },
+      { title: "导入 & 列表", route: "/", icon: Boxes, match: /^\/$/ },
+      { title: "操作详情", route: "/t/0", icon: LayoutList, match: /^\/t\/\d+$/ },
+      // /pages 是**顶层**屏：它的左栏是跨 trace 的 URL 目录树
+      { title: "DOM 页面", route: "/pages", icon: MonitorPlay, match: /^\/pages$/ },
     ],
   },
   {
     label: "系统",
     items: [
-      { title: "MCP 接入", route: "/mcp", icon: Plug },
-      { title: "健康状态", route: "/health", icon: Activity },
+      { title: "MCP 接入", route: "/mcp", icon: Plug, match: /^\/mcp$/ },
+      { title: "健康状态", route: "/health", icon: Activity, match: /^\/health$/ },
     ],
   },
 ] as const;
@@ -50,10 +52,7 @@ export function Sidebar({ pathname }: { pathname: string }) {
             </div>
             <div className="flex flex-col gap-0.5">
               {g.items.map((item) => {
-                const active =
-                  item.route === "/"
-                    ? pathname === "/"
-                    : pathname.startsWith(item.route.replace("0", ""));
+                const active = item.match.test(pathname);
                 const Icon = item.icon;
                 return (
                   <a
