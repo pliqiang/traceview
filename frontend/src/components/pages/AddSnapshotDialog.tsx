@@ -23,7 +23,7 @@ import { readSnapshotMemory, rememberSnapshot } from "@/lib/memory";
  * ```
  * ┌─ 选择 Snapshot · <页面或"全部页面"> ─── [搜索] ──── ┐
  * ├── 左：按 trace 折叠 ──────┬── 右：预览 + 相位页签 ──┤
- * │ ▸ trace-a · 42            │  <固定 960×540 预览台> │
+ * │ ▸ trace-a · 42            │  <按高度撑满的预览台>  │
  * │ ▸ trace-b · 18            │                        │
  * │ ▾ trace-c · 9   ← 上次用的 │                        │
  * │    #12 click  btn.x       │                        │
@@ -36,22 +36,35 @@ import { readSnapshotMemory, rememberSnapshot } from "@/lib/memory";
  * 后者在后端走 `resolve_ref`，相位缺失时会**退回该帧最后一个 after**——
  * 那会静默归档成另一屏。显式 ref 没有这个歧义。
  *
- * ★ 预览台是**固定尺寸**的（见 STAGE）。早先按可用空间算 scale，窗口一宽
- * 预览就被放大到接近原尺寸，把左栏列表挤得更窄、还让弹框尺寸随窗口跳。
+ * ★ 预览台尺寸**只跟窗口走**（见下方 CHROME_H/CHROME_W）。写死 800、960 都
+ * 试过：前者太小，后者在 1440 窗口里被 `96vw` 裁着用，肉眼几乎没变化。
  */
 
 /**
- * 预览台尺寸，固定里取大的 16:9。
+ * 预览台固定 1120×640；**只在窗口装不下时等比收小，永远不会变大**。
  *
- * 1280×720 的 trace 正好压到 0.75 铺满（800×450 时是 0.625，明显偏小）；
- * 更高的视口（如 1920×960）等比缩放后上下留白 —— 留白比"被拉伸"诚实。
- * 再往上（比如 1120×630）弹框就要 1464px 宽，1440 的窗口会被 `max-w-[96vw]`
- * 裁掉，所以停在 960×540。
+ * 中间试过两版真正的自适应（按可用空间算、按窗口高度撑满），都撤掉了：
+ * 宽窗口下弹框会顶到 96vw×92vh，一个"挑一屏快照"的弹框变成整屏应用。
+ * 但无脑写死也不成立 —— 1440 的窗口会把右边 84px 裁掉。
+ *
+ * 所以这里只保留一个下限保护：`fit ≤ 1`，窗口够大就恒等于 1120×640。
  */
-const STAGE = { w: 960, h: 540 };
+const STAGE = { w: 1120, h: 640 };
 
-/** 真实视口还没回来时的兜底。Playwright 默认就是 1280×720，比猜 1600×900 更常见。 */
-const FALLBACK_VP = { w: 1280, h: 720 };
+/** 弹框里除预览台之外占掉的宽/高（左栏 320、标题+底栏+工具条+内边距）。 */
+const CHROME_W = 360;
+const CHROME_H = 170;
+
+/** 窗口尺寸。只用来判断"装不装得下"，不参与放大。 */
+function useWindowBox() {
+  const [box, setBox] = useState(() => ({ w: window.innerWidth, h: window.innerHeight }));
+  useEffect(() => {
+    const on = () => setBox({ w: window.innerWidth, h: window.innerHeight });
+    window.addEventListener("resize", on);
+    return () => window.removeEventListener("resize", on);
+  }, []);
+  return box;
+}
 
 export function AddSnapshotDialog({
   open,
@@ -228,10 +241,28 @@ export function AddSnapshotDialog({
     staleTime: 60_000,
   });
 
-  const vw = previewView.data?.viewport?.w || FALLBACK_VP.w;
-  const vh = previewView.data?.viewport?.h || FALLBACK_VP.h;
-  // 只缩不放：预览台是固定的 960×540，小视口等比缩进去
-  const scale = Math.min(STAGE.w / vw, STAGE.h / vh);
+  /**
+   * 快照的真实视口。
+   *
+   * ★ 没有"初始分辨率"兜底（曾经写死 1600×900，后来 1280×720）：猜错会让
+   *   预览先按一个尺寸渲染、真实数据到了再跳一下。现在 vw/vh 只来自 lite
+   *   视图，而 iframe 本来就要等它成功才渲染 —— 猜的那一步直接不存在。
+   */
+  const vw = previewView.data?.viewport?.w ?? 0;
+  const vh = previewView.data?.viewport?.h ?? 0;
+
+  // 只缩不放：窗口够大时就是 STAGE 本身，装不下才等比收小
+  const win = useWindowBox();
+  const fit = Math.min(
+    1,
+    (win.w * 0.96 - CHROME_W) / STAGE.w,
+    (win.h * 0.92 - CHROME_H) / STAGE.h,
+  );
+  const stageW = Math.max(320, Math.round(STAGE.w * fit));
+  const stageH = Math.round((stageW * STAGE.h) / STAGE.w);
+
+  // 按真实视口等比缩放铺进预览台（不裁、不拉伸）
+  const scale = vw > 0 && vh > 0 ? Math.min(stageW / vw, stageH / vh) : 0;
 
   const htmlUrl =
     selected && previewView.isSuccess
@@ -290,12 +321,9 @@ export function AddSnapshotDialog({
         </>
       }
     >
-      {/* ★ 整行高度锁死在"预览台 + 工具条 + 上下留白"上。
-          只锁预览台是不够的：左栏是内容撑高的，19 份 trace 全收起时它只有
-          四条 action 展开后的高度左右，一展开就多 66px —— 弹框跟着变高、
-          重新居中，预览台整体上下跳。锚点定在预览台上，左栏 action 再多也
-          只在框内滚动。 */}
-      <div className="flex min-h-0" style={{ height: STAGE.h + 56 }}>
+      {/* ★ 整行高度锁死在预览台上（stageH + 工具条 + 内边距）。左栏是内容
+          撑高的，不锁就会"一展开 trace 弹框就变高、重新居中"，预览台整块跳。 */}
+      <div className="flex min-h-0" style={{ height: stageH + 56 }}>
         {/* 左：候选列表。★ 固定 320px —— 右侧预览台已定宽，左栏再用百分比
             会让整个弹框随窗口变宽，那就又回到"动态放大"了。 */}
         <div className="flex w-[320px] shrink-0 flex-col border-r border-border">
@@ -450,17 +478,18 @@ export function AddSnapshotDialog({
 
             {previewView.data ? (
               <span className="mono shrink-0 text-2xs text-faint-foreground">
-                {vw}×{vh} · {previewView.data.total_elements} 元素
+                {vw}×{vh} · {previewView.data.total_elements} 元素 ·{" "}
+                {Math.round(scale * 100)}%
               </span>
             ) : null}
           </div>
 
-          {/* ★ 预览台尺寸恒定：加载中/空态/出错都在同一个盒子里，弹框不会
-              因为"有没有选中"而改大小（那正是之前最别扭的跳动）。 */}
+          {/* ★ 预览台尺寸恒定（窗口够大时恒为 STAGE）：加载中/空态/出错都在
+              同一个盒子里 —— 选一条 action 不会让弹框变大小。 */}
           <div className="shrink-0 p-3">
             <div
               className="relative grid place-items-center overflow-hidden rounded-sm bg-black/25 ring-1 ring-border-strong/40"
-              style={{ width: STAGE.w, height: STAGE.h }}
+              style={{ width: stageW, height: stageH }}
             >
               {!selected ? (
                 <div className="flex flex-col items-center gap-1.5 text-center">
