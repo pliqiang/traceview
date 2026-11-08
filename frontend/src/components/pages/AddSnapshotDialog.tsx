@@ -41,15 +41,23 @@ import { readSnapshotMemory, rememberSnapshot } from "@/lib/memory";
  */
 
 /**
- * 预览台固定 1120×640；**只在窗口装不下时等比收小，永远不会变大**。
+ * 预览台：**宽度定死，高度按快照比例算**。
  *
- * 中间试过两版真正的自适应（按可用空间算、按窗口高度撑满），都撤掉了：
- * 宽窗口下弹框会顶到 96vw×92vh，一个"挑一屏快照"的弹框变成整屏应用。
- * 但无脑写死也不成立 —— 1440 的窗口会把右边 84px 裁掉。
+ * 之前的毛病是框的比例和页面比例对不上：固定 1120×640（1.75:1）去装
+ * `console.box` 的 2048×1031（2:1），必然上下各留 38px 黑边。那空白不是
+ * "留白设计"，是框比页面胖的副产品 —— 所以高度不能写死，要由 vw/vh 推出来。
  *
- * 所以这里只保留一个下限保护：`fit ≤ 1`，窗口够大就恒等于 1120×640。
+ * 宽度 1120 是尺寸的主轴（弹框 1466）；高度封顶 MAX.h，遇到竖屏快照
+ * （如 800×1200）就改成"先卡高度、再收宽度"，不会长出一根 1680px 的柱子。
+ *
+ * 两个不变的约束：
+ * 1. 只缩不放：窗口装不下才等比收小，够大就恒等于上面的计算值。
+ * 2. 尺寸只取决于"选了哪一屏"，不取决于弹框内容 —— 展开 trace 不会让它变。
  */
-const STAGE = { w: 1120, h: 640 };
+const MAX = { w: 1120, h: 720 };
+
+/** 还没选中时用一个 16:9 的空框（此时没有页面比例可依）。 */
+const FALLBACK_ASPECT = 9 / 16;
 
 /** 弹框里除预览台之外占掉的宽/高（左栏 320、标题+底栏+工具条+内边距）。 */
 const CHROME_W = 360;
@@ -251,17 +259,29 @@ export function AddSnapshotDialog({
   const vw = previewView.data?.viewport?.w ?? 0;
   const vh = previewView.data?.viewport?.h ?? 0;
 
-  // 只缩不放：窗口够大时就是 STAGE 本身，装不下才等比收小
+  /**
+   * 预览台尺寸：宽度 1120，高度 = 宽度 × 页面比例（所以上下没有黑边）。
+   * 竖屏快照先卡高度 720，再退回宽度。
+   */
+  const aspect = vw > 0 && vh > 0 ? vh / vw : FALLBACK_ASPECT;
+  let wantW = MAX.w;
+  let wantH = Math.round(wantW * aspect);
+  if (wantH > MAX.h) {
+    wantH = MAX.h;
+    wantW = Math.round(wantH / aspect);
+  }
+
+  // 只缩不放：窗口装不下时整体等比收小（防护栏，不是自适应布局）
   const win = useWindowBox();
   const fit = Math.min(
     1,
-    (win.w * 0.96 - CHROME_W) / STAGE.w,
-    (win.h * 0.92 - CHROME_H) / STAGE.h,
+    (win.w * 0.96 - CHROME_W) / wantW,
+    (win.h * 0.92 - CHROME_H) / wantH,
   );
-  const stageW = Math.max(320, Math.round(STAGE.w * fit));
-  const stageH = Math.round((stageW * STAGE.h) / STAGE.w);
+  const stageW = Math.max(320, Math.round(wantW * fit));
+  const stageH = Math.max(200, Math.round(wantH * fit));
 
-  // 按真实视口等比缩放铺进预览台（不裁、不拉伸）
+  // 按真实视口等比缩放铺进预览台（比例一致，所以正好铺满）
   const scale = vw > 0 && vh > 0 ? Math.min(stageW / vw, stageH / vh) : 0;
 
   const htmlUrl =
@@ -507,7 +527,7 @@ export function AddSnapshotDialog({
               ) : (
                 <div
                   className="overflow-hidden bg-white shadow-xl"
-                  style={{ width: vw * scale, height: vh * scale }}
+                  style={{ width: stageW, height: stageH }}
                 >
                   <iframe
                     key={htmlUrl}
