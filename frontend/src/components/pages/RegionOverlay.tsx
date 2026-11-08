@@ -19,9 +19,14 @@ import {
  * - 标注时需要一层"吃掉鼠标事件"的透明层，否则页面自己的 `onclick` 会先跑
  *   （归档页是允许脚本的），点一下可能触发原站的行为。
  *
- * ★ 已保存的框**不带任何交互**（`pointer-events: none`），只有角上那枚小标签
- *   可点（改名/删除）。框必须只是"套在区域外面的边框"：它一旦吃掉鼠标，
+ * ★ 已保存的框**不带任何交互**（`pointer-events: none`），只有左上角那枚序号
+ *   角标可点（编辑/删除）。框必须只是"套在区域外面的边框"：它一旦吃掉鼠标，
  *   整块区域的页面内容就再也点不动了 —— 而预览的用途恰恰是继续看页面。
+ *   角标在标注态也可点：否则像"整个列表"这种大容器，点哪儿都只选到里面的行，
+ *   永远选不中那块区域。
+ *
+ * ★ 编辑态（弹框开着）时给 8 个把手拖边：只改 `box`，`sel`/`signature` 不动。
+ *   保存前的改动只活在 `pending` 里，取消即丢弃。
  *
  * 换算：iframe 用 `width=vw; transform: scale(s)` 渲染，所以
  * `视口坐标 = (clientX - iframeRect.left) / s`。
@@ -49,21 +54,145 @@ function describe(target: RegionTarget): HoverState {
   };
 }
 
+const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(v, hi));
+
+/** 8 个把手：方向 → 百分比位置 + 光标。 */
+const HANDLES: { dir: string; left: string; top: string; cursor: string }[] = [
+  { dir: "nw", left: "0%", top: "0%", cursor: "nwse-resize" },
+  { dir: "n", left: "50%", top: "0%", cursor: "ns-resize" },
+  { dir: "ne", left: "100%", top: "0%", cursor: "nesw-resize" },
+  { dir: "e", left: "100%", top: "50%", cursor: "ew-resize" },
+  { dir: "se", left: "100%", top: "100%", cursor: "nwse-resize" },
+  { dir: "s", left: "50%", top: "100%", cursor: "ns-resize" },
+  { dir: "sw", left: "0%", top: "100%", cursor: "nesw-resize" },
+  { dir: "w", left: "0%", top: "50%", cursor: "ew-resize" },
+];
+
+/**
+ * 编辑态的拖边把手。
+ *
+ * 坐标全在 iframe 视口坐标系里（`box` 是视口气坐标），所以位移要 `/ scale`；
+ * 边界夹在 `[0, viewport]` 内，且不允许宽高小于 8 —— 反拖过对边会变成
+ * 负宽（框翻面），那种状态画出来是空的、存下去也没意义。
+ */
+function ResizeHandles({
+  box,
+  scale,
+  color,
+  viewport,
+  onChange,
+}: {
+  box: RegionBox;
+  scale: number;
+  color: string;
+  viewport: { w: number; h: number };
+  onChange: (box: RegionBox) => void;
+}) {
+  const dragRef = useRef<{ dir: string; cx: number; cy: number; box: RegionBox } | null>(null);
+  const MIN = 8;
+
+  const down = (dir: string) => (e: React.PointerEvent<HTMLDivElement>) => {
+    // 不让事件冒到叠加层：那里会把它当成"开始框选"
+    e.preventDefault();
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragRef.current = { dir, cx: e.clientX, cy: e.clientY, box: { ...box } };
+  };
+
+  const move = (e: React.PointerEvent<HTMLDivElement>) => {
+    const d = dragRef.current;
+    if (!d) return;
+    e.stopPropagation();
+    const dx = (e.clientX - d.cx) / scale;
+    const dy = (e.clientY - d.cy) / scale;
+    let left = d.box.x;
+    let top = d.box.y;
+    let right = d.box.x + d.box.w;
+    let bottom = d.box.y + d.box.h;
+    if (d.dir.includes("w")) left = clamp(d.box.x + dx, 0, right - MIN);
+    if (d.dir.includes("e")) right = clamp(right + dx, left + MIN, viewport.w);
+    if (d.dir.includes("n")) top = clamp(d.box.y + dy, 0, bottom - MIN);
+    if (d.dir.includes("s")) bottom = clamp(bottom + dy, top + MIN, viewport.h);
+    onChange({
+      x: Math.round(left),
+      y: Math.round(top),
+      w: Math.round(right - left),
+      h: Math.round(bottom - top),
+    });
+  };
+
+  const up = (e: React.PointerEvent<HTMLDivElement>) => {
+    dragRef.current = null;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      /* 指针已经没了，忽略 */
+    }
+  };
+
+  return (
+    <div
+      data-tvr-resize="1"
+      style={{
+        position: "absolute",
+        left: box.x * scale,
+        top: box.y * scale,
+        width: box.w * scale,
+        height: box.h * scale,
+        pointerEvents: "none",
+      }}
+    >
+      {HANDLES.map((h) => (
+        <div
+          key={h.dir}
+          data-tvr-handle={h.dir}
+          onPointerDown={down(h.dir)}
+          onPointerMove={move}
+          onPointerUp={up}
+          onPointerCancel={up}
+          style={{
+            position: "absolute",
+            left: h.left,
+            top: h.top,
+            width: 9,
+            height: 9,
+            transform: "translate(-50%, -50%)",
+            background: "#fff",
+            border: `1px solid ${color}`,
+            borderRadius: 2,
+            boxShadow: "0 0 2px rgba(0,0,0,0.35)",
+            pointerEvents: "auto",
+            cursor: h.cursor,
+          }}
+        />
+      ))}
+    </div>
+  );
+}
+
 export function RegionOverlay({
   iframe,
   scale,
   regions,
   annotating,
+  editing,
+  viewport,
   onPick,
   onRegionClick,
+  onResize,
 }: {
   iframe: React.RefObject<HTMLIFrameElement | null>;
   scale: number;
   regions: ArchiveRegion[];
   annotating: boolean;
+  /** 正在编辑的区域（弹框开着）：框用它、并给拖边把手。 */
+  editing?: { id: string; box: RegionBox } | null;
+  viewport: { w: number; h: number };
   onPick?: (target: RegionTarget, point: { x: number; y: number }) => void;
-  /** 点区域角标 → 编辑/删除这一块（框本身不拦鼠标，只有标签拦）。 */
+  /** 点区域角标 → 编辑/删除这一块（框本身不拦鼠标，只有角标拦）。 */
   onRegionClick?: (region: ArchiveRegion) => void;
+  /** 编辑态拖边 → 只改框，保存时才落盘。 */
+  onResize?: (box: RegionBox) => void;
 }) {
   const [hover, setHover] = useState<HoverState | null>(null);
   const [marquee, setMarquee] = useState<RegionBox | null>(null);
@@ -181,6 +310,11 @@ export function RegionOverlay({
     setMarquee(null);
   };
 
+  const editingRegion = editing ? regions.find((r) => r.id === editing.id) : undefined;
+  const editingColor = editingRegion
+    ? REGION_COLOR[editingRegion.kind as RegionKind] ?? REGION_COLOR.block
+    : REGION_COLOR.block;
+
   return (
     <div
       ref={hostRef}
@@ -202,62 +336,58 @@ export function RegionOverlay({
       {regions.map((region, i) => {
         const color = REGION_COLOR[region.kind as RegionKind] ?? REGION_COLOR.block;
         const label = region.name || REGION_LABEL[region.kind as RegionKind] || region.kind;
-        const extra = region.members && region.members.length > 1 ? ` · ${region.members.length} 元素` : "";
+        const box = editing && editing.id === region.id ? editing.box : region.box;
+        const active = editing?.id === region.id;
         return (
           <div
             key={region.id}
             data-tvr-region={region.id}
             style={{
               position: "absolute",
-              left: region.box.x * scale,
-              top: region.box.y * scale,
-              width: region.box.w * scale,
-              height: region.box.h * scale,
-              border: `1px solid ${color}`,
+              left: box.x * scale,
+              top: box.y * scale,
+              width: box.w * scale,
+              height: box.h * scale,
+              border: `${active ? 2 : 1}px solid ${color}`,
               // 整块透明：区域内部必须能继续点页面（预览不是截图）
               pointerEvents: "none",
             }}
           >
             {/*
-              角标只有序号那一小块可点（改名/删除），名字部分 pointer-events: none。
-              整条标签都可点的话，小区域（比如 192×32 的工具条）会被标签整个盖住，
-              又变成"这块点不动了"。 */}
-            <span
-              className="mono absolute left-0 top-0 flex max-w-[240px] items-center gap-1 whitespace-nowrap text-[10px] font-semibold"
-              style={{ pointerEvents: "none" }}
+              只显示编号。名字会盖住页面内容，而且同一块在弹框/列表里已经能认。
+              角标在任何模式（含标注态）都可点：大容器区域否则根本选不中。 */}
+            <b
+              data-tvr-badge={region.id}
+              className="mono absolute left-0 top-0 cursor-pointer rounded-sm px-1 text-[10px] font-semibold"
+              style={{
+                background: color,
+                color: "#0b1210",
+                pointerEvents: onRegionClick ? "auto" : "none",
+              }}
+              title={`#${i + 1} ${label} · 点击编辑名称/类型、拖边改大小，或删除`}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                if (!onRegionClick) return;
+                e.stopPropagation();
+                onRegionClick(region);
+              }}
             >
-              <b
-                data-tvr-badge={region.id}
-                className="cursor-pointer rounded-sm px-1"
-                style={{
-                  background: color,
-                  color: "#0b1210",
-                  pointerEvents: annotating || !onRegionClick ? "none" : "auto",
-                }}
-                title={
-                  annotating
-                    ? undefined
-                    : `${label}${extra} · 点击改名称/类型，或删除这一块`
-                }
-                onClick={(e) => {
-                  if (annotating || !onRegionClick) return;
-                  e.stopPropagation();
-                  onRegionClick(region);
-                }}
-              >
-                {i + 1}
-              </b>
-              <span
-                className="truncate rounded-sm px-1"
-                style={{ background: `${color}dd`, color: "#0b1210" }}
-              >
-                {label}
-                {extra}
-              </span>
-            </span>
+              {i + 1}
+            </b>
           </div>
         );
       })}
+
+      {/* 编辑态：8 个拖边把手（只改框，保存才落盘） */}
+      {editing && onResize ? (
+        <ResizeHandles
+          box={editing.box}
+          scale={scale}
+          color={editingColor}
+          viewport={viewport}
+          onChange={onResize}
+        />
+      ) : null}
 
       {/* 框选中的虚线框 */}
       {annotating && marquee ? (

@@ -35,6 +35,8 @@ import { num } from "@/lib/format";
 import {
   boxOf,
   groupSignature,
+  REGION_COLOR,
+  REGION_LABEL,
   regionKind,
   regionSignature,
   stableSelector,
@@ -94,6 +96,8 @@ export function Pages() {
   } | null>(null);
   /** "fit" = 整页缩进可见区；"1" = 1:1（标注用，靠外层滚动看局部）。 */
   const [zoom, setZoom] = useState<"fit" | "1">("fit");
+  /** 工具栏「区域 N」的下拉：存在的块太多、又互相重叠时，按编号找它/删它。 */
+  const [regionMenu, setRegionMenu] = useState(false);
 
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -115,7 +119,19 @@ export function Pages() {
   useEffect(() => {
     setAnnotating(false);
     setPending(null);
+    setRegionMenu(false);
   }, [selectedKey]);
+
+  // 点外面关掉区域下拉
+  useEffect(() => {
+    if (!regionMenu) return;
+    const onDown = (e: PointerEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (!t?.closest("[data-tvr-region-menu]")) setRegionMenu(false);
+    };
+    document.addEventListener("pointerdown", onDown);
+    return () => document.removeEventListener("pointerdown", onDown);
+  }, [regionMenu]);
 
   const vw = selected?.manifest.viewport_w || 1440;
   const vh = selected?.manifest.viewport_h || 900;
@@ -324,12 +340,63 @@ export function Pages() {
                   </span>
                 ) : null}
 
-                {/* 区域数只是状态展示：块本身默认画在页面上，不占右侧空间 */}
-                <span
-                  className="mono shrink-0 text-2xs text-faint-foreground"
-                  title="已标注的区域数（默认画在页面上）"
-                >
-                  区域 {saved.length}
+                {/* 区域数同时是入口：块互相重叠时，页面上只有一枚小角标，
+                    按编号从列表里找它/删它更可靠 */}
+                <span className="relative shrink-0" data-tvr-region-menu="1">
+                  <button
+                    type="button"
+                    onClick={() => setRegionMenu((v) => !v)}
+                    className={
+                      "mono flex items-center gap-1 rounded px-1 py-0.5 text-2xs transition-colors " +
+                      (regionMenu
+                        ? "bg-accent text-foreground"
+                        : "text-faint-foreground hover:bg-accent hover:text-foreground")
+                    }
+                    title="已标注的区域：点开按编号查看 / 编辑 / 删除"
+                  >
+                    区域 {saved.length}
+                    <ChevronDown className="h-2.5 w-2.5" />
+                  </button>
+                  {regionMenu ? (
+                    <div className="absolute right-0 top-full z-30 mt-1 w-[240px] rounded-md border border-border bg-card p-1 shadow-2xl">
+                      {saved.length === 0 ? (
+                        <p className="px-2 py-1.5 text-2xs text-faint-foreground">
+                          还没有区域。点「标注」后在页面上点选或拖框。
+                        </p>
+                      ) : (
+                        saved.map((region, i) => {
+                          const color = REGION_COLOR[region.kind as RegionKind] ?? REGION_COLOR.block;
+                          return (
+                            <button
+                              key={region.id}
+                              type="button"
+                              onClick={() => {
+                                setRegionMenu(false);
+                                openRegion(region);
+                              }}
+                              className="flex w-full items-center gap-2 rounded px-1.5 py-1 text-left text-2xs hover:bg-accent"
+                              title={`${region.box.w}×${region.box.h} · ${region.sel}`}
+                            >
+                              <span
+                                className="mono shrink-0 rounded-sm px-1 text-[10px] font-semibold"
+                                style={{ background: color, color: "#0b1210" }}
+                              >
+                                {i + 1}
+                              </span>
+                              <span className="min-w-0 flex-1 truncate text-foreground">
+                                {region.name || REGION_LABEL[region.kind as RegionKind]}
+                              </span>
+                              <span className="shrink-0 text-faint-foreground">
+                                {region.members && region.members.length > 1
+                                  ? `${region.members.length} 元素`
+                                  : region.kind}
+                              </span>
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  ) : null}
                 </span>
                 <button
                   type="button"
@@ -401,8 +468,11 @@ export function Pages() {
                     scale={scale}
                     regions={saved}
                     annotating={annotating}
+                    editing={pending?.existing ? { id: pending.existing.id, box: pending.box } : null}
+                    viewport={{ w: vw, h: vh }}
                     onPick={handlePick}
                     onRegionClick={openRegion}
+                    onResize={(box) => setPending((p) => (p ? { ...p, box } : p))}
                   />
                   {pending ? (
                     <RegionPopover
@@ -434,7 +504,7 @@ export function Pages() {
                     <PencilRuler className="h-3 w-3 shrink-0 text-primary" />
                     <span className="min-w-0 flex-1 truncate text-primary">
                       标注中：hover 看红框 · 点击标注一块 · 拖框框选多个同级元素 ·
-                      Shift+点击取外层容器 · 弹框可拖动
+                      Shift+点击取外层容器 · 点编号可编辑/删除
                     </span>
                     <span className="shrink-0 text-primary">
                       {pending ? "填写中…" : `${saved.length} 块已保存`}

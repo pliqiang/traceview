@@ -183,6 +183,12 @@ export function RegionPopover({
         {sel}
       </div>
 
+      {existing ? (
+        <p className="mb-1.5 text-2xs text-faint-foreground">
+          拖页面上的框边可改大小，保存后生效
+        </p>
+      ) : null}
+
       {error ? <div className="mb-1 text-2xs text-danger">{error}</div> : null}
 
       <div className="flex items-center gap-1">
