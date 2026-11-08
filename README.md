@@ -183,6 +183,7 @@ traceview_data/archives/{archive_key}/      # archive_key = sha256(trace_key|fra
 （不含坐标）。几何只有浏览器算得出来，所以切分在前端 iframe 里做，后端只校验 + 落盘，
 **不生成任何框**。`regions.json` 里的 `viewport` 是标注时的视口 —— 坐标只有相对它
 才有意义，所以归档页也按记录的视口渲染（`viewport_w/h` + scale），而不是拉伸铺满。
+保存是**逐块**的（点击 → 弹框 → 保存这一块），取消 = 这块从未写过盘。
 
 四个刻意的决定：
 

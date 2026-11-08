@@ -13,7 +13,7 @@ import { Shell } from "@/components/Shell";
 import { Failed, Loading } from "@/components/States";
 import { AddSnapshotDialog } from "@/components/pages/AddSnapshotDialog";
 import { RegionOverlay } from "@/components/pages/RegionOverlay";
-import { RegionPanel } from "@/components/pages/RegionPanel";
+import { RegionPopover } from "@/components/pages/RegionPopover";
 import {
   useArchiveRegions,
   useCreateArchive,
@@ -22,7 +22,14 @@ import {
   useSaveArchiveRegions,
 } from "@/lib/api/hooks";
 import { api } from "@/lib/api/client";
-import type { ArchiveManifest, ArchiveRegion, PageHostNode, PagePatternNode } from "@/lib/api/types";
+import type {
+  ArchiveManifest,
+  ArchiveRegion,
+  PageHostNode,
+  PagePatternNode,
+  RegionBox,
+  RegionKind,
+} from "@/lib/api/types";
 import { num } from "@/lib/format";
 import { boxOf, parentRegion, regionKind, regionSignature, stableSelector } from "@/lib/regions";
 import { navigate, useRoute } from "@/lib/router";
@@ -60,10 +67,20 @@ export function Pages() {
 
   const [dialogOpen, setDialogOpen] = useState(false);
   const [annotating, setAnnotating] = useState(false);
-  const [draft, setDraft] = useState<ArchiveRegion[]>([]);
-  const [dirty, setDirty] = useState(false);
-  const [selectedRegion, setSelectedRegion] = useState<string | undefined>(undefined);
-  const [panelOpen, setPanelOpen] = useState(false);
+  /**
+   * 待确认的一块区域（点完左键弹框里编辑它）。
+   *
+   * 刻意不保留"草稿列表"：每块都是**单独保存**的（保存即写盘），取消就等于
+   * 什么都没发生。这样"关掉页面后还有一堆没保存的框"这种状态根本不存在。
+   */
+  const [pending, setPending] = useState<{
+    box: RegionBox;
+    sel: string;
+    kind: RegionKind;
+    signature: string;
+    anchor: { x: number; y: number };
+    existing?: ArchiveRegion;
+  } | null>(null);
   /** "fit" = 整页缩进可见区；"1" = 1:1（标注用，靠外层滚动看局部）。 */
   const [zoom, setZoom] = useState<"fit" | "1">("fit");
 
@@ -83,12 +100,10 @@ export function Pages() {
     return null;
   }, [tree.data, selectedKey]);
 
-  // 换归档：退出标注、丢掉草稿（草稿属于某一屏，不能跟着换）
+  // 换归档：退出标注、丢掉还没确认的那块（它属于上一屏）
   useEffect(() => {
     setAnnotating(false);
-    setDraft([]);
-    setDirty(false);
-    setSelectedRegion(undefined);
+    setPending(null);
   }, [selectedKey]);
 
   const vw = selected?.manifest.viewport_w || 1440;
@@ -112,58 +127,79 @@ export function Pages() {
   const scale = zoom === "1" ? 1 : fitScale;
 
   const saved = regionsQuery.data?.regions ?? [];
-  const shown = annotating ? draft : saved;
 
   const startAnnotate = () => {
-    // 区域还在加载就进标注 = 拿着一份空的基线去编辑，保存会把已有区域清空
+    // 区域还没加载完就进标注，保存时会把已有区域当成"没传"覆盖掉
     if (regionsQuery.isLoading) return;
-    setDraft(saved);
-    setDirty(false);
     setAnnotating(true);
-    setPanelOpen(true);
   };
 
-  const cancelAnnotate = () => {
-    if (dirty && !window.confirm("有未保存的区域改动，确定放弃？")) return;
-    setDraft([]);
-    setDirty(false);
+  const stopAnnotate = () => {
+    setPending(null);
     setAnnotating(false);
   };
 
-  /** 点中页面上的一个元素 → 记成一块区域。 */
+  /** 点中页面上的一个元素 → 在点击处弹框，填完才落盘。 */
   const handlePick = useCallback(
-    (el: Element, opts: { up: boolean }) => {
+    (el: Element, opts: { up: boolean; point: { x: number; y: number } }) => {
       const target = opts.up ? parentRegion(el) : el;
       const box = boxOf(target);
       if (box.w < 4 || box.h < 4) return;
       const sel = stableSelector(target);
-      const kind = regionKind(target, { w: vw, h: vh });
-      setDraft((prev) => [
-        ...prev,
-        {
-          // id 只要本次编辑内唯一；跨快照身份是 signature
-          id: `r${prev.length + 1}-${Math.random().toString(36).slice(2, 6)}`,
-          name: sel,
-          kind,
-          signature: regionSignature(sel, kind),
-          sel,
-          box,
-        },
-      ]);
-      setDirty(true);
+      const autoKind = regionKind(target, { w: vw, h: vh });
+      const signature = regionSignature(sel, autoKind);
+      // 同一个元素已经标过 → 进编辑态（可改名/改类型/删除），不会叠出两块
+      const existing = saved.find((r) => r.signature === signature);
+      setPending({
+        box,
+        sel,
+        kind: existing?.kind ?? autoKind,
+        signature,
+        anchor: opts.point,
+        existing,
+      });
     },
-    [vw, vh],
+    [vw, vh, saved],
   );
 
-  const handleSave = () => {
+  /** 保存**这一块**：合并进已有列表后整体提交（协议是整体替换）。 */
+  const commitRegion = (v: { name: string; kind: RegionKind }) => {
+    if (!selected || !pending) return;
+    const region: ArchiveRegion = {
+      id: pending.existing?.id ?? `r-${Date.now().toString(36)}`,
+      name: v.name,
+      kind: v.kind,
+      // 类型改了签名也要跟着变（签名里含 kind），否则下次命中不到这一块
+      signature: regionSignature(pending.sel, v.kind),
+      sel: pending.sel,
+      box: pending.box,
+    };
+    const merged = [
+      ...saved.filter((r) => r.id !== region.id && r.signature !== region.signature),
+      region,
+    ];
+    saveRegions.mutate(
+      {
+        key: selected.manifest.archive_key,
+        // 视口一起存：坐标只有相对这个视口才有意义（diff 时要用）
+        body: { viewport: { w: vw, h: vh }, source: "manual", regions: merged },
+      },
+      { onSuccess: () => setPending(null) },
+    );
+  };
+
+  const deleteRegion = (id: string) => {
     if (!selected) return;
     saveRegions.mutate(
       {
         key: selected.manifest.archive_key,
-        // 视口一起存：以后拿这份区域做 diff 时，坐标只有相对这个视口才有意义
-        body: { viewport: { w: vw, h: vh }, source: "manual", regions: draft },
+        body: {
+          viewport: { w: vw, h: vh },
+          source: "manual",
+          regions: saved.filter((r) => r.id !== id),
+        },
       },
-      { onSuccess: () => setDirty(false) },
+      { onSuccess: () => setPending(null) },
     );
   };
 
@@ -241,26 +277,17 @@ export function Pages() {
                   </span>
                 ) : null}
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPanelOpen((v) => !v);
-                    setSelectedRegion(undefined);
-                  }}
-                  className={
-                    "shrink-0 rounded px-1.5 py-0.5 text-2xs transition-colors " +
-                    (panelOpen
-                      ? "bg-raised text-foreground"
-                      : "text-faint-foreground hover:bg-accent hover:text-foreground")
-                  }
-                  title="区域列表（默认在页面上直接显示框）"
+                {/* 区域数只是状态展示：块本身默认画在页面上，不占右侧空间 */}
+                <span
+                  className="mono shrink-0 text-2xs text-faint-foreground"
+                  title="已标注的区域数（默认画在页面上）"
                 >
-                  区域 {shown.length}
-                </button>
+                  区域 {saved.length}
+                </span>
                 <button
                   type="button"
                   disabled={regionsQuery.isLoading}
-                  onClick={() => (annotating ? cancelAnnotate() : startAnnotate())}
+                  onClick={() => (annotating ? stopAnnotate() : startAnnotate())}
                   className={
                     "flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-2xs transition-colors " +
                     (annotating
@@ -325,12 +352,27 @@ export function Pages() {
                   <RegionOverlay
                     iframe={iframeRef}
                     scale={scale}
-                    regions={shown}
+                    regions={saved}
                     annotating={annotating}
-                    selectedId={selectedRegion}
                     onPick={handlePick}
-                    onSelect={setSelectedRegion}
                   />
+                  {pending ? (
+                    <RegionPopover
+                      box={pending.box}
+                      sel={pending.sel}
+                      kind={pending.kind}
+                      anchor={pending.anchor}
+                      bounds={{ w: vw * scale, h: vh * scale }}
+                      existing={pending.existing}
+                      saving={saveRegions.isPending}
+                      error={
+                        saveRegions.error ? (saveRegions.error as Error).message : null
+                      }
+                      onCancel={() => setPending(null)}
+                      onSave={commitRegion}
+                      onDelete={deleteRegion}
+                    />
+                  ) : null}
                 </div>
               </div>
 
@@ -363,9 +405,10 @@ export function Pages() {
               {annotating ? (
                 <div className="flex shrink-0 items-center gap-2 border-t border-primary/30 bg-primary/10 px-3 py-1 text-2xs text-primary">
                   <PencilRuler className="h-3 w-3" />
-                  标注中：hover 看红框，点击标注一块；按住 Shift 点击取外层容器。
+                  标注中：hover 看红框，点左键在点击处弹框填写 → 保存这一块 / 取消。
+                  按住 Shift 点击取外层容器。
                   <span className="flex-1" />
-                  {dirty ? "有未保存的改动" : "已与保存内容一致"}
+                  {pending ? "填写中…" : `${saved.length} 块已保存`}
                 </div>
               ) : null}
             </>
@@ -381,30 +424,6 @@ export function Pages() {
             </div>
           )}
         </div>
-
-        {selected && (panelOpen || annotating) ? (
-          <RegionPanel
-            regions={shown}
-            annotating={annotating}
-            dirty={dirty}
-            saving={saveRegions.isPending}
-            loading={regionsQuery.isLoading}
-            error={saveRegions.error ? (saveRegions.error as Error).message : null}
-            selectedId={selectedRegion}
-            onSelect={setSelectedRegion}
-            onRemove={(id) => {
-              setDraft((prev) => prev.filter((r) => r.id !== id));
-              setDirty(true);
-            }}
-            onSave={handleSave}
-            onCancel={cancelAnnotate}
-            onClear={() => {
-              setDraft([]);
-              setDirty(true);
-            }}
-            onStartAnnotate={startAnnotate}
-          />
-        ) : null}
       </div>
 
       <AddSnapshotDialog

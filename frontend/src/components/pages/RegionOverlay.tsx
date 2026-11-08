@@ -36,7 +36,7 @@ export function RegionOverlay({
   regions: ArchiveRegion[];
   annotating: boolean;
   selectedId?: string;
-  onPick?: (el: Element, opts: { up: boolean }) => void;
+  onPick?: (el: Element, opts: { up: boolean; point: { x: number; y: number } }) => void;
   onSelect?: (id: string) => void;
 }) {
   const [hover, setHover] = useState<HoverState | null>(null);
@@ -82,7 +82,12 @@ export function RegionOverlay({
     if (!el) return;
     e.preventDefault();
     e.stopPropagation();
-    onPick(el, { up: e.shiftKey });
+    // 弹框要出现在点击处，所以把点换算成"预览台坐标系"（已乘过 scale）
+    const host = e.currentTarget.getBoundingClientRect();
+    onPick(el, {
+      up: e.shiftKey,
+      point: { x: e.clientX - host.left, y: e.clientY - host.top },
+    });
   };
 
   return (
