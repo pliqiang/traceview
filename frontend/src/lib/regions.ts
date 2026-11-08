@@ -114,21 +114,21 @@ export function textOf(el: Element, limit = 60): string {
 }
 
 /**
- * 从命中的元素往上找"更像一块"的祖先。
+ * 上一层容器（`Shift+点击` 用）。
  *
- * 手动标注时人常常点在文字/图标上（`<span>群组空间</span>`），直接取它只会得到
- * 一个 60×16 的碎块。`Shift+点击`走这条：每一步要求面积至少翻倍，
- * 最终停在**第一块"明显更大"的容器**上，一次跳到位而不是让人连点十次。
+ * 只上**一层**，而且跳过"和当前一样大"的纯包装层。不做"跳到最近的明显更大的
+ * 祖先"—— 实测那会从左侧导航的内层直接跳到整页容器（`#drag-element` 2048×1031），
+ * 中间真正的导航容器（200×1031）被跳过，等于选不到。
  */
-export function biggerAncestor(el: Element, viewport: Viewport): Element {
-  const minArea = viewport.w * viewport.h * 0.02;
+export function parentRegion(el: Element): Element {
+  const area = (node: Element) => {
+    const r = node.getBoundingClientRect();
+    return r.width * r.height;
+  };
+  const self = area(el);
   let cur: Element | null = el.parentElement;
-  let prevArea = el.getBoundingClientRect().width * el.getBoundingClientRect().height;
-  while (cur && cur !== el.ownerDocument.body) {
-    const r = cur.getBoundingClientRect();
-    const area = r.width * r.height;
-    if (area >= minArea && area >= prevArea * 2) return cur;
-    prevArea = area;
+  while (cur && cur !== el.ownerDocument.body && cur !== el.ownerDocument.documentElement) {
+    if (area(cur) > self * 1.02) return cur;
     cur = cur.parentElement;
   }
   return el;

@@ -1,7 +1,7 @@
 import { useCallback, useState } from "react";
 
 import type { ArchiveRegion, RegionBox, RegionKind } from "@/lib/api/types";
-import { REGION_COLOR, REGION_LABEL } from "@/lib/regions";
+import { parentRegion, REGION_COLOR, REGION_LABEL } from "@/lib/regions";
 
 /**
  * 区域叠加层。
@@ -58,15 +58,20 @@ export function RegionOverlay({
   );
 
   const onMove = (e: React.MouseEvent) => {
-    const el = elementAt(e.clientX, e.clientY);
-    if (!el) {
+    const raw = elementAt(e.clientX, e.clientY);
+    if (!raw) {
       setHover(null);
       return;
     }
+    // Shift 时预览的是"上一层容器"：所见即所点，不会点完才发现跳过头
+    const el = e.shiftKey ? parentRegion(raw) : raw;
     const r = el.getBoundingClientRect();
     setHover({
       box: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
-      tag: el.tagName.toLowerCase() + (el.id ? `#${el.id}` : ""),
+      tag:
+        (e.shiftKey ? "↑ " : "") +
+        el.tagName.toLowerCase() +
+        (el.id ? `#${el.id}` : ""),
       text: (el as HTMLElement).innerText?.trim().slice(0, 40) ?? "",
     });
   };

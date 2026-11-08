@@ -24,7 +24,7 @@ import {
 import { api } from "@/lib/api/client";
 import type { ArchiveManifest, ArchiveRegion, PageHostNode, PagePatternNode } from "@/lib/api/types";
 import { num } from "@/lib/format";
-import { boxOf, biggerAncestor, regionKind, regionSignature, stableSelector } from "@/lib/regions";
+import { boxOf, parentRegion, regionKind, regionSignature, stableSelector } from "@/lib/regions";
 import { navigate, useRoute } from "@/lib/router";
 
 /**
@@ -64,6 +64,8 @@ export function Pages() {
   const [dirty, setDirty] = useState(false);
   const [selectedRegion, setSelectedRegion] = useState<string | undefined>(undefined);
   const [panelOpen, setPanelOpen] = useState(false);
+  /** "fit" = 整页缩进可见区；"1" = 1:1（标注用，靠外层滚动看局部）。 */
+  const [zoom, setZoom] = useState<"fit" | "1">("fit");
 
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -103,8 +105,11 @@ export function Pages() {
     return () => ro.disconnect();
   }, [selectedKey]);
 
-  const scale =
+  // ★ 标注要精确到元素：50% 下 2048 宽的页面根本点不准，所以给一个 1:1 开关，
+  //   此时靠外层滚动看局部（不做拖拽平移 —— 鼠标拖拽会和标注点选冲突）。
+  const fitScale =
     stage.w > 0 && stage.h > 0 ? Math.min((stage.w - 24) / vw, (stage.h - 24) / vh) : 0.5;
+  const scale = zoom === "1" ? 1 : fitScale;
 
   const saved = regionsQuery.data?.regions ?? [];
   const shown = annotating ? draft : saved;
@@ -128,7 +133,7 @@ export function Pages() {
   /** 点中页面上的一个元素 → 记成一块区域。 */
   const handlePick = useCallback(
     (el: Element, opts: { up: boolean }) => {
-      const target = opts.up ? biggerAncestor(el, { w: vw, h: vh }) : el;
+      const target = opts.up ? parentRegion(el) : el;
       const box = boxOf(target);
       if (box.w < 4 || box.h < 4) return;
       const sel = stableSelector(target);
@@ -292,7 +297,10 @@ export function Pages() {
 
               <div
                 ref={stageRef}
-                className="relative grid min-h-0 flex-1 place-items-center overflow-hidden p-3"
+                className={
+                  "relative min-h-0 flex-1 overflow-auto p-3 " +
+                  (zoom === "1" ? "" : "grid place-items-center overflow-hidden")
+                }
               >
                 <div
                   className="relative overflow-hidden bg-white shadow-lg ring-1 ring-border-strong/40"
@@ -338,6 +346,14 @@ export function Pages() {
                 <span>
                   {vw}×{vh} · {Math.round(scale * 100)}%
                 </span>
+                <button
+                  type="button"
+                  onClick={() => setZoom(zoom === "1" ? "fit" : "1")}
+                  className="shrink-0 rounded px-1 text-2xs text-faint-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  title={zoom === "1" ? "缩回整页" : "1:1 显示（标注时更点得准，可滚动）"}
+                >
+                  {zoom === "1" ? "适应" : "1:1"}
+                </button>
                 <span className="mono">{selected.manifest.archive_key}</span>
                 <span className="flex-1" />
                 <span>渲染器 {selected.manifest.render_version}</span>
