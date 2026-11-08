@@ -100,7 +100,9 @@ export function RegionOverlay({
       return;
     }
     // Shift 时预览的是"上一层容器"：所见即所点，不会点完才发现跳过头
-    setHover(describe(targetOfElement(e.shiftKey ? parentRegion(raw) : raw)));
+    const target = targetOfElement(e.shiftKey ? parentRegion(raw) : raw);
+    const state = describe(target);
+    setHover(e.shiftKey ? { ...state, tag: `↑ ${state.tag}` } : state);
   };
 
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
