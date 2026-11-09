@@ -146,18 +146,21 @@ settings / model 是共享叶子
 | `GET /api/resources/{trace_key}/{sha1}` | 从 raw zip 直读资源 |
 | `GET /api/snapshot-candidates` | 跨全部 trace 的可归档快照，按 trace → action 分组（选择弹框数据源；同 call 的多相位合成一条） |
 | `POST /api/traces/{id}/archives` | **把一屏快照完全物化**成独立副本（HTML + 引用到的资源 + 冻结视图）。定位与 `/html` 一致：`frame_id+seq` → `action_key+phase` → 主帧最后一个 after |
-| `GET /api/pages/tree` | 左栏 **URL 目录树**：按 `host → 归一化路径`（`/users/:id`）聚合归档。**节点由归档产生** |
+| `GET /api/pages/tree` | 左栏 **URL 目录树**：按 `host → 归一化路径`（`/users/:id`）聚合归档。**节点由归档产生**；节点带 `page_key` / `region_count` / `locator_count`，归档带 `box_count`（这份快照里有几何的块数） |
+| `POST /api/pages/migrate` | 把旧的归档级 `regions/1`+`locators/1` 搬到 URL 级。**`dry_run` 默认 true**；迁移前留 `.bak`，旧文件一个字节不改 |
+| `GET /api/pages/{pk}` | 一个 URL 的**四件事**：归一化路径（不含 host）、DOM 信息、切块、每块截图地址。`include_dom=none\|outline\|elements` |
+| `GET /api/pages/{pk}/regions` · `PUT` | 页面级切块。PUT 整体替换**块集合**，几何只 upsert 本次 `archive_key` 那份；返回 `removed_regions`/`orphaned_elements` |
+| `GET /api/pages/{pk}/regions/{rid}/elements` | 切块里的元素：**名称 + 范围**（刻意不含 selector） |
+| `POST /api/pages/{pk}/regions/{rid}/elements` | 采集元素进这块（按 selector 去重，只补事实，不删未见项） |
+| `PATCH` · `DELETE /api/pages/{pk}/elements/{lid}` | 改人填字段 / 删除一条元素标注 |
+| `GET /api/pages/{pk}/regions/{rid}/shot` | 切块**真实截图**（PNG）。服务端重渲染归档一屏后按框裁剪；ETag 由框哈希算 |
 | `GET /api/archives` | 归档扁平列表（扫 `archives/*/manifest.json`，**没有数据库表**） |
 | `GET /api/archives/{key}` | 归档元信息（manifest 原文） |
-| `DELETE /api/archives/{key}` | 删除归档目录。**不动**源 trace |
+| `DELETE /api/archives/{key}` | 删除归档目录。**不动**源 trace。级联：清掉页面对该归档的几何 |
 | `GET /api/archives/{key}/page.html` | 归档静态页（资源 URL 已改写为 `/api/archives/{key}/resources/…`，删源 trace 后仍可打开） |
 | `GET /api/archives/{key}/view` | 冻结视图，形状与 `/api/traces/{id}/view` **完全相同**（前端复用同一 `View` 类型） |
 | `GET /api/archives/{key}/resources/{sha1}` | 归档内资源字节（`immutable`） |
-| `GET /api/archives/{key}/regions` | 人工标注的区域；**没标注过返回空列表（200），不是 404** |
-| `PUT /api/archives/{key}/regions` | 保存区域。**整体替换**（少传的块 = 删掉），revision 自增，同时把 `region_count` 写回 manifest |
-| `GET /api/archives/{key}/locators` | 定位列表；没采集过返回空列表（200） |
-| `POST /api/archives/{key}/regions/{rid}/collect` | 采集区域里的元素为定位：按 selector 去重，只补事实，**不删本次没传的旧条目** |
-| `PATCH /api/archives/{key}/locators/{lid}` | 改一条定位的 name/desc/note/enabled（只改传上来的字段） |
+| ~~`/api/archives/{key}/regions`~~ 等 5 个 | **兼容端点（适配器）**：读写同一份**页面级**数据，回写旧版本号。前端那批改完即删 |
 | `POST /api/traces/{id}/reparse` | **用当前解析器重新解析**（`trace_id` 不变）。导入是按 sha256 幂等的，重复上传不重解析 —— 这是解析层改进作用于存量 trace 的唯一入口 |
 | `POST /api/traces/import-path` | 按**服务器本地路径**导入（CI 产物已在盘上）。需配 `TRACEVIEW_IMPORT_ROOT` 白名单 |
 | `POST /api/traces/import-url` | 按**URL 下载**导入（Jenkins artifacts 等），只支持 http/https |
@@ -165,7 +168,7 @@ settings / model 是共享叶子
 | `GET /api/extension/zip` | 下载**预配置**扩展包（`DEFAULT_SERVER` 已改写成请求地址）。`?server=` 可覆盖 |
 | `GET /api/mcp/config` | 档位 × 工具矩阵 + 鉴权状态 + 默认身份（配置页数据源） |
 | `POST /api/mcp/default-token` · `.../rotate` | 确保 / 换发默认身份 token |
-| `GET /mcp/ai` · `POST /mcp/ai` | **HTTP 工具面**（7 个工具，无鉴权，本机调试用） |
+| `GET /mcp/ai` · `POST /mcp/ai` | **HTTP 工具面**（12 个工具，无鉴权，本机调试用） |
 | `GET /mcp` · `POST /mcp` | **真 MCP 协议**（Streamable HTTP + OAuth），给 AI 客户端接 |
 
 ### DOM 页面归档（完全物化 + URL 目录树）
@@ -177,11 +180,20 @@ settings / model 是共享叶子
 traceview_data/archives/{archive_key}/      # archive_key = sha256(trace_key|frame_id|seq)[:16]
 ├── page.html       资源 URL 已改写为 /api/archives/{key}/resources/{sha1}
 ├── view.json.gz    冻结视图（与 /view 同形）
-├── manifest.json   页面身份(host/path_pattern) + 来源指针 + 计数 + render_version
-├── regions.json    人工标注的区域块（可变元数据；没标注时不存在）
-├── locators.json   从区域里采集的定位（可变元数据；没采集时不存在）
+├── manifest.json   页面身份(host/path_pattern/page_key) + 来源指针 + 计数 + render_version
+├── shots/{rid}-{hash8}.png  切块截图缓存（内容寻址；删归档时随目录消失）
+├── regions.json    ← 旧版（regions/1），**只读**，等迁移；新代码不再写
+├── locators.json   ← 旧版（locators/1），**只读**，等迁移
 └── resources/{sha1}  只含这一屏**引用到**的资源
+
+traceview_data/pages/{page_key}/            # page_key = "p"+sha1(host|path_pattern)[:15]
+├── page.json      页面身份（host 仅供分组，**不出现在任何响应**）+ 计数
+├── regions.json   regions/2：块只存一份，几何按归档分记 boxes[archive_key]
+└── locators.json  locators/2：元素标注（selector/name/desc + observed_in）
 ```
+
+★ **块属于 URL，几何属于快照**：`boxes[archive_key]` 缺席 = 「这块在这一屏没标注过」，
+是一个能被表达的状态，不补框。详见 [`docs/mcp-pages.md`](docs/mcp-pages.md)。
 
 **区域（P2）**：一块区域 = 一个 DOM 元素（或**多个同级元素）的外接矩形 +
 跨快照稳定的 `signature`（不含坐标）。几何只有浏览器算得出来，所以切分在前端
@@ -337,8 +349,8 @@ curl -OJ http://<你的地址>:9411/api/extension/zip   # 文件名 trace-record
 
 | 档位 | scope | 工具数 | 内容 |
 |---|---|---:|---|
-| 只读 · 最精简 | `trace:read` | 2 | `list_steps` `get_view` —— 只解决「哪一步、点哪个」 |
-| 全部工具 | `trace:full` | 7 | 加上前后差异、日志、截图、接口清单/正文、上传 |
+| 只读 · 最精简 | `trace:read` | 5 | `list_steps` `get_view` `list_pages` `get_page` `get_region_elements` —— 只解决「哪一步、哪个页面、哪块、里面有什么」 |
+| 全部工具 | `trace:full` | 12 | 加上前后差异、日志、截图、接口清单/正文、上传、**写标注** |
 
 三个设计决定：
 
@@ -435,7 +447,8 @@ DELETE /api/mcp/stats                               → 清空
 
 **`error` 不等于"工具不可用"**。台账把失败调用也如实记下来（越档拒绝、参数写错、
 trace 不存在、未知工具），因为这本身就是要看的现象。页面在失败分类下写明：
-这些都是调用方的问题。用合法参数实测，7 个工具全部可调。
+这些都是调用方的问题。用合法参数实测，12 个工具全部可调（其中 5 个是
+URL 级页面工具，见 [`docs/mcp-pages.md`](docs/mcp-pages.md)）。
 
 
 **截图的一个硬约束**：走的是 trace 里 Playwright 自己录的 `screencast-frame`，

@@ -21,6 +21,7 @@ from traceview.api import (
     routes_import,
     routes_mcp,
     routes_mcp_config,
+    routes_pages,
     routes_read,
 )
 from traceview.api.mcp import oauth as mcp_oauth
@@ -96,6 +97,12 @@ def create_app() -> FastAPI:
     app.include_router(routes_read.router)
     app.include_router(routes_read.resource_router)
     app.include_router(routes_archives.router)
+    # ★ pages 必须在 archives 之后注册：archives 里有 ``/api/pages/tree``
+    #   （旧的 URL 目录树端点），pages 里也有同路径的新实现。先注册的那个
+    #   生效 —— 而这里两者其实是同一个函数（routes_archives 直接调
+    #   services_materialize.page_tree()），所以顺序不改变行为，但保持
+    #   "archives 先、pages 后"能让前者作为兜底存在。
+    app.include_router(routes_pages.router)
     app.include_router(routes_extension.router)
     app.include_router(routes_mcp.router)
     app.include_router(routes_mcp_config.router)

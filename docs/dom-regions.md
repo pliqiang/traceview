@@ -144,12 +144,23 @@ signature = sel|kind|g<N>:<fnv1a(排序后的成员 selector)>
 
 ## 5. 数据模型
 
+> ★ **本章已过时于「存在哪」这一点**：区域与定位已经从归档搬到 **URL 级**
+> （`pages/{page_key}/`），块只存一份、几何按归档分记。存档位置、合并语义、
+> 迁移与截图见 [`mcp-pages.md`](mcp-pages.md)。下面保留的是**块本身长什么样**
+> （字段含义仍然准确），只是 `boxes` 现在按归档分记、`regions_version` 是 `/2`。
+
 ```
 archives/{key}/
 ├── page.html
 ├── view.json.gz
-├── regions.json      ← 区域框 + 锚点 + 身份（几 KB）
+├── shots/{rid}-{hash8}.png   ← 切块截图缓存
+├── regions.json              ← 旧版（regions/1），只读待迁移
 └── resources/
+
+pages/{page_key}/
+├── page.json                 ← 页面身份 + 计数
+├── regions.json              ← regions/2（块 + boxes{}）
+└── locators.json             ← locators/2（元素标注）
 ```
 
 ```json
@@ -549,6 +560,43 @@ E2E 就是这么断言的（找离元素最近的徽章，比较滚动前后的 
 预览导航走（`page.frames[1]` 换成另一个文档，之前那条 selector 在文档里再也
 找不到，描框全空 —— 看起来像"描框坏了"，实际是预览被导航掉了）。
 拦导航和"是否接管页面交互"是两件事：展示态拦导航，但页面自己的 click 照常收到。
+
+### 6.5.8 退出切块视图必须擦掉描框（`clearLocatorMarks`）
+
+**踩过的坑**：在切块视图开了「描框」，点「整页」返回，那 29 个定位框和编号
+**仍然盖在页面上**，和区域外框叠成一片 —— 看起来像"区域框坏了"。
+
+根因是两种框的存放位置不一样：
+
+| | 存放位置 | 谁负责移除 |
+|---|---|---|
+| **区域外框** | 父窗口的 React DOM（`data-tvr-region`） | React 卸载即消失 |
+| **定位描框** | **注入 iframe 文档**的属性和节点 | 没有人 —— 必须显式擦 |
+
+`LocatorOutline` 是个"纯副作用组件"（返回 `null`），它把框写进 iframe 文档。
+React 把它从树上摘掉，只是"没人再管那些框了"，`data-tv-loc` 和编号徽章会一直
+留着。`markLocators` 内部虽然先 `clearMarks`，但那只在**下一次描框**时发生，
+而退出切块视图不会触发任何一次描框。
+
+所以加了 `clearLocatorMarks(doc)`，在组件**卸载**时调：
+
+```tsx
+// 依赖数组是 []，只有真卸载才跑
+useEffect(() => {
+  const frame = iframe.current;
+  return () => {
+    clearLocatorMarks(frame ? iframeDocument(frame) : null);
+    cbRef.current?.({ marked: 0, missing: [] });  // 面板上的回执也要清
+  };
+}, []);
+```
+
+★ **清理不能放进 `[iframe, sig]` 那个 effect 的 return**：`sig` 一变（换选中项、
+开关描框）也会走清理，紧接着下一轮 effect 立刻重新描框 —— 中间顺手回报一个
+`{marked: 0}` 会和"新一轮已经标好了"抢着写，面板上"已描框 N 条"会闪一下变 0。
+
+反向验证：撤掉这行清理，`e2e_cleanup.py` 立刻从 8/8 掉到 6/8
+（`loc: 29, num: 29` 全部残留在整页视图里）—— 与用户截图的现象完全一致。
 
 ### 6.6 两个视图都不盖遮挡层
 

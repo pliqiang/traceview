@@ -18,6 +18,7 @@ def ensure_root() -> Path:
     r = root()
     (r / "raw").mkdir(parents=True, exist_ok=True)
     (r / "traces").mkdir(parents=True, exist_ok=True)
+    (r / "pages").mkdir(parents=True, exist_ok=True)
     return r
 
 
@@ -104,18 +105,63 @@ def archive_manifest(archive_key: str) -> Path:
     return archive_dir(archive_key) / "manifest.json"
 
 
-def archive_regions(archive_key: str) -> Path:
-    """人工标注的区域（可变元数据；与 page.html 同目录，删归档一起走）。"""
+def archive_legacy_regions(archive_key: str) -> Path:
+    """**旧版**归档级区域（``regions/1``）：只读，等迁移。
+
+    ★ 名字带 ``legacy`` 是刻意的：新代码不该再写这个文件。区域已经改成
+    URL 级（见 :func:`page_regions`），这里留着只是为了迁移与回滚。
+    """
     return archive_dir(archive_key) / "regions.json"
 
 
-def archive_locators(archive_key: str) -> Path:
-    """从区域里采集到的定位（元素标识的地基）。
-
-    与 ``regions.json`` 同目录、同生命周期：它们都是"归档之后的编辑"，
-    删归档就该一起消失；而物化产物（page.html / view）是不可变的另一回事。
-    """
+def archive_legacy_locators(archive_key: str) -> Path:
+    """**旧版**归档级定位（``locators/1``）：只读，等迁移。"""
     return archive_dir(archive_key) / "locators.json"
+
+
+def archive_shots_dir(archive_key: str) -> Path:
+    """切块截图的磁盘缓存。
+
+    放在 ``archives/{key}/`` 之下而不是 ``pages/`` 之下，因为它**依赖归档的
+    像素**：同一个块在不同归档里的截图不同，而且归档一删截图就该跟着消失。
+    历史版本清不掉也就是几 KB，比一个跨目录的清扫器便宜得多。
+    """
+    return archive_dir(archive_key) / "shots"
+
+
+def archive_shot(archive_key: str, filename: str) -> Path:
+    return archive_shots_dir(archive_key) / filename
+
+
+# ---------------------------------------------------------------------------
+# URL 级页面（区域与元素标注挂在这里，不挂归档）
+# ---------------------------------------------------------------------------
+
+
+def pages_root() -> Path:
+    return root() / "pages"
+
+
+def page_dir(page_key: str) -> Path:
+    return pages_root() / page_key
+
+
+def page_meta(page_key: str) -> Path:
+    """页面身份（host + 归一化路径）+ 计数。
+
+    ★ host **存在这里**但**不出现在任何响应里**：分组需要它，展示不需要。
+    """
+    return page_dir(page_key) / "page.json"
+
+
+def page_regions(page_key: str) -> Path:
+    """URL 级区域：块只存一份，几何按归档分记（``regions/2``）。"""
+    return page_dir(page_key) / "regions.json"
+
+
+def page_locators(page_key: str) -> Path:
+    """URL 级元素标注（``locators/2``）。"""
+    return page_dir(page_key) / "locators.json"
 
 
 def archive_resources_dir(archive_key: str) -> Path:

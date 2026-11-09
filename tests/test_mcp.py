@@ -217,13 +217,17 @@ def test_manifest_lists_tools_with_schema():
     assert names == [
         "list_steps", "get_view", "get_step_context", "get_screenshot",
         "list_network_requests", "get_network_request", "trace_upload",
+        "list_pages", "get_page", "get_region_elements",
+        "annotate_element", "get_region_screenshot",
     ]
     for tool in d["tools"]:
         schema = tool["inputSchema"]
         assert schema["type"] == "object"
-        # 例外：trace_upload 的参数是 url/path 二选一，没有"必填"项
-        # （"至少给一个"这种约束 JSON Schema 表达不了，由实现里报 422）。
-        if tool["name"] != "trace_upload":
+        # 例外：这两类工具**本来就没有必填参数**，不是漏写。
+        #  - trace_upload：url / path 二选一，JSON Schema 表达不了"至少给一个"，
+        #    由实现里报 422；
+        #  - list_pages：纯目录入口，"一个参数都不给"就是"列全部"。
+        if tool["name"] not in ("trace_upload", "list_pages"):
             assert schema["required"], f"{tool['name']} 必须声明必填参数"
             for arg in schema["required"]:
                 assert arg in schema["properties"]

@@ -1,0 +1,319 @@
+"""MCP 页面侧五个工具：调用形状、写入落点、图片桥。
+
+★ 图片桥那两条最要紧：``inline=true`` 的返回必须是**真正的 MCP 图片内容**
+  （不是 JSON 里一段 base64），否则多模态模型读到的是一串字母。这条判断
+  只有解码后是 PNG 才算通过。
+"""
+from __future__ import annotations
+
+import base64
+import json
+
+import pytest
+
+from traceview.api import routes_mcp, services_pages
+from traceview.store import layout
+
+
+@pytest.fixture()
+def client(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRACE_DATA_ROOT", str(tmp_path / "data"))
+    monkeypatch.setenv("TRACEVIEW_MCP_URL", "http://127.0.0.1:9411")
+    monkeypatch.delenv("TRACEVIEW_IMPORT_ROOT", raising=False)
+
+    from traceview.settings import reset_settings
+    from traceview.store import db
+
+    reset_settings()
+    db.close()
+
+    from starlette.testclient import TestClient
+
+    from traceview.app import create_app
+
+    try:
+        with TestClient(create_app()) as c:
+            yield c
+    finally:
+        db.close()
+        reset_settings()
+
+
+HOST = "console.example.com"
+PATTERN = "/v/list/:id"
+PAGE_KEY = services_pages.page_key_for(HOST, PATTERN)
+
+
+@pytest.fixture()
+def page(client):
+    import gzip
+
+    archive_key = "aaaa1111aaaa1111"
+    layout.archive_dir(archive_key).mkdir(parents=True, exist_ok=True)
+    layout.archive_manifest(archive_key).write_text(
+        json.dumps(
+            {
+                "archive_key": archive_key,
+                "label": "a",
+                "host": HOST,
+                "path_pattern": PATTERN,
+                "created_at": "2026-01-01T00:00:00Z",
+                "viewport_w": 1000,
+                "viewport_h": 800,
+                "resource_count": 0,
+                "missing_resource_count": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    layout.archive_html(archive_key).write_text(
+        "<!doctype html><html><body><div id='left'>L</div>"
+        "<div id='list'>M</div></body></html>",
+        encoding="utf-8",
+    )
+    with gzip.open(layout.archive_view_json(archive_key), "wt", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "viewport": {"w": 1000, "h": 800},
+                    "total_elements": 2,
+                    "elements": [
+                        {"i": 0, "tag": "div", "depth": 1, "sel": "#left", "text": ""},
+                        {"i": 1, "tag": "div", "depth": 1, "sel": "#list", "text": ""},
+                    ],
+                }
+            )
+        )
+    services_pages.ensure_meta(PAGE_KEY, HOST, PATTERN)
+    client.put(
+        f"/api/pages/{PAGE_KEY}/regions",
+        json={
+            "archive_key": archive_key,
+            "viewport": {"w": 1000, "h": 800},
+            "regions": [
+                {"id": "r-left", "name": "左侧导航栏", "kind": "left_rail", "sel": "#left",
+                 "box": {"x": 0, "y": 0, "w": 200, "h": 800}},
+            ],
+        },
+    )
+    services_pages.refresh_counts(PAGE_KEY)
+    return archive_key
+
+
+def _call(tool: str, arguments: dict) -> dict:
+    r = routes_mcp.call_tool(routes_mcp.ToolCall(tool=tool, arguments=arguments))
+    return r["result"]
+
+
+# ---------------------------------------------------------------------------
+# list_pages / get_page
+# ---------------------------------------------------------------------------
+
+
+def test_list_pages_returns_url_without_host(client, page):
+    out = _call("list_pages", {})
+    assert out["total"] == 1
+    item = out["pages"][0]
+    assert item["url"] == PATTERN
+    assert item["page_key"] == PAGE_KEY
+    assert item["archive_count"] == 1
+    assert item["region_count"] == 1
+    assert "example.com" not in json.dumps(out)
+
+
+def test_list_pages_q_filters(client, page):
+    assert _call("list_pages", {"q": "/v/list"})["total"] == 1
+    assert _call("list_pages", {"q": "/nothing"})["total"] == 0
+
+
+def test_get_page_gives_four_things(client, page):
+    out = _call("get_page", {"page_key": PAGE_KEY})
+    assert out["url"] == PATTERN
+    assert out["archive_key"] == page
+    assert out["dom"]["source"] == "frozen_view"
+    assert out["dom"]["total_elements"] == 2
+    region = out["regions"][0]
+    assert region["box"] == {"x": 0, "y": 0, "w": 200, "h": 800}
+    assert region["shot"].startswith(f"/api/pages/{PAGE_KEY}/regions/r-left/shot")
+    assert "example.com" not in json.dumps(out)
+
+
+def test_get_page_include_dom_elements_is_lite(client, page):
+    out = _call("get_page", {"page_key": PAGE_KEY, "include_dom": "elements"})
+    first = out["dom"]["elements"][0]
+    assert set(first) == {"i", "tag", "depth", "sel"}
+    assert "attrs" not in first
+
+
+def test_get_page_unknown_page_is_readable_error(client):
+    from traceview.model import NotFound
+
+    with pytest.raises(NotFound):
+        _call("get_page", {"page_key": "pdeadbeefdeadbee"})
+
+
+# ---------------------------------------------------------------------------
+# get_region_elements
+# ---------------------------------------------------------------------------
+
+
+def test_region_elements_never_expose_selector(client, page):
+    _call(
+        "annotate_element",
+        {"action": "add", "page_key": PAGE_KEY, "region_id": "r-left",
+         "selector": "#left a", "tag": "a", "text": "首页",
+         "archive_key": page},
+    )
+    out = _call(
+        "get_region_elements",
+        {"page_key": PAGE_KEY, "region_id": "r-left", "archive_key": page},
+    )
+    assert out["region"]["name"] == "左侧导航栏"
+    assert out["total"] == 1
+    assert out["unnamed"] == 1
+    # 断言的是**字段**，不是整段文本：提示文案里提到 selector 是正常的
+    assert all("selector" not in element for element in out["elements"])
+    assert "selector" not in out["region"]
+    assert "selector" not in out.get("members", [{}])[0] if out.get("members") else True
+
+
+# ---------------------------------------------------------------------------
+# annotate_element
+# ---------------------------------------------------------------------------
+
+
+def test_annotate_add_update_delete_roundtrip(client, page):
+    added = _call(
+        "annotate_element",
+        {"action": "add", "page_key": PAGE_KEY, "region_id": "r-left",
+         "selector": "#left a", "tag": "a", "text": "首页", "archive_key": page},
+    )
+    assert added["added"] == 1
+    assert added["written_to"] == {"page_key": PAGE_KEY, "region_id": "r-left"}
+
+    elements = _call(
+        "get_region_elements", {"page_key": PAGE_KEY, "region_id": "r-left"}
+    )
+    element_id = elements["elements"][0]["id"]
+
+    updated = _call(
+        "annotate_element",
+        {"action": "update", "page_key": PAGE_KEY, "element_id": element_id,
+         "name": "首页入口", "note": "MCP 标注"},
+    )
+    assert updated["element"]["name"] == "首页入口"
+    assert updated["element"]["note"] == "MCP 标注"
+
+    deleted = _call(
+        "annotate_element",
+        {"action": "delete", "page_key": PAGE_KEY, "element_id": element_id},
+    )
+    assert deleted["deleted"] == element_id
+    left = _call("get_region_elements", {"page_key": PAGE_KEY, "region_id": "r-left"})
+    assert left["total"] == 0
+
+
+def test_annotate_add_requires_region_and_selector(client, page):
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as exc:
+        _call("annotate_element", {"action": "add", "page_key": PAGE_KEY})
+    assert exc.value.status_code == 422
+    assert exc.value.detail["argument"] == "region_id"
+
+
+def test_annotate_writes_actor_mcp(client, page):
+    _call(
+        "annotate_element",
+        {"action": "add", "page_key": PAGE_KEY, "region_id": "r-left",
+         "selector": "#left a"},
+    )
+    from traceview.api import services_locators
+
+    loc = services_locators.read_locators(PAGE_KEY)["locators"][0]
+    assert loc["actor"] == "mcp"
+
+
+def test_annotate_does_not_create_pages(client):
+    """AI 不该顺手造出空页面：页面必须已存在。"""
+    from traceview.model import NotFound
+
+    with pytest.raises(NotFound):
+        _call(
+            "annotate_element",
+            {"action": "add", "page_key": "pnewnewnewnewnew0", "region_id": "r1",
+             "selector": "#x"},
+        )
+
+
+# ---------------------------------------------------------------------------
+# get_region_screenshot
+# ---------------------------------------------------------------------------
+
+
+def test_screenshot_reports_missing_box_honestly(client, page):
+    out = _call(
+        "get_region_screenshot",
+        {"page_key": PAGE_KEY, "region_id": "r-left", "archive_key": "zzzz9999zzzz9999"},
+    )
+    assert out["found"] is False
+    assert out["reason"] == "not_annotated_in_archive"
+    assert out["annotated_in"] == [page]
+
+
+def test_screenshot_inline_produces_real_image_content(client, page):
+    """★ inline=true 必须产出真正的 MCP 图片块（解码后是 PNG）。"""
+    from mcp.server.mcpserver.utilities.func_metadata import _convert_to_content
+    from mcp_types import ImageContent, TextContent
+
+    fn = None
+    for spec in routes_mcp._SPECS:
+        if spec["name"] == "get_region_screenshot":
+            fn = spec["fn"]
+    assert fn is not None
+
+    raw = fn({"page_key": PAGE_KEY, "region_id": "r-left", "inline": True})
+    if raw.get("found") is False:
+        pytest.skip(f"渲染器不可用：{raw.get('reason')}")
+
+    assert raw["image"]["mime"] == "image/png"
+    assert base64.b64decode(raw["image"]["data"])[:8] == b"\x89PNG\r\n\x1a\n"
+
+    # 走一遍真正的桥（与 SDK 注册的工具函数同一个函数）
+    from traceview.api.mcp import server as mcp_server
+
+    bridged = mcp_server._make_tool_fn({"name": "get_region_screenshot", "fn": fn,
+                                        "description": "x", "title": "x",
+                                        "inputSchema": routes_mcp._SCHEMA_REGION_SHOT})
+    blocks = _convert_to_content(bridged(page_key=PAGE_KEY, region_id="r-left", inline=True))
+
+    kinds = [type(b).__name__ for b in blocks]
+    assert kinds == ["TextContent", "ImageContent"], kinds
+    image = blocks[1]
+    assert isinstance(image, ImageContent)
+    assert image.mime_type == "image/png"
+    assert base64.b64decode(image.data)[:8] == b"\x89PNG\r\n\x1a\n"
+
+    # 文本块里**不该**再有 base64（重复计费且模型读不懂）
+    text = blocks[0]
+    assert isinstance(text, TextContent)
+    payload = json.loads(text.text)
+    assert "image" not in payload
+    assert payload["image_bytes"] > 0
+    assert payload["shot_version"]
+
+
+def test_screenshot_without_inline_has_absolute_url_only(client, page):
+    out = _call(
+        "get_region_screenshot",
+        {"page_key": PAGE_KEY, "region_id": "r-left", "archive_key": page},
+    )
+    if out.get("found") is False:
+        pytest.skip(f"渲染器不可用：{out.get('reason')}")
+    assert "image" not in out
+    assert out["url"].startswith("http"), "MCP 侧给的必须是绝对地址"
+    assert out["url"].endswith(f"archive_key={page}")
+    # 绝对地址只是**配置值的投影**，同时给相对路径，让调用方能自己重建
+    assert out["url_path"].startswith(f"/api/pages/{PAGE_KEY}/regions/r-left/shot")
+    assert out["url"].endswith(out["url_path"])
+    assert out["width"] == 200 and out["height"] == 800

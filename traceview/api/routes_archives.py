@@ -23,7 +23,12 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from starlette.status import HTTP_304_NOT_MODIFIED
 
-from traceview.api import services_locators, services_materialize, services_regions
+from traceview.api import (
+    services_locators,
+    services_materialize,
+    services_pages,
+    services_regions,
+)
 from traceview.api.routes_read import resource_media
 from traceview.model import NotFound
 from traceview.store import layout
@@ -165,18 +170,88 @@ class RegionsBody(BaseModel):
     regions: list[RegionBody] = Field(default_factory=list, max_length=64)
 
 
+def _page_key_of(archive_key: str) -> str:
+    """归档 → 它所属页面的 key（区域与标注现在挂在页面上）。"""
+    return services_pages.archive_page_key(services_materialize.read_manifest(archive_key))
+
+
+def _regions_as_archive_view(page_key: str, archive_key: str) -> dict:
+    """页面级块 → 旧版 ``regions/1`` 形状。
+
+    用 ``services_pages.regions_view()`` 的投影，因为它已经处理了
+    "成员框按快照补"和"这块在本次快照没标注过"。
+
+    ★ 这一层是**适配器**，不是第二份事实：数据只在
+      ``pages/{pk}/regions.json`` 里，这里每次读都现投影。存在理由只有一个 ——
+      前端还在用旧契约，而现在就删端点会立刻把界面打坏。等前端那批改完，
+      这整段连同 5 个端点一起删。
+    """
+    data = services_regions.read_regions(page_key)
+    view = services_pages.regions_view(page_key, archive_key)
+    # 没有几何时视口回落到 manifest：前端标注要靠它对齐坐标，
+    # 给 {0,0} 会让"还没标注过"的归档算出全零的框。
+    manifest = services_materialize.read_manifest(archive_key)
+    viewport = {
+        "w": int(manifest.get("viewport_w") or 0),
+        "h": int(manifest.get("viewport_h") or 0),
+    }
+
+    regions: list[dict] = []
+    for region in view:
+        if region.get("box") is None:
+            # 旧契约没有"这块在这份快照没标注过"的表达，只能不列出。
+            # 这是适配层的固有损失：页面上"块数比实际少"就是它导致的。
+            continue
+        viewport = region.get("viewport") or viewport
+        item = {
+            "id": region["id"],
+            "name": region["name"],
+            "kind": region["kind"],
+            "signature": region["signature"],
+            "sel": region["sel"],
+            "box": region["box"],
+        }
+        if region.get("members"):
+            item["members"] = region["members"]
+        regions.append(item)
+
+    return {
+        **data,
+        # ★ 版本号回写成 **旧值**：这是一条旧契约的端点，调用方会拿它判断
+        #   "读到的数据是不是我认识的那一版"。把 /2 报给一个只会解析 /1 的
+        #   客户端，等于让它按 /1 的规则读 /2 的数据 —— 那才是真的错。
+        "regions_version": services_regions.LEGACY_VERSION,
+        "archive_key": archive_key,
+        "viewport": {
+            "w": int(viewport.get("w") or 0),
+            "h": int(viewport.get("h") or 0),
+        },
+        "regions": regions,
+    }
+
+
 @router.get("/archives/{archive_key}/regions")
 def get_archive_regions(archive_key: str):
-    """归档的区域。没标注过返回空列表（200），不是 404。"""
+    """**兼容端点**：归档视角的块（页面级数据的投影）。"""
     _safe(archive_key, "归档")
-    return services_regions.read_regions(archive_key)
+    return _regions_as_archive_view(_page_key_of(archive_key), archive_key)
 
 
 @router.put("/archives/{archive_key}/regions")
 def put_archive_regions(archive_key: str, body: RegionsBody):
-    """整体替换区域并落盘（revision 自增，manifest 同步 region_count）。"""
+    """**兼容端点**：按旧契约保存 → 写进页面级存储。
+
+    ``archive_key`` 从这个端点自身取，所以旧前端不需要多传一个字段。
+    """
     _safe(archive_key, "归档")
-    return services_regions.save_regions(archive_key, body.model_dump())
+    page_key = _page_key_of(archive_key)
+    payload = body.model_dump()
+    payload["archive_key"] = archive_key
+    saved = services_regions.save_regions(page_key, payload)
+    return _regions_as_archive_view(page_key, archive_key) | {
+        "removed_regions": saved.get("removed_regions") or [],
+        "removed_elements": saved.get("removed_elements") or 0,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -217,31 +292,43 @@ class LocatorPatchBody(BaseModel):
 
 @router.get("/archives/{archive_key}/locators")
 def get_archive_locators(archive_key: str):
-    """归档的定位列表。没采集过返回空列表（200），不是 404。"""
+    """**兼容端点**：归档视角的标注（页面级数据的投影）。"""
     _safe(archive_key, "归档")
-    return services_locators.read_locators(archive_key)
+    page_key = _page_key_of(archive_key)
+    data = services_locators.read_locators(page_key)
+    return {
+        **data,
+        # 旧契约的版本号（同 regions 的理由：别让只认 /1 的调用方按 /1 读 /2）
+        "locators_version": services_locators.LEGACY_VERSION,
+        "archive_key": archive_key,
+    }
 
 
 @router.post("/archives/{archive_key}/regions/{region_id}/collect")
 def post_collect_locators(archive_key: str, region_id: str, body: CollectBody):
-    """把一批元素采集进这块区域（按 selector 去重，不动人填字段）。"""
+    """**兼容端点**：把一批元素采集进这块区域（按 selector 去重）。"""
     _safe(archive_key, "归档")
     _safe(region_id, "区域")
-    return services_locators.collect(archive_key, region_id, body.model_dump())
+    page_key = _page_key_of(archive_key)
+    return services_locators.collect(
+        page_key, region_id, body.model_dump(), archive_key=archive_key, actor="human"
+    )
 
 
 @router.patch("/archives/{archive_key}/locators/{locator_id}")
 def patch_archive_locator(archive_key: str, locator_id: str, body: LocatorPatchBody):
     _safe(archive_key, "归档")
     _safe(locator_id, "定位")
-    return services_locators.update_locator(archive_key, locator_id, body.model_dump(exclude_unset=True))
+    page_key = _page_key_of(archive_key)
+    return services_locators.update_locator(page_key, locator_id, body.model_dump(exclude_unset=True))
 
 
 @router.delete("/archives/{archive_key}/locators/{locator_id}")
 def delete_archive_locator(archive_key: str, locator_id: str):
     _safe(archive_key, "归档")
     _safe(locator_id, "定位")
-    return services_locators.delete_locator(archive_key, locator_id)
+    page_key = _page_key_of(archive_key)
+    return services_locators.delete_locator(page_key, locator_id)
 
 
 @router.delete("/archives/{archive_key}")

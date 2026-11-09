@@ -1,39 +1,41 @@
-"""归档的「定位」：从区域里采集到的元素标识。
+"""URL 级元素标注（``pages/{page_key}/locators.json``，``locators/2``）。
 
-定位是什么
-==========
-一条定位 = **一个元素怎么被找到** + **它属于哪块区域** + **人的命名/描述**。
-它是后续"跨快照对比同一块"的最小可比单位（区域是容器，定位是容器里的东西）。
+一条标注 = **一个元素怎么被找到** + **它属于哪块区域** + **人的命名/描述**。
+它是后续"跨快照对比同一块"的最小可比单位（区域是容器，标注是容器里的东西）。
 
-为什么不落元素清单、只落定位
-============================
-区域里的元素（几百个）随内容变，落盘就是几百 KB 且立刻过期；而**人挑出来的
-那几条**定位是判断依据，必须稳定。所以：
+为什么跟着区域一起搬到 URL 级
+=============================
 
+标注的归属是块，块现在属于 URL —— 标注留在归档里就会出现"块在 URL 级、
+标注在某次快照里"的错位：同一 URL 的另一份快照打开后看不到任何标注，
+而那正是"这块有哪些元素"这个问题的答案。
+
+几何仍然只有浏览器算得出来，所以：
+- ``selector`` 是**页面内**去重键（选择器描述文档结构，跨快照是同一个元素）；
+- ``local_box`` / ``page_box`` 只对 ``observed_in`` 那份快照有效。
+
+★ ``observed_in`` 不是装饰：它让"这个框来自哪一屏"可回答。别的快照里
+这个元素位置未知，接口必须说"未知"，而不是把旧坐标当成当前事实。
+
+采集语义（不变）
+================
+
+``POST /regions/{rid}/elements`` 采集一块区域里的元素。前端算好 selector / tag /
+text / 局部坐标后提交，后端负责**去重 + 落盘**：
+
+- 去重键 = ``selector``
+- 同一 selector 已属于别的块 → 更新它的 ``region_id``（元素会换块）
+- 人的命名/描述/是否启用**不被采集覆盖**（采集只补事实）
+
+契约
+====
 ```
-regions.json   区域（框 + 锚点 + 签名）       -- 人画的
-locators.json  定位（selector + 归属 + 描述）  -- 人挑的/收集的
+GET    /api/pages/{pk}/regions/{rid}/elements   永远 200；没采集过返回空
+POST   /api/pages/{pk}/regions/{rid}/elements   追加/更新一批（不删除未见项）
+PATCH  /api/pages/{pk}/elements/{lid}           改 name/desc/note/enabled
+DELETE /api/pages/{pk}/elements/{lid}
 ```
-
-几何全部实时算（只有浏览器算得出来），这里**只存字符串**。
-
-采集语义
-========
-``POST /regions/{rid}/collect`` 采集一块区域里的元素。前端把元素（selector /
-tag / text / box）算好后提交，后端负责**去重 + 排序 + 落盘**：
-
-- 去重键 = `selector`（同一元素在同一块里只留一条）
-- 同一 selector 已存在于别的区域 → 更新它的 `region_id`（元素会换块）
-- 人的命名/描述/是否启用**不被采集覆盖**（采集只补 selector 事实）
-
-★ 契约
-```
-GET    /api/archives/{key}/locators              永远 200；没采集过返回空
-POST   /api/archives/{key}/regions/{rid}/collect 追加/更新一批（不删除未见项）
-PATCH  /api/archives/{key}/locators/{lid}        改 name/desc/note/enabled
-DELETE /api/archives/{key}/locators/{lid}
-```
-没有"整体替换"的保存端点：定位是逐条编辑的，误删一条不该由"这次没传"推出来。
+没有"整体替换"的保存端点：标注是逐条编辑的，误删一条不该由"这次没传"推出来。
 """
 from __future__ import annotations
 
@@ -44,14 +46,19 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from traceview.api import services_materialize, services_regions
+from traceview.api import services_regions
 from traceview.store import layout
 
-LOCATORS_VERSION = "locators/1"
+LOCATORS_VERSION = "locators/2"
 
-#: 一块区域里人能挑出来的定位，64 条已经很多了。
+#: 旧版（归档级）契约的版本号，只由**兼容端点**回写。
+LEGACY_VERSION = "locators/1"
+
+#: 一页里人能挑出来的标注，512 条已经很多了。
 MAX_LOCATORS = 512
 MAX_PER_COLLECT = 128
+
+ACTORS = frozenset({"human", "mcp", "http", "migrate"})
 
 
 def _bad(message: str) -> HTTPException:
@@ -70,26 +77,29 @@ def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def read_locators(archive_key: str) -> dict:
-    """读定位。没采集过返回空骨架（**不是 404**）。"""
-    services_materialize.read_manifest(archive_key)
-    path = layout.archive_locators(archive_key)
+def empty_locators(page_key: str) -> dict:
+    return {
+        "page_key": page_key,
+        "locators_version": LOCATORS_VERSION,
+        "saved_at": "",
+        "locators": [],
+    }
+
+
+def read_locators(page_key: str) -> dict:
+    """读该页的标注。没采集过返回空骨架（**不是 404**）。"""
+    path = layout.page_locators(page_key)
     if not path.is_file():
-        return {
-            "archive_key": archive_key,
-            "locators_version": LOCATORS_VERSION,
-            "saved_at": "",
-            "locators": [],
-        }
+        return empty_locators(page_key)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise HTTPException(
-            status_code=404, detail=f"归档 {archive_key} 的定位数据损坏：{exc}"
+            status_code=404, detail=f"页面 {page_key} 的标注数据损坏：{exc}"
         ) from exc
     if not isinstance(data, dict):
-        raise HTTPException(status_code=404, detail=f"归档 {archive_key} 的定位数据格式非法")
-    data["archive_key"] = archive_key
+        raise HTTPException(status_code=404, detail=f"页面 {page_key} 的标注数据格式非法")
+    data["page_key"] = page_key
     data.setdefault("locators", [])
     data.setdefault("locators_version", LOCATORS_VERSION)
     return data
@@ -133,81 +143,11 @@ def _clean_item(raw: Any, index: int) -> dict:
     }
 
 
-def collect(archive_key: str, region_id: str, payload: dict) -> dict:
-    """把一批元素采集进某块区域。
-
-    ★ 采集**只补事实**（selector/tag/text/局部坐标），不动人填的 name/desc/note；
-    也不删除本次没传的旧定位 —— 那会让"这次只挑了 2 个"变成"删掉其余 30 个"。
-    """
-    regions = services_regions.read_regions(archive_key)
-    region = next((r for r in regions.get("regions", []) if r.get("id") == region_id), None)
-    if region is None:
-        raise HTTPException(status_code=404, detail=f"区域 {region_id} 不存在")
-
-    raw_items = payload.get("items")
-    if not isinstance(raw_items, list):
-        raise _bad("items 必须是数组")
-    if not raw_items:
-        raise _bad("items 不能为空")
-    if len(raw_items) > MAX_PER_COLLECT:
-        raise _bad(f"一次最多采集 {MAX_PER_COLLECT} 个元素（收到 {len(raw_items)}）")
-
-    items = [_clean_item(raw, i) for i, raw in enumerate(raw_items)]
-
-    current = read_locators(archive_key)
-    by_sel: dict[str, dict] = {l["selector"]: l for l in current.get("locators", [])}
-    before = len(by_sel)
-    added = 0
-    region_box = region.get("box") or {"x": 0, "y": 0, "w": 0, "h": 0}
-
-    for item in items:
-        hit = by_sel.get(item["selector"])
-        if hit is None:
-            if len(by_sel) >= MAX_LOCATORS:
-                raise _bad(f"定位过多（{MAX_LOCATORS}），先删掉一些再采集")
-            by_sel[item["selector"]] = {
-                "id": f"l{len(by_sel) + 1}-{_short(item['selector'])}",
-                "name": "",  # 留空 = 还没命名，列表里显示 selector 摘要
-                "desc": "",
-                "note": "",
-                "enabled": True,
-                "selector": item["selector"],
-                "tag": item["tag"],
-                "text": item["text"],
-                "region_id": region_id,
-                "signature": region.get("signature", ""),
-                "local_box": item["local_box"],
-                "page_box": _to_page_box(item["local_box"], region_box),
-                "created_at": _now(),
-                "updated_at": _now(),
-            }
-            added += 1
-            continue
-
-        # 已存在：元素可能换了区域（同一元素被另一块也圈住）
-        hit["region_id"] = region_id
-        hit["signature"] = region.get("signature", "")
-        hit["tag"] = item["tag"] or hit.get("tag", "")
-        hit["text"] = item["text"] or hit.get("text", "")
-        hit["local_box"] = item["local_box"] or hit.get("local_box")
-        hit["page_box"] = _to_page_box(hit["local_box"], region_box)
-        hit["updated_at"] = _now()
-
-    data = {
-        "archive_key": archive_key,
-        "locators_version": LOCATORS_VERSION,
-        "saved_at": _now(),
-        "locators": list(by_sel.values()),
-    }
-    _write(data, layout.archive_locators(archive_key))
-    return {"added": added, "updated": len(items) - added, "total": len(by_sel), "before": before, **data}
-
-
 def _to_page_box(local: dict | None, region_box: dict) -> dict | None:
-    """局部坐标 → 页面坐标。对比时要按页面看，定位时要按区域看，两套都存。
+    """局部坐标 → 页面坐标。对比时要按页面看，标注时要按区域看，两套都存。
 
-    存两份而不是读时算：读时算需要区域框，而区域框会被人改大小 ——
-    改完再算历史定位的位置就是错的。存下当时的页面坐标，改框不会篡改既有事实。
+    ★ 只对 ``observed_in`` 那份快照有效。换快照时区域框会变，历史页面坐标
+      就是错的 —— 所以读侧必须结合 ``observed_in`` 判断能不能用。
     """
     if not local:
         return None
@@ -225,12 +165,106 @@ def _short(selector: str) -> str:
     return hashlib.sha1(selector.encode("utf-8")).hexdigest()[:6]
 
 
-def update_locator(archive_key: str, locator_id: str, payload: dict) -> dict:
-    """改一条定位的人填字段（name / desc / note / enabled）。"""
-    data = read_locators(archive_key)
+def _region_of(page_key: str, region_id: str) -> dict:
+    regions = services_regions.read_regions(page_key)
+    hit = next((r for r in regions.get("regions", []) if r.get("id") == region_id), None)
+    if hit is None:
+        raise HTTPException(status_code=404, detail=f"区域 {region_id} 不存在")
+    return hit
+
+
+def collect(
+    page_key: str, region_id: str, payload: dict, *, archive_key: str = "", actor: str = "human"
+) -> dict:
+    """把一批元素采集进某块区域。
+
+    ★ 采集**只补事实**（selector/tag/text/局部坐标），不动人填的 name/desc/note；
+    也不删除本次没传的旧标注 —— 那会让"这次只挑了 2 个"变成"删掉其余 30 个"。
+    """
+    region = _region_of(page_key, region_id)
+
+    raw_items = payload.get("items")
+    if not isinstance(raw_items, list):
+        raise _bad("items 必须是数组")
+    if not raw_items:
+        raise _bad("items 不能为空")
+    if len(raw_items) > MAX_PER_COLLECT:
+        raise _bad(f"一次最多采集 {MAX_PER_COLLECT} 个元素（收到 {len(raw_items)}）")
+
+    items = [_clean_item(raw, i) for i, raw in enumerate(raw_items)]
+
+    observed_in = (archive_key or str(payload.get("archive_key") or "")).strip()
+    region_box = None
+    if observed_in:
+        region_box = (region.get("boxes") or {}).get(observed_in)
+    if region_box is None:
+        # 没给/没这段几何 → 仍可采集，但**不编造页面坐标**
+        region_box = {"x": 0, "y": 0, "w": 0, "h": 0}
+
+    current = read_locators(page_key)
+    by_sel: dict[str, dict] = {l["selector"]: l for l in current.get("locators", [])}
+    before = len(by_sel)
+    added = 0
+
+    for item in items:
+        hit = by_sel.get(item["selector"])
+        if hit is None:
+            if len(by_sel) >= MAX_LOCATORS:
+                raise _bad(f"标注过多（{MAX_LOCATORS}），先删掉一些再采集")
+            by_sel[item["selector"]] = {
+                "id": f"l{len(by_sel) + 1}-{_short(item['selector'])}",
+                "name": "",  # 留空 = 还没命名，列表里显示 selector 摘要
+                "desc": "",
+                "note": "",
+                "enabled": True,
+                "selector": item["selector"],
+                "tag": item["tag"],
+                "text": item["text"],
+                "region_id": region_id,
+                "signature": region.get("signature", ""),
+                "local_box": item["local_box"],
+                "page_box": _to_page_box(item["local_box"], region_box),
+                "observed_in": observed_in,
+                "actor": actor if actor in ACTORS else "human",
+                "created_at": _now(),
+                "updated_at": _now(),
+            }
+            added += 1
+            continue
+
+        # 已存在：元素可能换了区域（同一元素被另一块也圈住）
+        hit["region_id"] = region_id
+        hit["signature"] = region.get("signature", "")
+        hit["tag"] = item["tag"] or hit.get("tag", "")
+        hit["text"] = item["text"] or hit.get("text", "")
+        hit["local_box"] = item["local_box"] or hit.get("local_box")
+        hit["page_box"] = _to_page_box(hit["local_box"], region_box)
+        if observed_in:
+            hit["observed_in"] = observed_in
+        hit["updated_at"] = _now()
+
+    data = {
+        "page_key": page_key,
+        "locators_version": LOCATORS_VERSION,
+        "saved_at": _now(),
+        "locators": list(by_sel.values()),
+    }
+    _write(data, layout.page_locators(page_key))
+    return {
+        "added": added,
+        "updated": len(items) - added,
+        "total": len(by_sel),
+        "before": before,
+        **data,
+    }
+
+
+def update_locator(page_key: str, locator_id: str, payload: dict, *, actor: str = "human") -> dict:
+    """改一条标注的人填字段（name / desc / note / enabled）。"""
+    data = read_locators(page_key)
     hit = next((l for l in data["locators"] if l.get("id") == locator_id), None)
     if hit is None:
-        raise HTTPException(status_code=404, detail=f"定位 {locator_id} 不存在")
+        raise HTTPException(status_code=404, detail=f"标注 {locator_id} 不存在")
 
     if "name" in payload:
         name = str(payload.get("name") or "").strip()
@@ -253,21 +287,93 @@ def update_locator(archive_key: str, locator_id: str, payload: dict) -> dict:
             raise _bad("enabled 必须是布尔值")
         hit["enabled"] = enabled
     hit["updated_at"] = _now()
+    hit["actor"] = actor if actor in ACTORS else "human"
 
     data["saved_at"] = _now()
-    _write(data, layout.archive_locators(archive_key))
+    _write(data, layout.page_locators(page_key))
     return data
 
 
-def delete_locator(archive_key: str, locator_id: str) -> dict:
-    data = read_locators(archive_key)
+def delete_locator(page_key: str, locator_id: str) -> dict:
+    data = read_locators(page_key)
     left = [l for l in data["locators"] if l.get("id") != locator_id]
     if len(left) == len(data["locators"]):
-        raise HTTPException(status_code=404, detail=f"定位 {locator_id} 不存在")
+        raise HTTPException(status_code=404, detail=f"标注 {locator_id} 不存在")
     data["locators"] = left
     data["saved_at"] = _now()
-    _write(data, layout.archive_locators(archive_key))
+    _write(data, layout.page_locators(page_key))
     return data
+
+
+def orphan_regions(page_key: str, region_ids: list[str]) -> int:
+    """块被删掉后，把归属它的标注**标成失去容器**，而不是删掉。
+
+    ★ 为什么不是级联删除（我原先的计划）：
+      标注是"人挑出来的判断依据" —— 一个 selector、一个人起的名字、
+      一条"这是登录按钮"的备注。块只是它的容器。删掉容器就把判断一起
+      删掉，是不可逆的信息损失；而"这条标注的容器没了"本身是一个
+      能表达、也能修复的状态（下次标注时重新归块即可）。
+
+      反过来，静默保留也不对：``region_id`` 指向一个不存在的块，读侧
+      会把它当"属于某块"然后查不到块。所以显式打 ``orphaned`` 标记，
+      并把 ``region_id`` 清空。
+
+    返回被标记了几条 —— 调用方必须把它说出来，否则"只是改了个块"的
+    操作会悄悄改变几十条标注的归属。
+    """
+    if not region_ids:
+        return 0
+    gone = set(region_ids)
+    data = read_locators(page_key)
+    touched = 0
+    for loc in data.get("locators") or []:
+        if loc.get("region_id") in gone:
+            loc["region_id"] = ""
+            loc["orphaned"] = True
+            loc["orphaned_from"] = sorted(gone)
+            loc["updated_at"] = _now()
+            touched += 1
+    if touched:
+        data["saved_at"] = _now()
+        _write(data, layout.page_locators(page_key))
+    return touched
+
+
+def drop_archive_geometry(page_key: str, archive_key: str) -> int:
+    """归档被删 → 几何随快照一起消失，但名称与 selector 保留。
+
+    保留的理由：人起的名字是**判断**，不因为某一屏截图没了就失效。
+    清掉 ``observed_in`` 并置 ``geometry_unknown``，让读侧知道"框是哪一屏的已经不知道了"。
+    """
+    data = read_locators(page_key)
+    touched = 0
+    for loc in data["locators"]:
+        if loc.get("observed_in") == archive_key:
+            loc["observed_in"] = ""
+            loc["local_box"] = None
+            loc["page_box"] = None
+            loc["geometry_unknown"] = True
+            touched += 1
+    if touched:
+        data["saved_at"] = _now()
+        _write(data, layout.page_locators(page_key))
+    return touched
+
+
+# ---------------------------------------------------------------------------
+# 旧格式（``locators/1``，归档级）：只读，等迁移
+# ---------------------------------------------------------------------------
+
+
+def read_legacy(archive_key: str) -> dict | None:
+    path = layout.archive_legacy_locators(archive_key)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _write(data: dict, path) -> None:
@@ -278,4 +384,15 @@ def _write(data: dict, path) -> None:
     os.replace(tmp, path)
 
 
-__all__ = ["LOCATORS_VERSION", "read_locators", "collect", "update_locator", "delete_locator"]
+__all__ = [
+    "LOCATORS_VERSION",
+    "LEGACY_VERSION",
+    "empty_locators",
+    "read_locators",
+    "collect",
+    "update_locator",
+    "delete_locator",
+    "orphan_regions",
+    "drop_archive_geometry",
+    "read_legacy",
+]

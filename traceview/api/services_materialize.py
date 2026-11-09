@@ -41,7 +41,14 @@ import shutil
 import time
 from pathlib import Path
 
-from traceview.api import serializers, services, services_html
+from traceview.api import (
+    serializers,
+    services,
+    services_html,
+    services_locators,
+    services_pages,
+    services_regions,
+)
 from traceview.model import NotFound
 from traceview.parse.network import split_page_url
 from traceview.parse.zip_reader import read_resource
@@ -248,6 +255,11 @@ def materialize(
         shutil.rmtree(partial, ignore_errors=True)
         raise
 
+    # 归档物化完成 → 顺手把这页的身份建立起来（幂等）。
+    # ★ 放在 _commit 之后：目录已 rename，页面指向的是一份真实存在的归档。
+    #   不放在之前 —— 物化失败会留一个指向不存在快照的页面节点。
+    services_pages.ensure_meta(services_pages.archive_page_key(manifest), host, path_pattern)
+
     return manifest
 
 
@@ -409,23 +421,43 @@ def page_tree() -> dict:
 
     没有 URL 的归档（帧元信息无 url，罕见）归到 ``host=""`` 并标注，
     不丢弃也不编造。
+
+    ★ 区域与标注已经搬到 URL 级（``pages/{page_key}/``）。所以节点的
+    ``region_count`` / ``locator_count`` 读的是**页面**的计数，而
+    ``archives[].box_count`` 才是"这一份快照标了几块"——两者不是一回事：
+    同一块在第二份快照里没标注过，页面计数仍是 1、那份快照的 box_count 是 0。
+    旧字段 ``archives[].region_count`` 保留原值（manifest 里的历史镜像），
+    只做兼容读取，不再维护。
     """
     groups: dict[str, dict[str, list[dict]]] = {}
-    for manifest in list_archives():
+    manifests = list_archives()
+    for manifest in manifests:
         host = str(manifest.get("host") or "")
         pattern = str(manifest.get("path_pattern") or "/")
         groups.setdefault(host, {}).setdefault(pattern, []).append(manifest)
+
+    counts = _page_counts(manifests)
+    boxes = _archive_box_counts(manifests)
 
     hosts: list[dict] = []
     for host in sorted(groups):
         patterns = []
         for pattern in sorted(groups[host]):
             archives = groups[host][pattern]
+            page_key = services_pages.page_key_for(host, pattern)
+            page = counts.get(page_key) or {}
             patterns.append(
                 {
+                    "page_key": page_key,
                     "path_pattern": pattern,
+                    "url": pattern,
                     "archive_count": len(archives),
-                    "archives": archives,
+                    "region_count": page.get("region_count", 0),
+                    "locator_count": page.get("locator_count", 0),
+                    "archives": [
+                        {**m, "box_count": boxes.get(str(m.get("archive_key") or ""), 0)}
+                        for m in archives
+                    ],
                 }
             )
         hosts.append(
@@ -436,7 +468,48 @@ def page_tree() -> dict:
             }
         )
 
-    return {"hosts": hosts, "archive_count": sum(h["archive_count"] for h in hosts)}
+    return {
+        "hosts": hosts,
+        "archive_count": sum(h["archive_count"] for h in hosts),
+        "orphan_pages": services_pages.orphan_pages(manifests),
+    }
+
+
+def _page_counts(manifests: list[dict]) -> dict[str, dict]:
+    """页面 key → 计数。读 ``page.json``，没有就按"还没迁移"返回 0。
+
+    ★ 不在这里顺手重算：列表页会扫**全部**归档，逐页读两个 JSON 是 O(n) 磁盘
+      IO；而计数本来就已经在保存时维护好了。真怀疑不一致时用
+      ``services_pages.refresh_counts()`` 显式重算。
+    """
+    out: dict[str, dict] = {}
+    for manifest in manifests:
+        page_key = services_pages.archive_page_key(manifest)
+        if page_key in out:
+            continue
+        meta = services_pages.read_meta_or_none(page_key)
+        out[page_key] = meta or {}
+    return out
+
+
+def _archive_box_counts(manifests: list[dict]) -> dict[str, int]:
+    """归档 key → 这份快照里**有几何**的块数（即 ``box_count``）。"""
+    out: dict[str, int] = {}
+    seen_pages: set[str] = set()
+    for manifest in manifests:
+        archive_key = str(manifest.get("archive_key") or "")
+        page_key = services_pages.archive_page_key(manifest)
+        if page_key not in seen_pages:
+            seen_pages.add(page_key)
+        out[archive_key] = 0
+
+    for page_key in seen_pages:
+        data = services_regions.read_regions(page_key)
+        for region in data.get("regions") or []:
+            for archive_key in (region.get("boxes") or {}):
+                if archive_key in out:
+                    out[archive_key] += 1
+    return out
 
 
 def delete_archive(archive_key: str) -> None:
@@ -448,6 +521,41 @@ def delete_archive(archive_key: str) -> None:
         raise NotFound(f"归档 {archive_key} 不存在")
     shutil.rmtree(directory, ignore_errors=True)
     shutil.rmtree(partial, ignore_errors=True)
+
+    # ★ 级联：几何随快照消失（框只在那一屏有意义），但块本身与人的命名留下。
+    #   不级联的话会留下一堆指向不存在归档的 boxes —— 那种数据看起来像
+    #   "这块在该快照有位置"，实际打开是空的。
+    services_regions.prune_archive(archive_key)
+    for page_key in _pages_touching(archive_key):
+        services_locators.drop_archive_geometry(page_key, archive_key)
+
+
+def _pages_touching(archive_key: str) -> list[str]:
+    """哪些页面记录里出现过这个归档（删归档时用它决定要给谁清几何）。
+
+    扫全部页面文件而不是靠反查表：页面目录很小（每页两个 JSON），
+    而反查表会引入第二份需要同步的事实。
+    """
+    root = layout.pages_root()
+    if not root.is_dir():
+        return []
+    out: list[str] = []
+    for child in root.iterdir():
+        if not child.is_dir() or child.name.endswith(".tmp"):
+            continue
+        path = layout.page_locators(child.name)
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if any(
+            loc.get("observed_in") == archive_key
+            for loc in data.get("locators") or []
+        ):
+            out.append(child.name)
+    return out
 
 
 # ---------------------------------------------------------------------------

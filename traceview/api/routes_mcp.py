@@ -440,6 +440,292 @@ def _trace_upload(args: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 工具 8：list_pages（URL 目录入口）
+# ---------------------------------------------------------------------------
+
+
+def _list_pages(args: dict) -> dict:
+    """列出所有带标注的 URL 页面。
+
+    ★ 返回的是**归一化路径**，不含 host：对外的主键是"哪个页面"，host 属于
+      部署环境，暴露它对人没有增量信息。
+    """
+    q = _opt_str(args, "q").lower()
+    limit = max(0, _opt_int(args, "limit", 50))
+
+    from traceview.api import services_pages
+    from traceview.store import db
+
+    db.init_schema()
+    tree = services_pages_pages_tree()
+
+    items: list[dict] = []
+    for node in tree:
+        if q and q not in str(node.get("url") or "").lower():
+            continue
+        items.append(node)
+
+    return {
+        "total": len(items),
+        "returned": min(len(items), limit),
+        "pages": items[:limit],
+        "next": "用 page_key 调 get_page 拿 DOM、切块与截图地址",
+    }
+
+
+def services_pages_pages_tree() -> list[dict]:
+    """把 ``page_tree()`` 摊平成"一页一项"。
+
+    树是 ``host → pattern``，而 MCP 调用方要的是"有哪些页面"的平表 ——
+    它没有 host 的概念（也不该有）。摊平在这里做一次，别让每个调用方各摊一遍。
+    """
+    from traceview.api import services_materialize
+
+    tree = services_materialize.page_tree()
+    out: list[dict] = []
+    for host in tree.get("hosts") or []:
+        for pattern in host.get("patterns") or []:
+            out.append(
+                {
+                    "page_key": pattern.get("page_key"),
+                    "url": pattern.get("url") or pattern.get("path_pattern"),
+                    "archive_count": pattern.get("archive_count") or 0,
+                    "region_count": pattern.get("region_count") or 0,
+                    "locator_count": pattern.get("locator_count") or 0,
+                }
+            )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 工具 9：get_page（一个 URL 的完整画像）
+# ---------------------------------------------------------------------------
+
+
+def _get_page(args: dict) -> dict:
+    page_key = _opt_str(args, "page_key")
+    if not page_key:
+        raise _bad("page_key", "string（必填，取自 list_pages）")
+    archive_key = _opt_str(args, "archive_key")
+    include_dom = _enum(args, "include_dom", ("none", "outline", "elements"), "outline")
+    limit = _opt_int(args, "elements_limit", 60)
+
+    from traceview.api import routes_pages
+
+    # 直接复用 HTTP 端点的实现：两处判据只能有一份
+    return routes_pages.get_page(
+        page_key,
+        archive_key=archive_key,
+        include_dom=include_dom,
+        elements_limit=max(0, min(limit, 400)),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 工具 10：get_region_elements（切块里的元素：名称 + 范围）
+# ---------------------------------------------------------------------------
+
+
+def _get_region_elements(args: dict) -> dict:
+    page_key = _opt_str(args, "page_key")
+    region_id = _opt_str(args, "region_id")
+    if not page_key:
+        raise _bad("page_key", "string（必填，取自 list_pages）")
+    if not region_id:
+        raise _bad("region_id", "string（必填，取自 get_page 的 regions[].id）")
+    archive_key = _opt_str(args, "archive_key")
+
+    from traceview.api import routes_pages
+
+    body = routes_pages.get_region_elements(page_key, region_id, archive_key=archive_key)
+    body["next"] = (
+        "要改名字/备注或删除，用 annotate_element（action=update|delete）；"
+        "要操作页面上的这些元素，需要 element_id 对应的 selector（本工具刻意不返回）"
+    )
+    return body
+
+
+# ---------------------------------------------------------------------------
+# 工具 11：annotate_element（增 / 改 / 删标注）
+# ---------------------------------------------------------------------------
+
+
+def _annotate_element(args: dict) -> dict:
+    """在切块上增/改/删元素标注。
+
+    ★ 这是**写**操作：会改变归档旁边的页面级数据，所以归「全部工具」档，
+      并进调用台账（``mcp_calls``，``actor="mcp"``）。
+    """
+    action = _enum(args, "action", ("add", "update", "delete"), "add")
+    page_key = _opt_str(args, "page_key")
+    if not page_key:
+        raise _bad("page_key", "string（必填，取自 list_pages）")
+
+    from traceview.api import services_locators, services_regions
+
+    # 页面必须存在（不自动创建：让 AI 顺手造出空页面会污染目录树）
+    from traceview.api import services_pages
+
+    services_pages.read_meta(page_key)
+
+    if action == "add":
+        region_id = _opt_str(args, "region_id")
+        if not region_id:
+            raise _bad("region_id", "string（必填，取自 get_page 的 regions[].id）")
+        selector = _opt_str(args, "selector")
+        if not selector:
+            raise _bad("selector", "string（必填，页面内唯一的 CSS 选择器）")
+        items = args.get("items")
+        if items is not None and not isinstance(items, list):
+            raise _bad("items", "array")
+        payload_items = items or [
+            {"selector": selector, "tag": _opt_str(args, "tag"), "text": _opt_str(args, "text")}
+        ]
+        result = services_locators.collect(
+            page_key,
+            region_id,
+            {"items": payload_items},
+            archive_key=_opt_str(args, "archive_key"),
+            actor="mcp",
+        )
+        return {
+            "action": "add",
+            "added": result.get("added"),
+            "updated": result.get("updated"),
+            "total": result.get("total"),
+            "written_to": {"page_key": page_key, "region_id": region_id},
+        }
+
+    locator_id = _opt_str(args, "element_id")
+    if not locator_id:
+        raise _bad("element_id", "string（必填，取自 get_region_elements 的 elements[].id）")
+
+    if action == "update":
+        patch = {}
+        for key in ("name", "desc", "note"):
+            value = args.get(key)
+            if isinstance(value, str):
+                patch[key] = value
+        enabled = args.get("enabled")
+        if isinstance(enabled, bool):
+            patch["enabled"] = enabled
+        if not patch:
+            raise _bad("name/desc/note/enabled", "至少给一个要改的字段")
+        data = services_locators.update_locator(page_key, locator_id, patch, actor="mcp")
+        hit = next((l for l in data["locators"] if l.get("id") == locator_id), None)
+        return {
+            "action": "update",
+            "element": _element_brief(hit),
+            "written_to": {"page_key": page_key, "element_id": locator_id},
+        }
+
+    services_locators.delete_locator(page_key, locator_id)
+    return {
+        "action": "delete",
+        "deleted": locator_id,
+        "written_to": {"page_key": page_key, "element_id": locator_id},
+    }
+
+
+def _element_brief(loc: dict | None) -> dict:
+    if not loc:
+        return {}
+    return {
+        key: loc[key]
+        for key in ("id", "name", "desc", "note", "enabled", "tag", "text", "region_id")
+        if loc.get(key) not in (None, "")
+    }
+
+
+# ---------------------------------------------------------------------------
+# 工具 12：get_region_screenshot（切块截图）
+# ---------------------------------------------------------------------------
+
+
+def _get_region_screenshot(args: dict) -> dict:
+    """取一块区域的真实截图。
+
+    ``inline=true`` 时返回 ``{"image": {...}}``：MCP 那一层（``mcp/server.py``）
+    会把它翻成真正的 ``ImageContent``，模型能直接看；HTTP 工具面则保留 base64。
+    """
+    page_key = _opt_str(args, "page_key")
+    region_id = _opt_str(args, "region_id")
+    if not page_key:
+        raise _bad("page_key", "string（必填，取自 list_pages）")
+    if not region_id:
+        raise _bad("region_id", "string（必填，取自 get_page 的 regions[].id）")
+    inline = _opt_bool(args, "inline", False)
+    archive_key = _opt_str(args, "archive_key")
+
+    from traceview.api import services_materialize, services_pages, services_regions, services_shot
+    from traceview.settings import get_settings
+
+    services_pages.read_meta(page_key)
+
+    regions = services_regions.read_regions(page_key)
+    region = next(
+        (r for r in regions.get("regions") or [] if str(r.get("id")) == region_id), None
+    )
+    if region is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": "not_found", "detail": f"区域 {region_id} 不存在"},
+        )
+
+    boxes = region.get("boxes") or {}
+    if not archive_key:
+        # 取最近标注过的那份快照
+        archive_key = (
+            max(boxes, key=lambda k: str(boxes[k].get("observed_at") or "")) if boxes else ""
+        )
+    if not archive_key or archive_key not in boxes:
+        return {
+            "found": False,
+            "reason": "not_annotated_in_archive",
+            "detail": "这块区域在没有几何的快照上",
+            "annotated_in": sorted(boxes),
+        }
+
+    manifest = services_materialize.read_manifest(archive_key)
+    box = boxes[archive_key]
+    shot = services_shot.render(archive_key, region_id, box, manifest)
+
+    path = services_pages.shot_url(page_key, region_id, archive_key)
+    out: dict = {
+        "found": shot.get("png") is not None,
+        # ★ 两个地址都给：
+        #   ``url`` 是绝对地址，取自 ``TRACEVIEW_MCP_URL``（部署配置）。它**只是
+        #     配置值的投影**，不保证对本机以外可达 —— 配置写的是 9411、服务实际
+        #     跑在别的端口时，这个地址就是打不开的。所以同时给 ``url_path``：
+        #     知道自己 base 的调用方可以从相对路径重建出能用的地址。
+        #   宁可多给一个字段，也不要让调用方拿着一个"看起来对、实际连不上"
+        #   的 URL 去猜。
+        "url": f"{get_settings().mcp_public_url.rstrip('/')}{path}",
+        "url_path": path,
+        "mime": "image/png",
+        "width": shot.get("width"),
+        "height": shot.get("height"),
+        "shot_version": shot.get("shot_version"),
+        "archive_key": archive_key,
+        "region": {"id": region.get("id"), "name": region.get("name") or ""},
+        "resource_count": manifest.get("resource_count") or 0,
+        "missing_resource_count": manifest.get("missing_resource_count") or 0,
+    }
+    if shot.get("png") is None:
+        out["reason"] = shot.get("reason") or "render_failed"
+        out["detail"] = shot.get("detail") or ""
+        return out
+
+    out["bytes"] = len(shot["png"])
+    if inline:
+        out["image"] = {
+            "data": base64.b64encode(shot["png"]).decode("ascii"),
+            "mime": "image/png",
+        }
+    return out
+
+
+# ---------------------------------------------------------------------------
 # 工具清单
 # ---------------------------------------------------------------------------
 
@@ -592,6 +878,98 @@ _SCHEMA_TRACE_UPLOAD = {
     "required": [],
 }
 
+_SCHEMA_LIST_PAGES = {
+    "type": "object",
+    "properties": {
+        "q": {"type": "string", "description": "在归一化路径里做子串过滤，如 /v/list"},
+        "limit": {"type": "integer", "default": 50, "description": "最多返回多少页"},
+    },
+    "required": [],
+}
+
+_SCHEMA_GET_PAGE = {
+    "type": "object",
+    "properties": {
+        "page_key": {"type": "string", "description": "页面标识，取自 list_pages"},
+        "archive_key": {
+            "type": "string",
+            "description": "以哪份快照为视角（决定几何与截图）；留空取该页最新归档",
+        },
+        "include_dom": {
+            "type": "string",
+            "enum": ["none", "outline", "elements"],
+            "default": "outline",
+            "description": "DOM 信息详略：none 只给计数；outline 给深度≤2 的结构；elements 给扁平元素清单",
+        },
+        "elements_limit": {
+            "type": "integer",
+            "default": 60,
+            "description": "include_dom=elements 时最多返回多少元素（上限 400）",
+        },
+    },
+    "required": ["page_key"],
+}
+
+_SCHEMA_REGION_ELEMENTS = {
+    "type": "object",
+    "properties": {
+        "page_key": {"type": "string", "description": "页面标识，取自 list_pages"},
+        "region_id": {"type": "string", "description": "切块 id，取自 get_page 的 regions[].id"},
+        "archive_key": {
+            "type": "string",
+            "description": "看哪份快照里的位置；留空取这块最近标注过的快照",
+        },
+    },
+    "required": ["page_key", "region_id"],
+}
+
+_SCHEMA_ANNOTATE = {
+    "type": "object",
+    "properties": {
+        "action": {
+            "type": "string",
+            "enum": ["add", "update", "delete"],
+            "default": "add",
+            "description": "add 采集/新增；update 改人填字段；delete 删除",
+        },
+        "page_key": {"type": "string", "description": "页面标识，取自 list_pages"},
+        "region_id": {"type": "string", "description": "add 必填：采集进哪一块"},
+        "selector": {"type": "string", "description": "add 必填：页面内唯一的 CSS 选择器"},
+        "tag": {"type": "string", "description": "add 可选：元素标签名"},
+        "text": {"type": "string", "description": "add 可选：元素文本（≤200 字）"},
+        "items": {
+            "type": "array",
+            "description": "add 批量形态：[{selector, tag, text}]（给了它就不看 selector/tag/text）",
+            "items": {"type": "object"},
+        },
+        "element_id": {
+            "type": "string",
+            "description": "update/delete 必填：取自 get_region_elements 的 elements[].id",
+        },
+        "name": {"type": "string", "description": "update：人起的名字（≤80）"},
+        "desc": {"type": "string", "description": "update：描述（≤500）"},
+        "note": {"type": "string", "description": "update：备注（≤500）"},
+        "enabled": {"type": "boolean", "description": "update：是否启用"},
+        "archive_key": {"type": "string", "description": "add 可选：这批几何来自哪份快照"},
+    },
+    "required": ["action", "page_key"],
+}
+
+_SCHEMA_REGION_SHOT = {
+    "type": "object",
+    "properties": {
+        "page_key": {"type": "string", "description": "页面标识，取自 list_pages"},
+        "region_id": {"type": "string", "description": "切块 id，取自 get_page 的 regions[].id"},
+        "archive_key": {"type": "string", "description": "哪份快照的截图；留空取最近标注过的"},
+        "inline": {
+            "type": "boolean",
+            "default": False,
+            "description": "把图片本体交给多模态模型（MCP 的 ImageContent）；只要地址就不传",
+        },
+    },
+    "required": ["page_key", "region_id"],
+}
+
 _SPECS: list[dict] = [
     {
         "name": "list_steps",
@@ -684,6 +1062,78 @@ _SPECS: list[dict] = [
             "直接返回已有 trace。解析是同步的，9MB 的 trace 约 70ms。"
         ),
         "inputSchema": _SCHEMA_TRACE_UPLOAD,
+    },
+    {
+        "name": "list_pages",
+        "title": "列出已归档的 URL 页面",
+        "fn": _list_pages,
+        "description": (
+            "列出所有已归档的 URL 页面（一个页面 = 一个归一化路径，不含 host）。"
+            "回答「我有哪些页面可以看」。每个页面带 page_key、url、archive_count、"
+            "region_count（切块数）、locator_count（元素标注数）。"
+            "这是页面侧任务的入口：后续的 get_page / get_region_elements / "
+            "annotate_element / get_region_screenshot 都要 page_key。"
+        ),
+        "inputSchema": _SCHEMA_LIST_PAGES,
+    },
+    {
+        "name": "get_page",
+        "title": "一个 URL 的完整画像",
+        "fn": _get_page,
+        "description": (
+            "一次拿到一个 URL 的四件事：归一化路径（**不含 host**）、DOM 信息、"
+            "该页的切块清单（每块带自己的框与截图地址）、归档清单。"
+            "切块的几何按快照分记：默认以最新归档为视角，某块在那份快照没标注过时 "
+            "box=null 且 why=not_annotated_in_archive（**不会补一个框**）。"
+            "include_dom 控制 DOM 详略；要元素清单且不想花太多 token 就用 outline。"
+        ),
+        "inputSchema": _SCHEMA_GET_PAGE,
+    },
+    {
+        "name": "get_region_elements",
+        "title": "切块里的元素（名称 + 范围）",
+        "fn": _get_region_elements,
+        "description": (
+            "回答「这块区域里有什么、各自占多大地方」。返回切块自身的名称/类型/框，"
+            "以及块里的元素清单：每个元素给 id、name、tag、text、box。"
+            "name 为空表示还没命名（unnamed 会告诉你有几条），**不会拿选择器冒充名字**。"
+            "刻意**不返回 selector**：这个工具是给人/模型看结构的，"
+            "要按 id 改标注用 annotate_element。"
+            "元素的 box 只在与 archive_key 同一份快照时给出；"
+            "跨快照时标 geometry_from_other_snapshot（不拿旧坐标当当前事实）。"
+        ),
+        "inputSchema": _SCHEMA_REGION_ELEMENTS,
+    },
+    {
+        "name": "annotate_element",
+        "title": "增/改/删切块里的元素标注",
+        "fn": _annotate_element,
+        "description": (
+            "在切块上做元素的增改删。这是**写**操作，会改变归档旁边的页面级数据，"
+            "每次都记进调用台账。"
+            "action=add：把一个 selector 采集进 region_id 这块（按 selector 去重，"
+            "只补事实，不动人填的 name/desc/note，也不删本次没传的旧标注）。"
+            "action=update：按 element_id 改 name/desc/note/enabled。"
+            "action=delete：按 element_id 删除一条。"
+            "响应里的 written_to 说明这次写到哪（page_key + region_id/element_id），"
+            "不猜、不静默写到别的页面。"
+        ),
+        "inputSchema": _SCHEMA_ANNOTATE,
+    },
+    {
+        "name": "get_region_screenshot",
+        "title": "切块的真实截图",
+        "fn": _get_region_screenshot,
+        "description": (
+            "返回一块区域的**真实像素截图**（服务端把归档 HTML 重渲染一屏后按框裁剪），"
+            "不是重排的示意图。DOM 告诉你结构，截图告诉你版式、遮挡、图文是否错位。"
+            "默认只给可访问的绝对 URL 与宽高；要直接把图交给多模态模型就传 inline=true。"
+            "渲染器不可用时 found=false + reason=renderer_unavailable（**不返回假图**）；"
+            "这块在那份快照没有几何时 reason=not_annotated_in_archive 并列出哪些快照有。"
+            "响应带 resource_count / missing_resource_count：归档资源本身缺失时图会是破的，"
+            "那是归档的属性，不是截图失败。"
+        ),
+        "inputSchema": _SCHEMA_REGION_SHOT,
     },
 ]
 

@@ -54,6 +54,16 @@ SEED_TOOL_TIERS: dict[str, str] = {
     # 写盘类：能改变服务状态（新增磁盘占用、触发整份解析），只给全档。
     # 读数类工具最坏情况是"多花 token"，这个是"多花磁盘和 CPU"。
     "trace_upload": "full",
+    # URL 级页面：读三件（目录 / 画像 / 元素）+ 写一件（增改删标注）+ 图一件。
+    # ★ 前三个与 list_steps/get_view 同级：它们只读、只花 token，是"看清楚"的
+    #   最小集合，放进只读档才有意义 —— 否则 AI 拿不到页面上下文就无从定位。
+    "list_pages": "read",
+    "get_page": "read",
+    "get_region_elements": "read",
+    # 写：会改页面级标注文件并进台账，与 trace_upload 同类，只给全档。
+    "annotate_element": "full",
+    # 图：要起浏览器渲染，是"多花 CPU"的操作，与 get_screenshot 同类。
+    "get_region_screenshot": "full",
 }
 
 #: 默认身份的档位。给到全档是因为默认 token 只在回环用（方便自动化），

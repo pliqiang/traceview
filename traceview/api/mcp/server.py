@@ -16,14 +16,17 @@ integer/string/boolean/enum/default/description 都还原，enum 仍是强约束
 """
 from __future__ import annotations
 
+import base64
 import functools
 import inspect
+import json
 from typing import Annotated, Any
 
 from fastapi import HTTPException
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp_types import TextContent
 
 from traceview.api.mcp import telemetry, tiers
 from traceview.model import NotFound, ParseError
@@ -82,13 +85,23 @@ def _make_tool_fn(spec: dict):
 
     ``functools.wraps`` 不适用（原始实现是 ``fn(args: dict)``，签名完全不同），
     所以手工设 ``__name__``/``__doc__``/``__signature__`` 三样——SDK 只读这三样。
+
+    ★ **图片桥**：工具返回体里带 ``{"image": {"data": <base64>, "mime": ...}}``
+      时，这里把它拆成"去掉 data 的 JSON 文本 + 真正的 ``ImageContent``"。
+
+      为什么要拆：MCP 的图片不是"JSON 里的一个字段"，而是独立的 content block。
+      把 base64 塞在 JSON 里让模型读，等于让它读几万个小写字母 —— 又贵又没用。
+      SDK 的 ``_convert_to_content`` 认 ``Image`` 对象，所以这里用 ``Image(data=…)``。
+
+      为什么不拆掉 HTTP 那一面：``/mcp/ai`` 是给 curl/脚本用的，它只会解析
+      JSON，所以那边保留 base64。**一份契约两种渲染**，不是两套数据。
     """
     inner = spec["fn"]
     schema = spec["inputSchema"]
 
     def bridged(**kwargs: Any) -> Any:
         try:
-            return inner(kwargs)
+            result = inner(kwargs)
         except HTTPException as exc:
             # HTTP 状态码对 MCP 客户端没有意义（它看 isError），但错误语义有意义。
             # 把 404/422 翻成一句话，别让 AI 看到 "HTTPException(422)" 这种实现细节。
@@ -108,11 +121,44 @@ def _make_tool_fn(spec: dict):
             raise ToolError(f"404: {exc}") from None
         except ParseError as exc:
             raise ToolError(f"422: {exc}") from None
+        return _unwrap_image(result)
 
     bridged.__name__ = spec["name"]
     bridged.__doc__ = spec["description"]
     bridged.__signature__ = _signature_from_schema(schema)  # type: ignore[attr-defined]
     return bridged
+
+
+def _unwrap_image(result: Any) -> Any:
+    """结果里的 ``image`` 字段 → 真正的 MCP 图片内容。
+
+    没有 ``image`` 就原样返回（绝大多数工具）。有的话返回
+    ``[TextContent(文本), ImageContent(图)]`` —— 顺序是刻意的：先文字（含 url、
+    尺寸、"这张图缺了几张资源"），后图。反过来的话模型先看图、再看解释，
+    容易把"图是破的"归因成截图失败。
+    """
+    if not isinstance(result, dict) or "image" not in result:
+        return result
+
+    image = result.get("image") or {}
+    data = image.get("data")
+    if not isinstance(data, str) or not data:
+        # 声明了 image 却没有数据 → 当作普通结果返回，不假装有图
+        return {k: v for k, v in result.items() if k != "image"}
+
+    from mcp.server.mcpserver.utilities.types import Image
+
+    try:
+        raw = base64.b64decode(data, validate=True)
+    except Exception:
+        return {**{k: v for k, v in result.items() if k != "image"}, "image_error": "invalid_base64"}
+
+    text = {k: v for k, v in result.items() if k != "image"}
+    text["image_bytes"] = len(raw)
+    return [
+        TextContent(type="text", text=json.dumps(text, ensure_ascii=False, indent=2)),
+        Image(data=raw, format=(image.get("mime") or "image/png").split("/")[-1]),
+    ]
 
 
 # ---------------------------------------------------------------------------
