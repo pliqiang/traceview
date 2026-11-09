@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import { Sidebar } from "@/components/Sidebar";
 import { shortKey } from "@/lib/format";
 import { href } from "@/lib/router";
+import { useFlag } from "@/lib/use-flag";
 
 /**
  * 整页骨架：侧边栏 + 顶栏 + 内容区。迁移自旧版 `__root.tsx`。
@@ -10,6 +11,9 @@ import { href } from "@/lib/router";
  * 顶栏刻意压到 48px 单行：面包屑、页面标题、trace 统计三样本该是
  * "我在哪"的同一件事，之前拆成两行 62px，中间还浮着一串数字 ——
  * 占了高度却没有形成一条可读的信息线。
+ *
+ * 侧栏收起状态放在 Shell 而不是 Sidebar：它影响的是**整页的宽度分配**，
+ * 且要在换屏时保持不变（收起后在「操作详情」里也应该是收起的）。
  */
 export function Shell({
   children,
@@ -25,10 +29,11 @@ export function Shell({
   actions?: ReactNode;
 }) {
   const pathname = window.location.hash.replace(/^#/, "").split("?")[0] || "/";
+  const [sidebarCollapsed, , toggleSidebar] = useFlag("sidebar-collapsed", false);
 
   return (
     <div className="flex h-full w-full bg-background">
-      <Sidebar pathname={pathname} />
+      <Sidebar pathname={pathname} collapsed={sidebarCollapsed} onToggle={toggleSidebar} />
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="sticky top-0 z-10 flex h-12 shrink-0 items-center gap-2.5 border-b border-border bg-background/80 px-3 backdrop-blur">
           <a

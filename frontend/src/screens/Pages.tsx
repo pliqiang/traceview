@@ -14,13 +14,13 @@ import {
 } from "lucide-react";
 
 import { Shell } from "@/components/Shell";
-import { Failed, Loading } from "@/components/States";
 import { AddSnapshotDialog } from "@/components/pages/AddSnapshotDialog";
 import { ArchiveCanvas } from "@/components/pages/ArchiveCanvas";
 import { LocatorDetailPanel } from "@/components/pages/LocatorDetailPanel";
 import { LocatorListPanel } from "@/components/pages/LocatorListPanel";
+import { PageTreePane } from "@/components/pages/PageTreePane";
 import { RegionListPanel } from "@/components/pages/RegionListPanel";
-import { MovablePanel } from "@/components/ui/panel";
+import { MovablePanel, type PanelPos } from "@/components/ui/panel";
 import { RegionOverlay } from "@/components/pages/RegionOverlay";
 import { RegionPopover } from "@/components/pages/RegionPopover";
 import {
@@ -36,14 +36,12 @@ import {
 } from "@/lib/api/hooks";
 import { api } from "@/lib/api/client";
 import type {
-  ArchiveManifest,
   ArchiveRegion,
-  PageHostNode,
-  PagePatternNode,
   RegionBox,
   RegionKind,
   RegionMember,
 } from "@/lib/api/types";
+import { useFlag } from "@/lib/use-flag";
 import { num } from "@/lib/format";
 import {
   boxOf,
@@ -58,6 +56,42 @@ import {
   type RegionTarget,
 } from "@/lib/regions";
 import { navigate, useRoute } from "@/lib/router";
+
+/** 两个浮动面板的尺寸（标题栏 28 + 内容）。位置由 Pages 持有，尺寸是常量。 */
+const LOC_W = 236;
+const LOC_H = 300;
+const DET_W = 296;
+const DET_H = 430;
+
+/** 把面板位置夹进视口：拖到屏幕外就再也抓不回来。 */
+function clampToViewport(p: PanelPos): PanelPos {
+  return {
+    x: Math.max(0, Math.min(p.x, window.innerWidth - 96)),
+    y: Math.max(0, Math.min(p.y, window.innerHeight - 48)),
+  };
+}
+
+/**
+ * 详情面板摆在定位面板旁边：**右边放得下就放右边，放不下就放左边**。
+ *
+ * 实测踩过：1920 宽的窗口里定位面板贴在画布右边缘（x=1672，宽 236），
+ * 详情面板放在它右侧会从 x=1916 开始 —— 整块在屏幕外，按钮点不到。
+ * 夹进视口也没用（那是"露出 96px"），得真的换到左边。
+ */
+function placeDetailBeside(loc: PanelPos): PanelPos {
+  const gap = 8;
+  const rightX = loc.x + LOC_W + gap;
+  if (rightX + DET_W <= window.innerWidth - 8) {
+    return { x: rightX, y: loc.y };
+  }
+  const leftX = loc.x - DET_W - gap;
+  if (leftX >= 8) return { x: leftX, y: loc.y };
+  // 两边都放不下（窗口太窄）：压在定位面板上，但至少完整在视口内
+  return {
+    x: Math.max(8, Math.min(window.innerWidth - DET_W - 8, loc.x)),
+    y: loc.y,
+  };
+}
 
 /**
  * DOM 页面归档台。
@@ -129,8 +163,37 @@ export function Pages() {
   const [showRegionList, setShowRegionList] = useState(true);
   const [showLocators, setShowLocators] = useState(true);
   const [showDetail, setShowDetail] = useState(false);
-  /** 定位列表浮成可移动面板（同一组件换容器）。 */
-  const [floating, setFloating] = useState(false);
+  /**
+   * 两个浮动面板的位置 —— **受控**，由这里持有。
+   *
+   * ★ 早先 `MovablePanel` 自己 `useState`，并用 `useEffect(() => setPos(initial), [initial])`
+   *   跟随初始值；而 `initial={{x,y}}` 每次渲染都是**新对象**，于是只要有任何
+   *   重渲染（点一条定位就是），面板就跳回初始位置 —— 这就是"切换列表项后面板
+   *   自动移动到固定位置"的 bug。改为调用方持有坐标，位置只由拖动改。
+   */
+  const [locPos, setLocPos] = useState<PanelPos>({ x: 0, y: 0 });
+  const [detailPos, setDetailPos] = useState<PanelPos>({ x: 0, y: 0 });
+  /** 首次展开时算一次初始位置（之后完全由用户拖动决定）。 */
+  const placedLocRef = useRef(false);
+  const placedDetailRef = useRef(false);
+
+  /**
+   * URL 目录栏的两种收起形态。
+   *
+   * ★ `treeCollapsed` 说的是"要不要常驻占宽"，`treeFlyout` 说的是"这一刻是不是
+   *   临时看一眼"—— 两个独立状态，才能表达"收起着、并且正打开浮层"。合成一个
+   *   就没法区分"点开"和"固定"。
+   *
+   * ★ 都记住：每次刷新弹回来的侧栏等于没收起。目录栏收起的收益最大 ——
+   *   它常驻 300px，而"看画布"才是这一屏的主任务。
+   */
+  const [treeCollapsed, , toggleTree] = useFlag("pages-tree-collapsed", false);
+  const [treeFlyout, setTreeFlyout] = useState(false);
+
+  // 变成常驻栏之后浮层必须消失，否则会出现"两棵树同时在场"
+  useEffect(() => {
+    if (!treeCollapsed) setTreeFlyout(false);
+  }, [treeCollapsed]);
 
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -278,12 +341,35 @@ export function Pages() {
     setAnnotating(false);
     setPending(null);
     setRegionMenu(false);
+    // 换了一块区域（或重新进入）：两个浮动面板重新摆一次位置
+    placedLocRef.current = false;
+    placedDetailRef.current = false;
   }, [focusedSignature]);
+
+  /**
+   * 首次展开定位面板时把它摆在画布右边缘（不压住内容）。
+   *
+   * 只在 `placedLocRef` 为假时算一次：之后的渲染一律沿用用户拖到的位置 ——
+   * 每次都重算就是那个"面板自己跳回去"的 bug。
+   */
+  useEffect(() => {
+    if (!focused || !showLocators || placedLocRef.current) return;
+    const stage = stageRef.current?.getBoundingClientRect();
+    setLocPos(
+      clampToViewport({
+        x: stage ? stage.right - LOC_W - 12 : window.innerWidth - LOC_W - 24,
+        y: stage ? stage.top + 12 : 120,
+      }),
+    );
+    placedLocRef.current = true;
+  }, [focused, showLocators]);
 
   useEffect(() => {
     if (!focusedSignature) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      // 目录浮层开着时 Esc 只关浮层：两个都响应等于"一次按键退两层"
+      if (document.querySelector('[data-tv-flyout="1"]')) return;
       // 焦点在输入框里时不抢 Esc（比如将来单块里的定位输入）
       const t = e.target as HTMLElement | null;
       if (t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
@@ -292,6 +378,19 @@ export function Pages() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [focusedSignature, selectedKey]);
+
+  // 点浮层和竖条以外的地方就关掉：临时看一眼的东西不该要求"去哪关"
+  useEffect(() => {
+    if (!treeFlyout) return;
+    const onDown = (e: PointerEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (!t) return;
+      if (t.closest("[data-tv-flyout]") || t.closest("[data-tv-pane-rail]")) return;
+      setTreeFlyout(false);
+    };
+    document.addEventListener("pointerdown", onDown);
+    return () => document.removeEventListener("pointerdown", onDown);
+  }, [treeFlyout]);
 
   const startAnnotate = () => {
     // 区域还没加载完就进标注，保存时会把已有区域当成"没传"覆盖掉
@@ -420,34 +519,18 @@ export function Pages() {
         </button>
       }
     >
-      <div className="flex min-h-0 flex-1">
-        <aside className="flex w-[300px] shrink-0 flex-col border-r border-border">
-          <div className="flex h-9 shrink-0 items-center gap-1 border-b border-border px-2">
-            <span className="text-2xs font-medium tracking-wider text-faint-foreground uppercase">
-              URL 目录
-            </span>
-            <span className="mono text-2xs text-faint-foreground">
-              {tree.data?.hosts.length ?? 0}
-            </span>
-          </div>
-
-          <div className="scroll min-h-0 flex-1 overflow-auto">
-            {tree.isLoading ? <Loading what="读取归档…" /> : null}
-            {tree.error ? <Failed error={tree.error} /> : null}
-            {tree.data && tree.data.hosts.length === 0 ? (
-              <div className="px-3 py-6">
-                <p className="text-2xs leading-relaxed text-muted-foreground">
-                  还没有归档。点右上角「添加 DOM 页面」，从任意 trace 选一屏快照 ——
-                  它会被完全物化（HTML + 引用到的资源），并按页面 URL 归到这里的目录树。
-                </p>
-              </div>
-            ) : null}
-
-            {(tree.data?.hosts ?? []).map((host) => (
-              <HostNode key={host.host || "__unknown__"} host={host} selectedKey={selectedKey} />
-            ))}
-          </div>
-        </aside>
+      {/* ★ `relative` 是浮层的定位锚：收起后点开目录，浮层**盖在**画布上，
+          而不是把画布挤走 —— 收起的意义就是把宽度还给画布。 */}
+      <div className="relative flex min-h-0 flex-1">
+        <PageTreePane
+          tree={tree}
+          selectedKey={selectedKey}
+          collapsed={treeCollapsed}
+          onToggleCollapsed={toggleTree}
+          flyoutOpen={treeFlyout}
+          onOpenFlyout={() => setTreeFlyout(true)}
+          onCloseFlyout={() => setTreeFlyout(false)}
+        />
 
         <div className="flex min-w-0 flex-1 flex-col bg-preview">
           {selected ? (
@@ -503,7 +586,11 @@ export function Pages() {
                       <button
                         key={label}
                         type="button"
-                        onClick={() => set((v) => !v)}
+                        onClick={() => {
+                          // 关掉定位列时详情一起收：它是定位的附属
+                          if (label === "定位" && on) setShowDetail(false);
+                          set((v) => !v);
+                        }}
                         className={
                           "rounded px-1.5 py-0.5 text-2xs transition-colors " +
                           (on
@@ -554,20 +641,6 @@ export function Pages() {
                   >
                     <Link2 className="h-3 w-3" />
                     {copyState === "copied" ? "已复制" : copyState === "failed" ? "复制失败" : "链接"}
-                  </button>
-                  {/* 浮动面板：证明"同一块面板换个容器就能移动" */}
-                  <button
-                    type="button"
-                    onClick={() => setFloating((v) => !v)}
-                    className={
-                      "shrink-0 rounded px-1.5 py-0.5 text-2xs transition-colors " +
-                      (floating
-                        ? "bg-primary/20 text-primary"
-                        : "text-faint-foreground hover:bg-accent hover:text-foreground")
-                    }
-                    title="把定位列表浮成可移动面板（同一组件，换个容器）"
-                  >
-                    浮动
                   </button>
                 </div>
               ) : (
@@ -805,8 +878,13 @@ export function Pages() {
                   ) : null}
                 </div>
 
-                {focused && showLocators && !floating ? (
-                  <aside className="flex w-[224px] shrink-0 flex-col border-l border-border bg-card">
+                {focused && showLocators ? (
+                  <MovablePanel
+                    pos={locPos}
+                    width={LOC_W}
+                    height={LOC_H}
+                    onMove={setLocPos}
+                  >
                     <LocatorListPanel
                       locators={regionLocators}
                       activeId={activeLocatorId}
@@ -815,21 +893,38 @@ export function Pages() {
                       canCollect
                       onSelect={(l) => {
                         setActiveLocatorId(l.id);
-                        // 点了一条就是要看详情：自动展开，省掉"再按一下详情"
+                        // 点一条就是要看详情：自动展开，并摆在列表旁边（只在第一次定位）
+                        if (!placedDetailRef.current) {
+                          setDetailPos(placeDetailBeside(locPos));
+                          placedDetailRef.current = true;
+                        }
                         setShowDetail(true);
                       }}
                       onCollect={handleCollect}
+                      onClose={() => {
+                        // 详情是定位的附属：列表关了，详情留着就是孤儿
+                        setShowLocators(false);
+                        setShowDetail(false);
+                        placedDetailRef.current = false;
+                      }}
+                      title="定位"
                       emptyHint={`「${focused.name || "这块"}」还没有定位。点右上「采集」把区域里的元素收进来。`}
                     />
-                  </aside>
+                  </MovablePanel>
                 ) : null}
 
                 {focused && showDetail ? (
-                  <aside className="flex w-[288px] shrink-0 flex-col border-l border-border bg-card">
+                  <MovablePanel
+                    pos={detailPos}
+                    width={DET_W}
+                    height={DET_H}
+                    onMove={setDetailPos}
+                  >
                     <LocatorDetailPanel
                       locator={activeLocator}
                       region={focused}
                       saving={patchLocator.isPending}
+                      onClose={() => setShowDetail(false)}
                       onSave={(v) => {
                         if (!activeLocator || !selected) return;
                         patchLocator.mutate({
@@ -846,34 +941,9 @@ export function Pages() {
                         );
                       }}
                     />
-                  </aside>
+                  </MovablePanel>
                 ) : null}
               </div>
-
-              {/* 浮动形态：同一个 LocatorListPanel，只换了外层容器 */}
-              {focused && floating ? (
-                <MovablePanel
-                  title={`定位 · ${focused.name || "这块"}`}
-                  initial={{ x: 280, y: 120 }}
-                  width={250}
-                  height={340}
-                  onClose={() => setFloating(false)}
-                >
-                  <LocatorListPanel
-                    locators={regionLocators}
-                    activeId={activeLocatorId}
-                    loading={locatorsQuery.isLoading}
-                    collcting={collect.isPending}
-                    canCollect
-                    onSelect={(l) => {
-                      setActiveLocatorId(l.id);
-                      setShowDetail(true);
-                    }}
-                    onCollect={handleCollect}
-                    title="定位"
-                  />
-                </MovablePanel>
-              ) : null}
 
               {/* 状态栏高度固定：标注提示复用这一行而不是再插一行 ——
                   多一行会把预览区压矮 12px，页面在"点标注"的瞬间整屏上移，
@@ -938,7 +1008,16 @@ export function Pages() {
           ) : (
             <div className="grid min-h-0 flex-1 place-items-center px-8">
               <div className="max-w-[46ch] space-y-1 text-center">
-                <p className="text-xs font-medium text-foreground">左侧选一个归档页面</p>
+                {/* 目录收起时"左侧选一个"是句谎话：左边只有一条竖条。
+                    空态必须指向**当前真实存在的入口**。 */}
+                <p className="text-xs font-medium text-foreground">
+                  {treeCollapsed ? "从「URL 目录」选一个归档页面" : "左侧选一个归档页面"}
+                </p>
+                {treeCollapsed ? (
+                  <p className="text-2xs leading-relaxed text-muted-foreground">
+                    目录已收成左边那条竖条 —— 点它展开，选完自动收起。
+                  </p>
+                ) : null}
                 <p className="text-2xs leading-relaxed text-muted-foreground">
                   归档是**完全物化**的独立副本：删掉源 trace 之后，这里的页面、
                   图片与元素数据仍然可读。
@@ -989,116 +1068,3 @@ export function Pages() {
   );
 }
 
-// ---------------------------------------------------------------------------
-// 树节点
-// ---------------------------------------------------------------------------
-
-function HostNode({ host, selectedKey }: { host: PageHostNode; selectedKey: string }) {
-  const [open, setOpen] = useState(true);
-  return (
-    <div className="border-b hairline">
-      <button
-        type="button"
-        onClick={() => setOpen(!open)}
-        className="flex w-full items-center gap-1.5 px-2 py-1.5 text-left hover:bg-accent/50"
-      >
-        {open ? (
-          <ChevronDown className="h-3 w-3 shrink-0 text-faint-foreground" />
-        ) : (
-          <ChevronRight className="h-3 w-3 shrink-0 text-faint-foreground" />
-        )}
-        <Globe className="h-3 w-3 shrink-0 text-primary/80" />
-        <span className="mono min-w-0 flex-1 truncate text-2xs font-medium text-foreground">
-          {host.host || "（无 URL）"}
-        </span>
-        <span className="mono shrink-0 text-2xs text-faint-foreground">{host.archive_count}</span>
-      </button>
-      {open
-        ? host.patterns.map((p) => (
-            <PatternNode
-              key={`${host.host}${p.path_pattern}`}
-              pattern={p}
-              selectedKey={selectedKey}
-            />
-          ))
-        : null}
-    </div>
-  );
-}
-
-function PatternNode({
-  pattern,
-  selectedKey,
-}: {
-  pattern: PagePatternNode;
-  selectedKey: string;
-}) {
-  const [open, setOpen] = useState(true);
-  return (
-    <div>
-      <button
-        type="button"
-        onClick={() => setOpen(!open)}
-        className="flex w-full items-center gap-1.5 py-1 pr-2 pl-6 text-left hover:bg-accent/50"
-      >
-        {open ? (
-          <ChevronDown className="h-3 w-3 shrink-0 text-faint-foreground" />
-        ) : (
-          <ChevronRight className="h-3 w-3 shrink-0 text-faint-foreground" />
-        )}
-        <span className="mono min-w-0 flex-1 truncate text-2xs text-muted-foreground">
-          {pattern.path_pattern}
-        </span>
-        <span className="mono shrink-0 text-2xs text-faint-foreground">
-          {pattern.archive_count}
-        </span>
-      </button>
-      {open
-        ? pattern.archives.map((a) => (
-            <ArchiveRow key={a.archive_key} archive={a} active={a.archive_key === selectedKey} />
-          ))
-        : null}
-    </div>
-  );
-}
-
-function ArchiveRow({ archive, active }: { archive: ArchiveManifest; active: boolean }) {
-  const ref = useRef<HTMLButtonElement>(null);
-
-  // 归档追加在树的末尾（升序），刚归档的那一屏常常落在可视区之外 ——
-  // 归档完刷新出来却"没看见"，人会以为没成功。选中即滚进视野。
-  useEffect(() => {
-    if (active) ref.current?.scrollIntoView({ block: "nearest" });
-  }, [active]);
-
-  return (
-    <button
-      ref={ref}
-      type="button"
-      onClick={() => navigate(`/pages?arch=${archive.archive_key}`)}
-      title={`${archive.label}\n${archive.source_trace_key}`}
-      className={
-        "flex w-full items-start gap-1.5 border-l-2 py-1 pr-2 pl-9 text-left transition-colors " +
-        (active
-          ? "border-l-primary bg-primary/10"
-          : "border-l-transparent hover:bg-accent/50")
-      }
-    >
-      <span className="min-w-0 flex-1">
-        <span className="block truncate text-2xs text-foreground">{archive.label}</span>
-        <span className="mono block truncate text-2xs text-faint-foreground">
-          {archive.source_phase}@{archive.source_seq} · {archive.element_count} 元素
-          {archive.missing_resource_count > 0 ? ` · 缺 ${archive.missing_resource_count}` : ""}
-        </span>
-      </span>
-      {archive.region_count ? (
-        <span
-          className="mono mt-0.5 shrink-0 rounded bg-primary/15 px-1 text-[10px] text-primary"
-          title={`已标注 ${archive.region_count} 块区域`}
-        >
-          {archive.region_count} 块
-        </span>
-      ) : null}
-    </button>
-  );
-}

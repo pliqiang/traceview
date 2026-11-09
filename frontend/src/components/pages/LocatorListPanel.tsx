@@ -23,6 +23,7 @@ export function LocatorListPanel({
   canCollect,
   onSelect,
   onCollect,
+  onClose,
   title = "定位",
   emptyHint = "这块还没有定位。点上面的「采集」把区域里的元素收集进来。",
 }: {
@@ -34,6 +35,8 @@ export function LocatorListPanel({
   canCollect?: boolean;
   onSelect: (locator: ArchiveLocator) => void;
   onCollect?: () => void;
+  /** 关闭这个面板（由容器提供；不传就不显示 ×）。 */
+  onClose?: () => void;
   title?: string;
   emptyHint?: string;
 }) {
@@ -49,26 +52,38 @@ export function LocatorListPanel({
       title={title}
       count={locators.length}
       actions={
-        onCollect ? (
-          <button
-            type="button"
-            disabled={!canCollect || collcting}
-            onClick={onCollect}
-            className="flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-2xs text-faint-foreground transition-colors hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
-            title={
-              canCollect
-                ? "采集这块区域里可识别的元素（已有的定位与命名不会被覆盖）"
-                : "先选一块区域"
-            }
-          >
-            {collcting ? (
-              <Loader2 className="h-3 w-3 animate-spin" />
-            ) : (
-              <Plus className="h-3 w-3" />
-            )}
-            采集
-          </button>
-        ) : null
+        <span className="flex shrink-0 items-center gap-0.5" onPointerDown={(e) => e.stopPropagation()}>
+          {onCollect ? (
+            <button
+              type="button"
+              disabled={!canCollect || collcting}
+              onClick={onCollect}
+              className="flex items-center gap-0.5 rounded px-1 py-0.5 text-2xs text-faint-foreground transition-colors hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
+              title={
+                canCollect
+                  ? "采集这块区域里可识别的元素（已有的定位与命名不会被覆盖）"
+                  : "先选一块区域"
+              }
+            >
+              {collcting ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Plus className="h-3 w-3" />
+              )}
+              采集
+            </button>
+          ) : null}
+          {onClose ? (
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded px-1 text-xs leading-none text-faint-foreground hover:bg-accent hover:text-foreground"
+              title="关闭这个面板"
+            >
+              ×
+            </button>
+          ) : null}
+        </span>
       }
     >
       <div className="p-1">

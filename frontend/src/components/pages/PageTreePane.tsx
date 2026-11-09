@@ -1,0 +1,294 @@
+import { useEffect, useRef } from "react";
+import {
+  ChevronDown,
+  ChevronRight,
+  FolderTree,
+  Globe,
+  PanelLeftClose,
+  PanelLeftOpen,
+} from "lucide-react";
+
+import { Failed, Loading } from "@/components/States";
+import { Flyout, PaneRail } from "@/components/ui/pane";
+import type { ArchiveManifest, PageHostNode, PagePatternNode, PageTree } from "@/lib/api/types";
+import { navigate } from "@/lib/router";
+import { useState } from "react";
+
+/**
+ * 「URL 目录」——可复用的独立模块（和 RegionListPanel / LocatorListPanel 同一套边界）：
+ * **只要数据、只报告意图、不假设位置**。它不认识 `usePageTree`，也不决定
+ * 自己是 300px 的一栏还是一条 32px 的竖条 —— 那是调用方的事。
+ *
+ * 三种形态：
+ * ```
+ * 展开          收起（竖条）              收起后点开（浮层）
+ * ┌──────────┐ ┌─┐ ┌──────────────┐     ┌─┐┌──────────────┐
+ * │URL 目录 3│ │U│ │  画布         │     │U││URL 目录   3 ×│
+ * │ host →   │ │R│ │              │  →  │R││ host →       │
+ * │  path →  │ │L│ │              │     │L││  path →      │
+ * └──────────┘ └─┘ └──────────────┘     └─┘└──────────────┘
+ * ```
+ *
+ * ★ 为什么收起后是"浮层"而不是"零宽 + 顶栏按钮"：这一屏的宽度预算全在画布上，
+ *   而"换一屏归档"是高频操作。竖条常驻本身就是入口（还带归档计数），
+ *   点开只**暂时**盖住画布，关掉立刻还回去 —— 不像把 300px 常驻着，一直都少 300px。
+ *
+ * ★ 浮层里选中一个归档后自动关闭：浮层盖着画布，不关就等于"点了看不到结果"。
+ */
+export function PageTreePane({
+  tree,
+  selectedKey,
+  collapsed,
+  onToggleCollapsed,
+  flyoutOpen,
+  onOpenFlyout,
+  onCloseFlyout,
+}: {
+  tree: {
+    data?: PageTree;
+    isLoading: boolean;
+    error: unknown;
+  };
+  selectedKey: string;
+  collapsed: boolean;
+  onToggleCollapsed: () => void;
+  flyoutOpen: boolean;
+  onOpenFlyout: () => void;
+  onCloseFlyout: () => void;
+}) {
+  const hosts = tree.data?.hosts ?? [];
+  const count = tree.data?.archive_count ?? 0;
+
+  // 收起时：一条竖条（点击才开浮层）
+  if (collapsed) {
+    return (
+      <>
+        <PaneRail
+          label="URL 目录"
+          count={count}
+          icon={<FolderTree className="h-3.5 w-3.5" />}
+          onOpen={onOpenFlyout}
+          open={flyoutOpen}
+          title={`URL 目录 · ${count} 个归档（点开临时展开）`}
+        />
+        {flyoutOpen ? (
+          <Flyout
+            title="URL 目录"
+            count={hosts.length}
+            onClose={onCloseFlyout}
+            left={32}
+            width={276}
+            actions={
+              <button
+                type="button"
+                onClick={() => {
+                  onToggleCollapsed();
+                  onCloseFlyout();
+                }}
+                className="flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-2xs text-faint-foreground transition-colors hover:bg-accent hover:text-foreground"
+                title="固定成常驻的一栏（恢复原来的样子）"
+              >
+                <PanelLeftOpen className="h-3 w-3" />
+                固定
+              </button>
+            }
+          >
+            <TreeBody tree={tree} selectedKey={selectedKey} onPick={onCloseFlyout} />
+          </Flyout>
+        ) : null}
+      </>
+    );
+  }
+
+  return (
+    <aside
+      data-tv-treepane="1"
+      className="flex w-[300px] shrink-0 flex-col border-r border-border"
+    >
+      <div className="flex h-9 shrink-0 items-center gap-1 border-b border-border px-2">
+        <span className="text-2xs font-medium tracking-wider text-faint-foreground uppercase">
+          URL 目录
+        </span>
+        <span className="mono text-2xs text-faint-foreground">{hosts.length}</span>
+        <span className="flex-1" />
+        <button
+          type="button"
+          onClick={onToggleCollapsed}
+          className="shrink-0 rounded p-0.5 text-faint-foreground transition-colors hover:bg-accent hover:text-foreground"
+          title="收起成竖条（把宽度让给画布）"
+        >
+          <PanelLeftClose className="h-3.5 w-3.5" />
+        </button>
+      </div>
+      <TreeBody tree={tree} selectedKey={selectedKey} />
+    </aside>
+  );
+}
+
+/** 树本体：展开态和浮层里是同一份，只有宽度不同。 */
+function TreeBody({
+  tree,
+  selectedKey,
+  onPick,
+}: {
+  tree: { data?: PageTree; isLoading: boolean; error: unknown };
+  selectedKey: string;
+  /** 浮层里选完要关掉浮层；常驻态不需要。 */
+  onPick?: () => void;
+}) {
+  const hosts = tree.data?.hosts ?? [];
+
+  return (
+    <div className="scroll min-h-0 flex-1 overflow-auto">
+      {tree.isLoading ? <Loading what="读取归档…" /> : null}
+      {tree.error ? <Failed error={tree.error} /> : null}
+      {tree.data && hosts.length === 0 ? (
+        <div className="px-3 py-6">
+          <p className="text-2xs leading-relaxed text-muted-foreground">
+            还没有归档。点右上角「添加 DOM 页面」，从任意 trace 选一屏快照 ——
+            它会被完全物化（HTML + 引用到的资源），并按页面 URL 归到这里的目录树。
+          </p>
+        </div>
+      ) : null}
+
+      {hosts.map((host) => (
+        <HostNode key={host.host || "__unknown__"} host={host} selectedKey={selectedKey} onPick={onPick} />
+      ))}
+    </div>
+  );
+}
+
+function HostNode({
+  host,
+  selectedKey,
+  onPick,
+}: {
+  host: PageHostNode;
+  selectedKey: string;
+  onPick?: () => void;
+}) {
+  const [open, setOpen] = useState(true);
+  return (
+    <div className="border-b hairline">
+      <button
+        type="button"
+        onClick={() => setOpen(!open)}
+        className="flex w-full items-center gap-1.5 px-2 py-1.5 text-left hover:bg-accent/50"
+      >
+        {open ? (
+          <ChevronDown className="h-3 w-3 shrink-0 text-faint-foreground" />
+        ) : (
+          <ChevronRight className="h-3 w-3 shrink-0 text-faint-foreground" />
+        )}
+        <Globe className="h-3 w-3 shrink-0 text-primary/80" />
+        <span className="mono min-w-0 flex-1 truncate text-2xs font-medium text-foreground">
+          {host.host || "（无 URL）"}
+        </span>
+        <span className="mono shrink-0 text-2xs text-faint-foreground">{host.archive_count}</span>
+      </button>
+      {open
+        ? host.patterns.map((p) => (
+            <PatternNode
+              key={`${host.host}${p.path_pattern}`}
+              pattern={p}
+              selectedKey={selectedKey}
+              onPick={onPick}
+            />
+          ))
+        : null}
+    </div>
+  );
+}
+
+function PatternNode({
+  pattern,
+  selectedKey,
+  onPick,
+}: {
+  pattern: PagePatternNode;
+  selectedKey: string;
+  onPick?: () => void;
+}) {
+  const [open, setOpen] = useState(true);
+  return (
+    <div>
+      <button
+        type="button"
+        onClick={() => setOpen(!open)}
+        className="flex w-full items-center gap-1.5 py-1 pr-2 pl-6 text-left hover:bg-accent/50"
+      >
+        {open ? (
+          <ChevronDown className="h-3 w-3 shrink-0 text-faint-foreground" />
+        ) : (
+          <ChevronRight className="h-3 w-3 shrink-0 text-faint-foreground" />
+        )}
+        <span className="mono min-w-0 flex-1 truncate text-2xs text-muted-foreground">
+          {pattern.path_pattern}
+        </span>
+        <span className="mono shrink-0 text-2xs text-faint-foreground">
+          {pattern.archive_count}
+        </span>
+      </button>
+      {open
+        ? pattern.archives.map((a) => (
+            <ArchiveRow
+              key={a.archive_key}
+              archive={a}
+              active={a.archive_key === selectedKey}
+              onPick={onPick}
+            />
+          ))
+        : null}
+    </div>
+  );
+}
+
+function ArchiveRow({
+  archive,
+  active,
+  onPick,
+}: {
+  archive: ArchiveManifest;
+  active: boolean;
+  onPick?: () => void;
+}) {
+  const ref = useRef<HTMLButtonElement>(null);
+
+  // 归档追加在树的末尾（升序），刚归档的那一屏常常落在可视区之外 ——
+  // 归档完刷新出来却"没看见"，人会以为没成功。选中即滚进视野。
+  useEffect(() => {
+    if (active) ref.current?.scrollIntoView({ block: "nearest" });
+  }, [active]);
+
+  return (
+    <button
+      ref={ref}
+      type="button"
+      onClick={() => {
+        navigate(`/pages?arch=${archive.archive_key}`);
+        onPick?.();
+      }}
+      title={`${archive.label}\n${archive.source_trace_key}`}
+      className={
+        "flex w-full items-start gap-1.5 border-l-2 py-1 pr-2 pl-9 text-left transition-colors " +
+        (active ? "border-l-primary bg-primary/10" : "border-l-transparent hover:bg-accent/50")
+      }
+    >
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-2xs text-foreground">{archive.label}</span>
+        <span className="mono block truncate text-2xs text-faint-foreground">
+          {archive.source_phase}@{archive.source_seq} · {archive.element_count} 元素
+          {archive.missing_resource_count > 0 ? ` · 缺 ${archive.missing_resource_count}` : ""}
+        </span>
+      </span>
+      {archive.region_count ? (
+        <span
+          className="mono mt-0.5 shrink-0 rounded bg-primary/15 px-1 text-[10px] text-primary"
+          title={`已标注 ${archive.region_count} 块区域`}
+        >
+          {archive.region_count} 块
+        </span>
+      ) : null}
+    </button>
+  );
+}

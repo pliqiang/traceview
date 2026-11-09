@@ -1,4 +1,4 @@
-import { Activity, Boxes, LayoutList, MonitorPlay, Plug, Waves } from "lucide-react";
+import { Activity, Boxes, LayoutList, MonitorPlay, PanelLeftClose, PanelLeftOpen, Plug, Waves } from "lucide-react";
 
 import { readLastTraceId } from "@/lib/memory";
 import { href } from "@/lib/router";
@@ -10,6 +10,11 @@ import { href } from "@/lib/router";
  *
  * 视觉沿用旧版：品牌块 + 分组小标题（10px 大写、宽字距）+ 图标行。
  * 这层"分组"是旧版看起来有条理的主要原因，删掉就退回成一列裸链接。
+ *
+ * ★ 可收起（48px 图标条）：DOM 页面这一屏同时还有目录树、切块、定位、详情
+ *   四栏，1440 窗口下 230px 的侧栏是其中最不值钱的一栏 —— 它只负责"换屏"，
+ *   而且在别的屏里也用不到。收起后连品牌块一起压缩，不保留半截高度。
+ *   收起状态记住：一个每次刷新都弹回来的侧栏等于没收起。
  */
 const GROUPS = [
   {
@@ -46,28 +51,83 @@ function resolveRoute(route: string, pathname: string): string {
   return id > 0 ? `/t/${id}` : "/t/0";
 }
 
-export function Sidebar({ pathname }: { pathname: string }) {
+export function Sidebar({
+  pathname,
+  collapsed,
+  onToggle,
+}: {
+  pathname: string;
+  collapsed: boolean;
+  onToggle: () => void;
+}) {
   return (
-    <aside className="flex w-[230px] shrink-0 flex-col border-r border-sidebar-border bg-sidebar">
-      <div className="border-b border-sidebar-border px-3 py-3">
-        <div className="flex items-center gap-2">
-          <div className="grid h-8 w-8 place-items-center rounded-md bg-gradient-to-br from-primary to-mark text-primary-foreground shadow-sm">
+    <aside
+      data-tv-sidebar={collapsed ? "rail" : "full"}
+      className={
+        "flex shrink-0 flex-col border-r border-sidebar-border bg-sidebar transition-[width] duration-150 " +
+        (collapsed ? "w-12" : "w-[230px]")
+      }
+    >
+      {collapsed ? (
+        // 收起：只留一个"展开"按钮和品牌图标。图标可以点（=展开），
+        // 因为收起的侧栏上最想知道的就是"怎么打开它"。
+        <div className="flex flex-col items-center gap-1 border-b border-sidebar-border py-2">
+          <button
+            type="button"
+            onClick={onToggle}
+            className="grid h-8 w-8 place-items-center rounded-md bg-gradient-to-br from-primary to-mark text-primary-foreground shadow-sm"
+            title="展开侧边栏"
+          >
             <Waves className="h-4 w-4" strokeWidth={2.5} />
-          </div>
-          <div className="flex flex-col leading-tight">
-            <span className="text-sm font-semibold text-foreground">traceview</span>
-            <span className="mono text-2xs text-faint-foreground">trace ▸ mcp</span>
+          </button>
+          <button
+            type="button"
+            onClick={onToggle}
+            className="rounded p-0.5 text-faint-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
+            title="展开侧边栏"
+          >
+            <PanelLeftOpen className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      ) : (
+        <div className="border-b border-sidebar-border px-3 py-3">
+          <div className="flex items-center gap-2">
+            <div className="grid h-8 w-8 shrink-0 place-items-center rounded-md bg-gradient-to-br from-primary to-mark text-primary-foreground shadow-sm">
+              <Waves className="h-4 w-4" strokeWidth={2.5} />
+            </div>
+            <div className="flex min-w-0 flex-1 flex-col leading-tight">
+              <span className="text-sm font-semibold text-foreground">traceview</span>
+              <span className="mono text-2xs text-faint-foreground">trace ▸ mcp</span>
+            </div>
+            <button
+              type="button"
+              onClick={onToggle}
+              className="shrink-0 rounded p-0.5 text-faint-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
+              title="收起侧边栏"
+            >
+              <PanelLeftClose className="h-3.5 w-3.5" />
+            </button>
           </div>
         </div>
-      </div>
+      )}
 
-      <nav className="scroll flex min-h-0 flex-1 flex-col gap-4 overflow-auto px-2 py-3">
+      <nav
+        className={
+          "scroll flex min-h-0 flex-1 flex-col overflow-auto " +
+          (collapsed ? "items-center gap-1 py-2" : "gap-4 px-2 py-3")
+        }
+      >
         {GROUPS.map((g) => (
-          <div key={g.label}>
-            <div className="px-2 pb-1 text-2xs font-medium tracking-[0.14em] text-faint-foreground uppercase">
-              {g.label}
-            </div>
-            <div className="flex flex-col gap-0.5">
+          <div key={g.label} className={collapsed ? "flex flex-col items-center gap-1" : ""}>
+            {collapsed ? (
+              // 收起后分组标题只剩一条短横线：4 个汉字竖排在 48px 里会挤成两列
+              <div className="my-1 h-px w-5 bg-sidebar-border" title={g.label} />
+            ) : (
+              <div className="px-2 pb-1 text-2xs font-medium tracking-[0.14em] text-faint-foreground uppercase">
+                {g.label}
+              </div>
+            )}
+            <div className={collapsed ? "flex flex-col items-center gap-1" : "flex flex-col gap-0.5"}>
               {g.items.map((item) => {
                 const active = item.match.test(pathname);
                 const Icon = item.icon;
@@ -75,15 +135,21 @@ export function Sidebar({ pathname }: { pathname: string }) {
                   <a
                     key={item.title}
                     href={href(resolveRoute(item.route, pathname))}
+                    title={collapsed ? item.title : undefined}
                     className={
-                      "flex items-center gap-2 rounded-md px-2 py-1.5 text-xs transition-colors " +
-                      (active
-                        ? "bg-sidebar-accent font-medium text-foreground"
-                        : "text-muted-foreground hover:bg-sidebar-accent hover:text-foreground")
+                      collapsed
+                        ? "grid h-8 w-8 place-items-center rounded-md transition-colors " +
+                          (active
+                            ? "bg-sidebar-accent text-primary"
+                            : "text-muted-foreground hover:bg-sidebar-accent hover:text-foreground")
+                        : "flex items-center gap-2 rounded-md px-2 py-1.5 text-xs transition-colors " +
+                          (active
+                            ? "bg-sidebar-accent font-medium text-foreground"
+                            : "text-muted-foreground hover:bg-sidebar-accent hover:text-foreground")
                     }
                   >
                     <Icon className="h-3.5 w-3.5 shrink-0" />
-                    <span className="truncate">{item.title}</span>
+                    {collapsed ? null : <span className="truncate">{item.title}</span>}
                   </a>
                 );
               })}
@@ -92,12 +158,14 @@ export function Sidebar({ pathname }: { pathname: string }) {
         ))}
       </nav>
 
-      <div className="border-t border-sidebar-border px-3 py-2">
-        <p className="text-2xs leading-relaxed text-faint-foreground">
-          Playwright trace 解析
-          <br />+ AI 定位视图
-        </p>
-      </div>
+      {collapsed ? null : (
+        <div className="border-t border-sidebar-border px-3 py-2">
+          <p className="text-2xs leading-relaxed text-faint-foreground">
+            Playwright trace 解析
+            <br />+ AI 定位视图
+          </p>
+        </div>
+      )}
     </aside>
   );
 }
