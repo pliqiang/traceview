@@ -184,20 +184,43 @@ archives/{key}/
 
 ## 6. 单块展示与版本（回答"块能不能单独展示"）
 
-### 6.1 页面上"只看这一块"
+### 6.1 页面上"只看这一块"（**已实现**）
 
-不需要截图。iframe 本身按视口大小渲染，所以**平移 + 裁剪**就能精确取出一块：
+★ **不抽子树、不重载页面**。CSS / 字体 / 布局 / 脚本都依赖整页，把区域的 DOM
+抽出来重新挂一遍必然走形（丢了祖先的 flex/grid 上下文和样式作用域）。
 
-```tsx
-<div style={{ width: box.w, height: box.h, overflow: "hidden" }}>
-  <iframe style={{ width: vw, height: vh, transform: `translate(${-box.x}px, ${-box.y}px)` }} />
-</div>
+做法是**同一个 iframe 外面套一个裁剪窗口**（`components/pages/ArchiveCanvas.tsx`）：
+
+```
+stage（定位/滚动）
+  └─ crop        width = win.w × scale, overflow: hidden
+       └─ canvas  left = -win.x × scale
+            └─ iframe   width = vw, transform: scale(scale)
+            └─ children（区域叠加层 / 弹框，仅整页模式）
 ```
 
-多块 / 只看勾选的块：在 iframe 上盖一层遮罩，用 `clip-path: polygon()` 挖出选中的
-洞；或每个块一个裁剪容器并排（对比时用）。
+- 整页模式 `win = {0,0,vw,vh}`；单块模式 `win = region.box`。
+- **DOM 结构完全相同，只有 style 变** → 切换模式 iframe 不重载（实测页面里
+  挂的探针属性在切换后仍在），7MB 页面不会白屏重载，页面脚本状态也不丢。
+- 缩放：`fitScale(可见区, box)`，与整页同一条规矩 —— **只缩不放**（>100% 是
+  按像素拉伸，字会糊）；块比可见区小就 1:1 居中。
+- 单块视图**只读**：`iframe { pointer-events: none }`，误点不会把归档页导航走；
+  不画区域叠加层、不弹标注框。要改尺寸回整页。
 
-### 6.2 API 也支持"只要部分"
+入口与 URL：
+
+| 入口 | 行为 |
+|---|---|
+| 工具栏「区域 N ▾」每行的眼睛按钮 | 进入单块视图 |
+| `#/pages?arch=<key>&region=<encodeURIComponent(signature)>` | 直接打开 |
+
+- 存 **signature 不存序号**：分享出去指向"同一块"，而不是"第 3 块"（序号会变）。
+- 工具栏有 上一块 / 下一块（按 `regions.json` 顺序循环）、`n/N`、复制链接、
+  返回整页；`Esc` 也回整页（焦点在输入框时不抢 Esc）。
+- `signature` 找不到 → 明确提示"这个归档里没有该区域（可能已删除，或这一屏
+  的结构变了）"+ 返回按钮，**不静默回退**到整页或第一块。
+
+### 6.2 API 也支持"只要部分"（未做，保留设计）
 
 ```
 GET /api/archives/{key}/regions
@@ -223,7 +246,34 @@ GET /api/regions/compare?left={k1}&right={k2}&signature="div#dragTarget|block"
 
 所以"给块编个版本号再对比"不需要另建版本表 —— **归档 key + signature 就唯一确定一块的一版**。
 
-## 7. 块里的元素与 diff
+## 7. 区域作用域：定位 / 对比的坐标系（P3-2 契约）
+
+区域在**页面上**的位置会随内容变化（多一行、换一屏），所以跨快照对比必须按
+**区域左上角**对齐，不能按页面对齐。`lib/regions.ts` 提供纯函数：
+
+```ts
+interface RegionScope { archiveKey; signature; box: RegionBox; viewport: Viewport }
+toLocal(scope, p) / fromLocal(scope, p)        // 页面坐标 ⇄ 区域局部坐标
+locateInScope(scope, rect, "center"|"intersect") -> { local, inside, full }
+regionAt(regions, p)                            // 命中最小面积的那块；没命中 = null
+fitScale(avail, box)                            // 单块展示缩放（只缩不放）
+```
+
+- `regionAt` 命中多个取**面积最小**的：外栏包着内容栏时，点内容应该算内容那块。
+- 完全没命中返回 `null`，**不返回"最接近的一块"** —— 那会让"这块之外"永远有答案。
+- `locateInScope.full=false` 表示元素越界，UI 必须说出来，不能假装它在区域内。
+
+### 7.1 定位（未实现，契约已定）
+
+- 输入：区域 + 一个 Playwright selector（`>> nth=` / `xpath=` / `enter-frame`）。
+- 解析复用 `lib/preview/target-outline.ts` 的 `parsePlaywrightSelector` /
+  `queryInDocumentTree`（已经踩过的坑：xpath 跨 realm 的 `instanceof` 恒为
+  false，要用 `nodeType === 1`）。
+- 输出：`inside / partial / outside` + 区域局部坐标；越界时同时给页面坐标与
+  所属区域，**不裁剪、不假装在区域内**。
+- 高亮：在 iframe 内加 outline（同 `highlightTarget`），不做父层坐标换算。
+
+## 7.2 块里的元素与 diff
 
 每个区域内的元素（实时算，不落盘）：
 
@@ -249,9 +299,9 @@ grid/flex/web font 支持不全 —— 出来的 diff 会撒谎。
 | 入口 | 行为 |
 |---|---|
 | **编号角标** | 每块左上角只有编号：点击 → 编辑名称/类型/删除（框本身不拦鼠标，标注态也可点） |
-| **工具栏「区域 N」** | 下拉列出所有块（编号/名字/类型）：块重叠时靠它找；点行进编辑态 |
+| **工具栏「区域 N ▾」** | 下拉列出所有块（编号/名字/类型）：块重叠时靠它找；点行进编辑态，点眼睛进单块视图 |
 | **标注态点选** | 透明的 hit-layer：点击 = 标一块，拖框 = 标一组同级元素；点已标过的元素 = 进编辑态 |
-| **URL 深链** | `#/pages?arch=<key>&region=<signature>` —— 存 **signature 不存 id**，换归档/换快照后还能定位同一块 |
+| **单块视图** | `#/pages?arch=<key>&region=<signature>`：只显示这一块，上一块/下一块，Esc 回整页 |
 
 切换归档时：URL 里的 `signature` 在新归档里找不到 → 清空选中 + 提示
 "这个归档没有该区域（页面结构变了）"，**不静默落到第一块**。
@@ -291,9 +341,11 @@ grid/flex/web font 支持不全 —— 出来的 diff 会撒谎。
 
 | 阶段 | 内容 | 依赖 |
 |---|---|---|
-| **P2-1** | `lib/regions.ts`（纯函数 + 单测）+ 叠加框 + 右侧面板 + 点击高亮 + 每块 reason | 无（不落盘） |
-| **P2-2** | 保存/改名/删除/重算 + `POST /api/archives/{key}/regions` + 树徽章 + 单块 API | P2-1 |
-| **P2-3** | 跨快照配对 + 区域元素 diff + 并排对比视图 | P2-2 |
+| **P2-1** | `lib/regions.ts`（纯函数 + 单测）+ 叠加框 + 点击高亮 | 无（不落盘） |
+| **P2-2** | 保存/改名/删除/重算 + `PUT /api/archives/{key}/regions` + 树徽章 | P2-1 |
+| **P3-1** ✅ | `ArchiveCanvas` + 单块视图 + URL + 入口 + 只读 + `RegionScope` 纯函数 | P2-2 |
+| **P3-2** | 区域内元素清单（抽屉）+ 定位输入 + iframe 内高亮 | P3-1 |
+| **P3-3** | 跨快照配对 + 区域元素 diff + 并排对比视图 | P3-2 |
 
 ## 12. 还需要你定的
 

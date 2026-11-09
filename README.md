@@ -192,6 +192,13 @@ iframe 里做，后端只校验 + 落盘，**不生成任何框**。`regions.jso
 页面上只画边框 + **编号角标**（名字放在工具栏「区域 N」下拉里）；编辑态可拖
 8 个把手改框大小，保存才落盘。
 
+**单块视图（P3-1）**：`#/pages?arch=<key>&region=<signature>` 只显示这一块。
+实现是**同一个 iframe 换裁剪窗口**（`ArchiveCanvas`）：结构不变、只有 style 变，
+所以切换不重载页面；单块下只读（iframe 不吃鼠标），缩放只缩不放，
+工具栏有上下一块 / 复制链接 / 返回整页（`Esc`）。
+`RegionScope`（`toLocal/fromLocal/locateInScope/regionAt/fitScale`）是后续
+"定位 / 跨快照对比"的统一坐标系 —— 对比按**区域左上角**对齐而不是页面对齐。
+
 四个刻意的决定：
 
 - **不建表**。`trace_key` 本身就是内容哈希，归档同构于它即可：列表扫目录、删除 rmtree。

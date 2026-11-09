@@ -278,8 +278,7 @@ export function parentRegion(el: Element): Element {
   return el;
 }
 
-/** 区域颜色的唯一来源（叠加框 / 列表徽章 / 图例共用）。 */
-export const REGION_COLOR: Record<RegionKind, string> = {
+/** 区域颜色的唯一来源（叠加框 / 列表徽章 / 图例共用）。 */export const REGION_COLOR: Record<RegionKind, string> = {
   left_rail: "#4ade80",
   right_rail: "#f472b6",
   top_bar: "#60a5fa",
@@ -296,3 +295,88 @@ export const REGION_LABEL: Record<RegionKind, string> = {
   block: "区块",
   overlay: "浮层",
 };
+
+// ---------------------------------------------------------------------------
+// 区域作用域：单块展示 / 定位 / 对比共用的坐标系
+// ---------------------------------------------------------------------------
+
+/**
+ * 一块区域的"看世界的窗口"。
+ *
+ * ★ 为什么需要它：区域在**页面上**的位置会随内容变化（多一行、换一屏），
+ * 跨快照对比必须按**区域左上角**对齐，不能按页面对齐。所有"定位 / 对比"
+ * 都在这个坐标系里做，页面坐标只在进出边界时换算一次。
+ */
+export interface RegionScope {
+  archiveKey: string;
+  signature: string;
+  box: RegionBox;
+  viewport: Viewport;
+}
+
+/** 页面坐标 → 区域局部坐标（单位仍是页面 CSS px，不乘展示缩放）。 */
+export function toLocal(scope: RegionScope, p: { x: number; y: number }) {
+  return { x: p.x - scope.box.x, y: p.y - scope.box.y };
+}
+
+/** 区域局部坐标 → 页面坐标。 */
+export function fromLocal(scope: RegionScope, p: { x: number; y: number }) {
+  return { x: p.x + scope.box.x, y: p.y + scope.box.y };
+}
+
+/** 一个矩形在区域内的什么位置。`intersect` 只要求有交集，`center` 要求中心点在内。 */
+export function locateInScope(scope: RegionScope, rect: RegionBox, mode: "center" | "intersect") {
+  const local = toLocal(scope, { x: rect.x, y: rect.y });
+  const point =
+    mode === "center"
+      ? { x: rect.x + rect.w / 2, y: rect.y + rect.h / 2 }
+      : { x: rect.x, y: rect.y };
+  const l = toLocal(scope, point);
+  const insidePoint =
+    l.x >= 0 && l.y >= 0 && l.x <= scope.box.w && l.y <= scope.box.h;
+  const overlap =
+    rect.x < scope.box.x + scope.box.w &&
+    rect.x + rect.w > scope.box.x &&
+    rect.y < scope.box.y + scope.box.h &&
+    rect.y + rect.h > scope.box.y;
+  return {
+    local: { x: local.x, y: local.y, w: rect.w, h: rect.h },
+    inside: mode === "center" ? insidePoint : overlap,
+    /** 元素是否完全落在区域内（越界时 UI 必须说出来，不能假装在区域内）。 */
+    full:
+      local.x >= 0 &&
+      local.y >= 0 &&
+      local.x + rect.w <= scope.box.w &&
+      local.y + rect.h <= scope.box.h,
+  };
+}
+
+/**
+ * 页面坐标落在哪一块上。
+ *
+ * 命中多个时取**面积最小**的那块：外栏包着内容栏时，点内容应该算内容那块。
+ * 完全没命中返回 `null`（不返回"最接近的一块"—— 那会让"这块之外"永远有答案）。
+ */
+export function regionAt(
+  regions: { id: string; signature: string; box: RegionBox; name?: string }[],
+  p: { x: number; y: number },
+) {
+  let best: (typeof regions)[number] | null = null;
+  for (const r of regions) {
+    const b = r.box;
+    if (p.x < b.x || p.y < b.y || p.x > b.x + b.w || p.y > b.y + b.h) continue;
+    if (!best || b.w * b.h < best.box.w * best.box.h) best = r;
+  }
+  return best;
+}
+
+/**
+ * 单块视图的展示缩放。
+ *
+ * 和整页视图同一条规矩：**只缩不放**（>100% 是把布局按像素拉伸，字会糊）。
+ * 区域比可见区大就缩，比它小就 1:1 居中。
+ */
+export function fitScale(avail: { w: number; h: number }, box: RegionBox, pad = 24): number {
+  if (avail.w <= 0 || avail.h <= 0) return 1;
+  return Math.min(1, (avail.w - pad) / box.w, (avail.h - pad) / box.h);
+}

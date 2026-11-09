@@ -81,6 +81,17 @@
   ★ 工具栏「区域 N」是下拉入口：按编号列出所有块（名字 / 类型 / 成员数），点一行进编辑态。
   ★ 区域必须锚定 DOM 元素（选择器 + 跨快照 `signature`），不能是自由矩形 ——
   否则下一屏没法找到"同一块"。
+- **单块视图（P3-1）**：`#/pages?arch=<key>&region=<signature>` 只显示这一块。
+  ★ **同一个 iframe 换个裁剪窗口**（`components/pages/ArchiveCanvas.tsx`），不是把区域的
+  DOM 抽出来重画 —— 抽出来会丢祖先的 flex/grid 上下文和样式作用域，还要重载 7MB 页面。
+  结构不变、只有 style 变，所以切模式 **iframe 不重载**（页面脚本状态也保留）。
+  缩放只缩不放；**只读**（`iframe { pointer-events: none }`，误点不会把归档页导航走）。
+  工具栏：返回整页 / 上下一块 / `n/N` / 复制链接；`Esc` 回整页。
+  URL 存 signature 不存序号（分享指向"同一块"，序号在不同快照会变）；
+  找不到该区域时明确提示，**不静默回退**。
+- **区域作用域**：`lib/regions.ts` 的 `RegionScope` + `toLocal/fromLocal/locateInScope/
+  regionAt/fitScale` 是后续"定位 / 跨快照对比"的统一坐标系 —— 对比按区域左上角对齐，
+  不按页面对齐（内容变化会让页面坐标整体漂移）。
 - **预览按记录视口渲染**：`viewport_w/h` + `transform: scale()`，不是拉伸铺满。
   区域坐标相对视口才有意义，拉伸会让同一块在不同窗口落到不同位置。
   **只缩不放**（>100% 是把 iframe 布局按像素拉伸，字会糊）；窗口比页面宽就 1:1 居中。

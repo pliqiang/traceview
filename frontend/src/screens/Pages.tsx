@@ -1,9 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   ExternalLink,
+  Eye,
   Globe,
+  Link2,
   PencilRuler,
   Plus,
   Trash2,
@@ -12,6 +16,7 @@ import {
 import { Shell } from "@/components/Shell";
 import { Failed, Loading } from "@/components/States";
 import { AddSnapshotDialog } from "@/components/pages/AddSnapshotDialog";
+import { ArchiveCanvas } from "@/components/pages/ArchiveCanvas";
 import { RegionOverlay } from "@/components/pages/RegionOverlay";
 import { RegionPopover } from "@/components/pages/RegionPopover";
 import {
@@ -34,6 +39,7 @@ import type {
 import { num } from "@/lib/format";
 import {
   boxOf,
+  fitScale,
   groupSignature,
   REGION_COLOR,
   REGION_LABEL,
@@ -48,22 +54,24 @@ import { navigate, useRoute } from "@/lib/router";
  * DOM 页面归档台。
  *
  * ```
- * ┌─ 侧边栏 ─┬─ URL 目录 300px ──┬─ DOM 展示 ─────────────────┬─ 区域 ──┐
- * │ 230px    │ example.com  12   │ [URL] [区域 5][标注][删除]  │ 1 左栏  │
- * │ TRACE    │   /dashboard  5   │ ┌────────────────────────┐ │ 2 主区  │
- * │  导入列表│     traceA after@29│ │ 归档页（按记录视口渲染）│ │ 3 右栏  │
- * │  操作详情│   /users/:id  7   │ │  + 区域框（默认显示）   │ │ [保存]  │
- * │  DOM 页面│     traceB after@4 │ └────────────────────────┘ │         │
- * └──────────┴───────────────────┴────────────────────────────┴─────────┘
+ * ┌─ 侧边栏 ─┬─ URL 目录 300px ──┬─ DOM 展示 ────────────────────────────┐
+ * │ 230px    │ example.com  12   │ [URL] [区域 5▾][标注][新窗口][删除]   │
+ * │ TRACE    │   /dashboard  5   │ ┌───────────────────────────────────┐ │
+ * │  导入列表│     traceA after@29│ │ 归档页（按记录视口渲染）+ 区域框  │ │
+ * │  操作详情│   /users/:id  7   │ │ 点区域可"单独查看" → 只显示这一块 │ │
+ * │  DOM 页面│     traceB after@4 │ └───────────────────────────────────┘ │
+ * └──────────┴───────────────────┴───────────────────────────────────────┘
  * ```
  *
- * 三个刻意的设计：
+ * 四个刻意的设计：
  *
  * 1. **树是归档的投影**：节点存在 ⇔ 有归档挂在它下面。
  * 2. **中间只展示归档页**：看到的东西 = 存下来的东西。
  * 3. **预览按"记录的视口"渲染**（`viewport_w/h` + `scale`），不是拉伸铺满。
  *    区域框是按视口坐标存的，拉伸渲染会让"同一块"在不同窗口下落在不同位置 ——
  *    那等于每次看图都要重新对齐一次。
+ * 4. **单块视图 = 同一个 iframe 换个裁剪窗口**（`?region=<signature>`），
+ *    不是把区域的 DOM 抽出来重画：抽出来必然丢样式上下文、还要重载 7MB 页面。
  */
 export function Pages() {
   const route = useRoute();
@@ -98,6 +106,8 @@ export function Pages() {
   const [zoom, setZoom] = useState<"fit" | "1">("fit");
   /** 工具栏「区域 N」的下拉：存在的块太多、又互相重叠时，按编号找它/删它。 */
   const [regionMenu, setRegionMenu] = useState(false);
+  /** 单块视图里"已复制链接"的瞬时反馈（1.5s 后自动收回）。 */
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
 
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -156,13 +166,61 @@ export function Pages() {
   //   （此时靠外层滚动看局部，不做拖拽平移 —— 拖拽会和标注点选冲突）。
   // ★ 只缩不放：放大到 >100% 是把 iframe 布局结果按像素拉伸，字会糊。
   //   窗口比页面还宽时保持 1:1 居中（留白比糊字好）。
-  const fitScale =
+  const pageScale =
     stage.w > 0 && stage.h > 0
       ? Math.min(1, (stage.w - 24) / vw, (stage.h - 24) / vh)
       : 0.5;
-  const scale = zoom === "1" ? 1 : fitScale;
 
   const saved = regionsQuery.data?.regions ?? [];
+
+  /**
+   * 单块视图：URL 里带 `region=<signature>`。
+   *
+   * 用 **signature** 不用 id —— id 只在一次切分里唯一，换快照/换归档就失效；
+   * 分享出去的链接要指向"同一块"而不是"第 3 块"。
+   */
+  const focusedSignature = route.params.get("region") ?? "";
+  const focused = focusedSignature
+    ? saved.find((r) => r.signature === focusedSignature) ?? null
+    : null;
+  /** URL 指了区域但这屏没有（删了 / 换屏了）：必须说出来，不能静默回退。 */
+  const focusMissing = focusedSignature !== "" && !regionsQuery.isLoading && !focused;
+  /** 单块模式下要显示的窗口；整页模式 = 整个视口。 */
+  const win: RegionBox = focused ? focused.box : { x: 0, y: 0, w: vw, h: vh };
+  // 单块：按框的大小适配可见区（只缩不放）；整页：1:1 开关照旧
+  const scale = focused
+    ? fitScale({ w: stage.w, h: stage.h }, focused.box)
+    : zoom === "1"
+      ? 1
+      : pageScale;
+
+  const focusIndex = focused ? saved.findIndex((r) => r.id === focused.id) : -1;
+  const gotoRegion = (i: number) => {
+    const next = saved[(i + saved.length) % saved.length];
+    if (next) navigate(`/pages?arch=${selectedKey}&region=${encodeURIComponent(next.signature)}`);
+  };
+  const exitFocus = () => navigate(`/pages?arch=${selectedKey}`);
+
+  // 进单块视图：退出标注（那句话在单块里没意义），Esc 回整页
+  useEffect(() => {
+    if (!focusedSignature) return;
+    setAnnotating(false);
+    setPending(null);
+    setRegionMenu(false);
+  }, [focusedSignature]);
+
+  useEffect(() => {
+    if (!focusedSignature) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      // 焦点在输入框里时不抢 Esc（比如将来单块里的定位输入）
+      const t = e.target as HTMLElement | null;
+      if (t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
+      navigate(`/pages?arch=${selectedKey}`);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [focusedSignature, selectedKey]);
 
   const startAnnotate = () => {
     // 区域还没加载完就进标注，保存时会把已有区域当成"没传"覆盖掉
@@ -323,7 +381,84 @@ export function Pages() {
         <div className="flex min-w-0 flex-1 flex-col bg-preview">
           {selected ? (
             <>
-              <div className="flex h-9 shrink-0 items-center gap-2 border-b border-border bg-card px-3">
+              {focused ? (
+                /* 单块视图的工具栏：只有"这一块"相关的东西 */
+                <div className="flex h-9 shrink-0 items-center gap-2 border-b border-border bg-card px-3">
+                  <button
+                    type="button"
+                    onClick={exitFocus}
+                    className="flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-2xs text-faint-foreground hover:bg-accent hover:text-foreground"
+                    title="返回整页（Esc）"
+                  >
+                    <ChevronLeft className="h-3 w-3" />
+                    整页
+                  </button>
+                  <span
+                    className="mono shrink-0 rounded-sm px-1 text-[10px] font-semibold"
+                    style={{
+                      background: REGION_COLOR[focused.kind as RegionKind] ?? REGION_COLOR.block,
+                      color: "#0b1210",
+                    }}
+                  >
+                    {focusIndex + 1}
+                  </span>
+                  <span className="min-w-0 truncate text-2xs font-medium text-foreground">
+                    {focused.name || REGION_LABEL[focused.kind as RegionKind]}
+                  </span>
+                  <span className="shrink-0 text-2xs text-faint-foreground">
+                    {REGION_LABEL[focused.kind as RegionKind]}
+                  </span>
+                  <span className="mono shrink-0 text-2xs text-faint-foreground">
+                    {focused.box.w}×{focused.box.h}
+                  </span>
+                  {focused.members && focused.members.length > 1 ? (
+                    <span className="shrink-0 text-2xs text-faint-foreground">
+                      {focused.members.length} 元素
+                    </span>
+                  ) : null}
+                  <span className="flex-1" />
+                  <div className="flex shrink-0 items-center rounded border border-border">
+                    <button
+                      type="button"
+                      onClick={() => gotoRegion(focusIndex - 1)}
+                      className="rounded-l p-0.5 text-faint-foreground hover:bg-accent hover:text-foreground"
+                      title="上一块"
+                    >
+                      <ChevronLeft className="h-3 w-3" />
+                    </button>
+                    <span className="mono px-1 text-2xs text-faint-foreground">
+                      {focusIndex + 1}/{saved.length}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => gotoRegion(focusIndex + 1)}
+                      className="rounded-r p-0.5 text-faint-foreground hover:bg-accent hover:text-foreground"
+                      title="下一块"
+                    >
+                      <ChevronRight className="h-3 w-3" />
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const url = `${window.location.origin}${window.location.pathname}#/pages?arch=${selectedKey}&region=${encodeURIComponent(focused.signature)}`;
+                      // 剪贴板在没有 HTTPS / 没授权的环境会失败：失败就如实说"复制失败"，
+                      // 不能显示"已复制"却什么也没写进去。
+                      navigator.clipboard?.writeText(url).then(
+                        () => setCopyState("copied"),
+                        () => setCopyState("failed"),
+                      ) ?? setCopyState("failed");
+                      window.setTimeout(() => setCopyState("idle"), 1600);
+                    }}
+                    className="flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-2xs text-faint-foreground hover:bg-accent hover:text-foreground"
+                    title="复制这一块的链接（指向同一块，不是第几块）"
+                  >
+                    <Link2 className="h-3 w-3" />
+                    {copyState === "copied" ? "已复制" : copyState === "failed" ? "复制失败" : "链接"}
+                  </button>
+                </div>
+              ) : (
+                <div className="flex h-9 shrink-0 items-center gap-2 border-b border-border bg-card px-3">
                 <Globe className="h-3.5 w-3.5 shrink-0 text-faint-foreground" />
                 <span
                   className="mono min-w-0 flex-1 truncate text-2xs text-foreground"
@@ -376,31 +511,49 @@ export function Pages() {
                         saved.map((region, i) => {
                           const color = REGION_COLOR[region.kind as RegionKind] ?? REGION_COLOR.block;
                           return (
-                            <button
+                            <div
                               key={region.id}
-                              type="button"
-                              onClick={() => {
-                                setRegionMenu(false);
-                                openRegion(region);
-                              }}
-                              className="flex w-full items-center gap-2 rounded px-1.5 py-1 text-left text-2xs hover:bg-accent"
-                              title={`${region.box.w}×${region.box.h} · ${region.sel}`}
+                              className="flex items-center gap-1 rounded px-1 hover:bg-accent"
                             >
-                              <span
-                                className="mono shrink-0 rounded-sm px-1 text-[10px] font-semibold"
-                                style={{ background: color, color: "#0b1210" }}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setRegionMenu(false);
+                                  openRegion(region);
+                                }}
+                                className="flex min-w-0 flex-1 items-center gap-2 py-1 text-left text-2xs"
+                                title={`${region.box.w}×${region.box.h} · ${region.sel}`}
                               >
-                                {i + 1}
-                              </span>
-                              <span className="min-w-0 flex-1 truncate text-foreground">
-                                {region.name || REGION_LABEL[region.kind as RegionKind]}
-                              </span>
-                              <span className="shrink-0 text-faint-foreground">
-                                {region.members && region.members.length > 1
-                                  ? `${region.members.length} 元素`
-                                  : region.kind}
-                              </span>
-                            </button>
+                                <span
+                                  className="mono shrink-0 rounded-sm px-1 text-[10px] font-semibold"
+                                  style={{ background: color, color: "#0b1210" }}
+                                >
+                                  {i + 1}
+                                </span>
+                                <span className="min-w-0 flex-1 truncate text-foreground">
+                                  {region.name || REGION_LABEL[region.kind as RegionKind]}
+                                </span>
+                                <span className="shrink-0 text-faint-foreground">
+                                  {region.members && region.members.length > 1
+                                    ? `${region.members.length} 元素`
+                                    : region.kind}
+                                </span>
+                              </button>
+                              {/* 单独查看：把这块裁出来（单块视图），不重载页面 */}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setRegionMenu(false);
+                                  navigate(
+                                    `/pages?arch=${selectedKey}&region=${encodeURIComponent(region.signature)}`,
+                                  );
+                                }}
+                                className="shrink-0 rounded p-0.5 text-faint-foreground hover:bg-accent hover:text-foreground"
+                                title="单独查看这一块"
+                              >
+                                <Eye className="h-3 w-3" />
+                              </button>
+                            </div>
                           );
                         })
                       )}
@@ -443,73 +596,95 @@ export function Pages() {
                 >
                   <Trash2 className="h-3 w-3" />
                 </button>
-              </div>
-
-              <div
-                ref={stageRef}
-                className={
-                  "relative min-h-0 flex-1 overflow-auto p-3 " +
-                  (zoom === "1" ? "" : "grid place-items-center overflow-hidden")
-                }
-              >
-                <div
-                  className="relative overflow-hidden bg-white shadow-lg ring-1 ring-border-strong/40"
-                  style={{ width: vw * scale, height: vh * scale }}
-                >
-                  <iframe
-                    ref={iframeRef}
-                    key={selected.manifest.archive_key}
-                    src={api.archivePageUrl(selected.manifest.archive_key)}
-                    title="归档页面"
-                    sandbox="allow-same-origin allow-scripts"
-                    style={{
-                      width: vw,
-                      height: vh,
-                      border: 0,
-                      background: "#fff",
-                      display: "block",
-                      transform: `scale(${scale})`,
-                      transformOrigin: "top left",
-                    }}
-                  />
-                  <RegionOverlay
-                    iframe={iframeRef}
-                    scale={scale}
-                    regions={saved}
-                    annotating={annotating}
-                    editing={pending?.existing ? { id: pending.existing.id, box: pending.box } : null}
-                    draft={pending && !pending.existing ? pending.box : null}
-                    viewport={{ w: vw, h: vh }}
-                    onPick={handlePick}
-                    onRegionClick={openRegion}
-                    onResize={(box) => setPending((p) => (p ? { ...p, box } : p))}
-                  />
-                  {pending ? (
-                    <RegionPopover
-                      box={pending.box}
-                      sel={pending.sel}
-                      kind={pending.kind}
-                      members={pending.members?.length}
-                      anchor={pending.anchor}
-                      bounds={{ w: vw * scale, h: vh * scale }}
-                      existing={pending.existing}
-                      saving={saveRegions.isPending}
-                      error={
-                        saveRegions.error ? (saveRegions.error as Error).message : null
-                      }
-                      onCancel={() => setPending(null)}
-                      onSave={commitRegion}
-                      onDelete={deleteRegion}
-                    />
-                  ) : null}
                 </div>
-              </div>
+              )}
+
+              <ArchiveCanvas
+                key={selected.manifest.archive_key}
+                stageRef={stageRef}
+                iframeRef={iframeRef}
+                src={api.archivePageUrl(selected.manifest.archive_key)}
+                title="归档页面"
+                viewport={{ w: vw, h: vh }}
+                window={win}
+                scale={scale}
+                scroll={!focused && zoom === "1"}
+                interactive={!focused}
+              >
+                {/* 单块视图里不放叠加层/弹框：那块就是全部内容，再画框只会挡视线 */}
+                {focused ? null : (
+                  <>
+                    <RegionOverlay
+                      iframe={iframeRef}
+                      scale={scale}
+                      regions={saved}
+                      annotating={annotating}
+                      editing={
+                        pending?.existing ? { id: pending.existing.id, box: pending.box } : null
+                      }
+                      draft={pending && !pending.existing ? pending.box : null}
+                      viewport={{ w: vw, h: vh }}
+                      onPick={handlePick}
+                      onRegionClick={openRegion}
+                      onResize={(box) => setPending((p) => (p ? { ...p, box } : p))}
+                    />
+                    {pending ? (
+                      <RegionPopover
+                        box={pending.box}
+                        sel={pending.sel}
+                        kind={pending.kind}
+                        members={pending.members?.length}
+                        anchor={pending.anchor}
+                        bounds={{ w: vw * scale, h: vh * scale }}
+                        existing={pending.existing}
+                        saving={saveRegions.isPending}
+                        error={saveRegions.error ? (saveRegions.error as Error).message : null}
+                        onCancel={() => setPending(null)}
+                        onSave={commitRegion}
+                        onDelete={deleteRegion}
+                      />
+                    ) : null}
+                  </>
+                )}
+              </ArchiveCanvas>
+
+              {focusMissing ? (
+                <div className="flex shrink-0 items-center gap-2 border-t border-warning/40 bg-warning/10 px-3 py-1 text-2xs text-warning">
+                  <AlertTriangle className="h-3 w-3 shrink-0" />
+                  <span className="min-w-0 flex-1 truncate">
+                    这个归档里没有该区域（可能已删除，或这一屏的结构变了）
+                  </span>
+                  <button
+                    type="button"
+                    onClick={exitFocus}
+                    className="shrink-0 rounded border border-warning/50 px-1.5 py-0.5 hover:bg-warning/20"
+                  >
+                    返回整页
+                  </button>
+                </div>
+              ) : null}
 
               {/* 状态栏高度固定：标注提示复用这一行而不是再插一行 ——
                   多一行会把预览区压矮 12px，页面在"点标注"的瞬间整屏上移，
                   正要点的元素就跑了。 */}
               <div className="flex h-7 shrink-0 items-center gap-3 border-t border-border bg-card px-3 text-2xs text-faint-foreground">
-                {annotating ? (
+                {focused ? (
+                  <>
+                    <span className="mono" title={focused.signature}>
+                      区域 {focusIndex + 1}/{saved.length}
+                    </span>
+                    <span>
+                      {focused.box.w}×{focused.box.h}
+                    </span>
+                    <span>
+                      页面 {vw}×{vh} · 显示 {Math.round(scale * 100)}%
+                    </span>
+                    <span className="min-w-0 flex-1 truncate" title={focused.sel}>
+                      {focused.sel}
+                    </span>
+                    <span>只读 · Esc 回整页</span>
+                  </>
+                ) : annotating ? (
                   <>
                     <PencilRuler className="h-3 w-3 shrink-0 text-primary" />
                     <span className="min-w-0 flex-1 truncate text-primary">
