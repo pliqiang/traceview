@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { Loader2, Plus } from "lucide-react";
+import { AlertTriangle, Loader2, Plus, SquareDashed } from "lucide-react";
 
 import type { ArchiveLocator } from "@/lib/api/types";
 import { PanelShell, panelRowClass } from "@/components/ui/panel";
@@ -14,6 +14,10 @@ import { PanelShell, panelRowClass } from "@/components/ui/panel";
  * 一条定位的显示重点：**人填的名字** > 文本 > selector。名字为空时用文本/tag
  * 兜底，因为没命名之前 selector 往往长到看不出差别（实测列表 46 条 selector
  * 里前 20 个字符全一样）。
+ *
+ * ★ 描框（画布上给元素套 outline）的开关放在这里，因为它是"这一列在画布上的
+ *   投影"，属于定位列表自己的事。状态不在面板里（`outlineAll` 由调用方持有）：
+ *   面板依旧只报告意图。
  */
 export function LocatorListPanel({
   locators,
@@ -24,6 +28,10 @@ export function LocatorListPanel({
   onSelect,
   onCollect,
   onClose,
+  onHover,
+  outlineAll,
+  onToggleOutlineAll,
+  outlineNote,
   title = "定位",
   emptyHint = "这块还没有定位。点上面的「采集」把区域里的元素收集进来。",
 }: {
@@ -37,6 +45,16 @@ export function LocatorListPanel({
   onCollect?: () => void;
   /** 关闭这个面板（由容器提供；不传就不显示 ×）。 */
   onClose?: () => void;
+  /** 悬停某一行（画布连线要跟着这个走）；离开任一行为 null。 */
+  onHover?: (id: string | null) => void;
+  /** 是否给这块的**全部**定位描框；不传就不显示这个开关。 */
+  outlineAll?: boolean;
+  onToggleOutlineAll?: () => void;
+  /**
+   * 描框结果的一句话说明。**必须能说出"没标上几条"** ——
+   * 只报"标了 N 条"会让用户以为全都标上了。
+   */
+  outlineNote?: string | null;
   title?: string;
   emptyHint?: string;
 }) {
@@ -53,6 +71,27 @@ export function LocatorListPanel({
       count={locators.length}
       actions={
         <span className="flex shrink-0 items-center gap-0.5" onPointerDown={(e) => e.stopPropagation()}>
+          {onToggleOutlineAll ? (
+            <button
+              type="button"
+              data-tv-outline-all={outlineAll ? "1" : "0"}
+              onClick={onToggleOutlineAll}
+              className={
+                "flex items-center gap-0.5 rounded px-1 py-0.5 text-2xs transition-colors " +
+                (outlineAll
+                  ? "bg-primary/15 text-primary"
+                  : "text-faint-foreground hover:bg-accent hover:text-foreground")
+              }
+              title={
+                outlineAll
+                  ? "已给全部定位描框。点击改为只描选中的那一条"
+                  : "给这块的所有定位在画布上描框（点中的那条换橙色）"
+              }
+            >
+              <SquareDashed className="h-3 w-3" />
+              描框
+            </button>
+          ) : null}
           {onCollect ? (
             <button
               type="button"
@@ -86,6 +125,16 @@ export function LocatorListPanel({
         </span>
       }
     >
+      {/* 描框结果：标了几条 / 几条没标上（必须说得出"没标上的"） */}
+      {outlineNote ? (
+        <div
+          data-tv-outline-note="1"
+          className="flex items-start gap-1 border-b border-warning/30 bg-warning/10 px-2 py-1 text-[10px] leading-snug text-warning"
+        >
+          <AlertTriangle className="mt-px h-2.5 w-2.5 shrink-0" />
+          <span className="min-w-0 flex-1">{outlineNote}</span>
+        </div>
+      ) : null}
       <div className="p-1">
         {loading ? (
           <div className="flex items-center justify-center py-6">
@@ -106,6 +155,8 @@ export function LocatorListPanel({
                 type="button"
                 data-tvr-locator={loc.id}
                 onClick={() => onSelect(loc)}
+                onMouseEnter={() => onHover?.(loc.id)}
+                onMouseLeave={() => onHover?.(null)}
                 title={loc.selector}
                 className={
                   panelRowClass(active, "mb-0.5 items-start") + (loc.enabled ? "" : " opacity-50")

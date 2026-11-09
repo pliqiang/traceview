@@ -17,6 +17,8 @@ import { Shell } from "@/components/Shell";
 import { AddSnapshotDialog } from "@/components/pages/AddSnapshotDialog";
 import { ArchiveCanvas } from "@/components/pages/ArchiveCanvas";
 import { LocatorDetailPanel } from "@/components/pages/LocatorDetailPanel";
+import { LocatorLinkOverlay } from "@/components/pages/LocatorLinkOverlay";
+import { LocatorOutline } from "@/components/pages/LocatorOutline";
 import { LocatorListPanel } from "@/components/pages/LocatorListPanel";
 import { PageTreePane } from "@/components/pages/PageTreePane";
 import { RegionListPanel } from "@/components/pages/RegionListPanel";
@@ -43,6 +45,7 @@ import type {
 } from "@/lib/api/types";
 import { useFlag } from "@/lib/use-flag";
 import { readNum, writeNum } from "@/lib/memory";
+import type { LocatorMarkResult } from "@/lib/preview/target-outline";
 import { num } from "@/lib/format";
 import {
   boxOf,
@@ -357,9 +360,49 @@ export function Pages() {
   const [activeLocatorId, setActiveLocatorId] = useState<string | null>(null);
   const activeLocator = regionLocators.find((l) => l.id === activeLocatorId) ?? null;
 
+  /**
+   * 描框：`outlineAll` 控制"这块的全部定位都描"还是"只描选中的那条"。
+   * `hoveredLocatorId` 只为了连线（悬停项也画一条）。
+   * `markResult` 是描框的**回执**：标上几条、哪几条没标上、每条元素的矩形。
+   */
+  const [outlineAll, , toggleOutlineAll] = useFlag("pages-outline-all", false);
+  const [hoveredLocatorId, setHoveredLocatorId] = useState<string | null>(null);
+  const [markResult, setMarkResult] = useState<LocatorMarkResult | null>(null);
+
+  /**
+   * ★ 不要用 effect 去"重置" `markResult`。
+   *
+   * 试过 `useEffect(() => setMarkResult(null), [focused?.id, outlineAll, activeLocatorId])`，
+   * 结果描框回执和连线**全都消失**：React 的 effect 是**子先父后**，
+   * `LocatorOutline`（子）先跑 apply → 回调写入新结果，紧接着这里的 effect
+   * 把它清成 null。表现是"框画上了、面板却说不出标了几条、连线一条没有"。
+   *
+   * 现在不重置：`LocatorOutline` 每次 apply 都会用新结果覆盖，天然是最新的；
+   * 而这块面板只在 `focused` 时才渲染，所以旧结果不会挂到另一块区域上。
+   */
+
+  /**
+   * 描框结果的一句话说明。**必须同时说标上的和没标上的** ——
+   * 只说"已描框 29 条"会让人以为全都画上了，而实际可能少 3 条。
+   */
+  const outlineNote = (() => {
+    if (!markResult) return null;
+    const { marked, missing } = markResult;
+    if (missing.length === 0) {
+      return outlineAll ? `已描框 ${marked} 条` : null;
+    }
+    const none = missing.filter((m) => m.reason === "none").length;
+    const amb = missing.filter((m) => m.reason === "ambiguous").length;
+    const why: string[] = [];
+    if (none) why.push(`${none} 条在这一屏里找不到元素`);
+    if (amb) why.push(`${amb} 条的选择器命中多个、指不准是哪个`);
+    return `已描框 ${marked} 条；${why.join("，")}（未描框）`;
+  })();
+
   // 换区域时清空选中：上一条定位属于上一块，留着会让右边详情看起来"错位"
   useEffect(() => {
     setActiveLocatorId(null);
+    setHoveredLocatorId(null);
   }, [focused?.id]);
 
   /** 采集当前区域里的元素：几何在 iframe 里现算，父窗口不知道坐标。 */
@@ -948,6 +991,23 @@ export function Pages() {
                     scroll={!focused && zoom === "1"}
                     interactive={!focused}
                   >
+                    {/*
+                      ★ 定位描框挂在**这道门禁之外**：下面那组（区域叠加层/标注弹框）
+                        只在整页视图渲染（`focused ? null`），而定位面板恰好只在
+                        `focused` 时才存在 —— 把描框塞进那个分支会整层不渲染，
+                        而且**不报任何错**（代码都在，界面上什么都没有）。
+                      ★ 描框本身是注入 iframe 的 outline，返回 null，不参与布局。
+                    */}
+                    {focused ? (
+                      <LocatorOutline
+                        iframe={iframeRef}
+                        locators={regionLocators}
+                        activeId={activeLocatorId}
+                        showAll={outlineAll}
+                        onResult={setMarkResult}
+                      />
+                    ) : null}
+
                     {/* 单块视图里不放叠加层/弹框：那块就是全部内容，再画框只会挡视线 */}
                     {focused ? null : (
                       <>
@@ -1013,6 +1073,10 @@ export function Pages() {
                       canCollect
                       onSelect={selectLocator}
                       onCollect={handleCollect}
+                      onHover={setHoveredLocatorId}
+                      outlineAll={outlineAll}
+                      onToggleOutlineAll={toggleOutlineAll}
+                      outlineNote={outlineNote}
                       onClose={() => {
                         setShowLocators(false);
                         setShowDetail(false);
@@ -1039,6 +1103,10 @@ export function Pages() {
                       canCollect
                       onSelect={selectLocator}
                       onCollect={handleCollect}
+                      onHover={setHoveredLocatorId}
+                      outlineAll={outlineAll}
+                      onToggleOutlineAll={toggleOutlineAll}
+                      outlineNote={outlineNote}
                       onClose={() => {
                         // 详情是定位的附属：列表关了，详情留着就是孤儿
                         setShowLocators(false);
@@ -1082,6 +1150,23 @@ export function Pages() {
                   </MovablePanel>
                 ) : null}
               </div>
+
+              {/*
+                列表行 ↔ 画布框的连线。
+                ★ 必须是独立的 `fixed` 全屏层：画布叠加层在 `crop{overflow:hidden}`
+                  里，线要伸到画布外的列表项上，塞进去一端必然被裁掉。
+                ★ 行 DOM 用 `data-tvr-locator` 现查而不是传 ref 上来 —— 面板本身
+                  不该知道"有人要在外面画线连它"，那会把面板的边界打穿。
+              */}
+              {focused && showLocators ? (
+                <LocatorLinkOverlay
+                  boxes={markResult?.boxes ?? []}
+                  iframe={iframeRef}
+                  scale={scale}
+                  activeId={activeLocatorId}
+                  hoveredId={hoveredLocatorId}
+                />
+              ) : null}
 
               {/* 状态栏高度固定：标注提示复用这一行而不是再插一行 ——
                   多一行会把预览区压矮 12px，页面在"点标注"的瞬间整屏上移，

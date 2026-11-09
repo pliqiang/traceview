@@ -257,3 +257,205 @@ export function highlightTarget(doc: Document | null, parsed: ParsedSelector): b
 export function iframeDocument(frame: HTMLIFrameElement | null): Document | null {
   return frame ? safeDocument(frame) : null;
 }
+
+// ---------------------------------------------------------------------------
+// 定位描框（多条一起标）
+// ---------------------------------------------------------------------------
+
+/**
+ * 为什么描框也注入 iframe、而不是像区域框那样画在父窗口：
+ *
+ * 1. **跟着元素走**：父窗口要自己乘 `scale`、算 `win.x` 平移，缩放或裁剪窗口
+ *    一变就得全套重算；`outline` 由页面自己跟着元素，天然正确。
+ * 2. **不被裁剪**：父窗口那层在 `crop{overflow:hidden}` 里，元素贴着区域边缘时
+ *    框会被切掉一半；iframe 内的 outline 不受影响。
+ * 3. **与操作详情同一套**：`highlightTarget()` 已经验证过这条路（需求就是
+ *    "参考操作详情的逻辑，直接复用"），这里只是把"标 1 个"扩成"标 N 个"。
+ *
+ * 代价：页面自己的 `outline:none !important` 可能顶掉 —— 用 `!important` 加在
+ * 同优先级上已覆盖绝大多数；这是只读预览，可接受。
+ */
+export interface LocatorMark {
+  id: string;
+  selector: string;
+  /** 已停用：框要弱化，但**不隐藏**（列表里还看得见它）。 */
+  disabled?: boolean;
+}
+
+export interface LocatorMiss {
+  id: string;
+  selector: string;
+  /**
+   * 没标的**原因**。两者必须分开说：
+   * - `none`：这一屏里找不到这个元素（改版了 / 换了快照）
+   * - `ambiguous`：选择器命中多个，指哪一个是猜的
+   */
+  reason: "none" | "ambiguous";
+}
+
+export interface LocatorMarkBox {
+  id: string;
+  selector: string;
+  /** 元素在自己文档里的矩形（页面坐标，未乘展示缩放）。 */
+  rect: { x: number; y: number; w: number; h: number };
+  /** 元素所在的文档，连线换算时要拿它的 frame 去对。 */
+  frame: Document;
+}
+
+export interface LocatorMarkResult {
+  marked: number;
+  missing: LocatorMiss[];
+  boxes: LocatorMarkBox[];
+}
+
+const LOC_STYLE_ID = "tv-locator-mark";
+
+/**
+ * 定位描框的样式。
+ *
+ * ★ 停用项用**虚线 + 半透明描边**，绝不给元素加 `opacity` —— 那会把页面本身
+ *   画淡，等于篡改预览内容（用户会以为那一块在归档里本来就是淡的）。
+ *   只有"框"变淡，元素像素不动。
+ */
+const LOC_CSS =
+  '[data-tv-loc="1"]{' +
+  "outline:1px solid #6366f1 !important;" +
+  "outline-offset:-1px !important;" +
+  "}" +
+  '[data-tv-loc-active="1"]{' +
+  "outline:2px solid #f97316 !important;" +
+  "outline-offset:-1px !important;" +
+  "box-shadow:0 0 0 1px rgba(255,255,255,.9) !important;" +
+  "}" +
+  '[data-tv-loc-off="1"]{' +
+  "outline-style:dashed !important;" +
+  "outline-color:rgba(99,102,241,.45) !important;" +
+  "}";
+
+/** 清掉上一次的所有标记（标记可能散落在多个文档里）。 */
+function clearMarks(doc: Document): void {
+  for (const attr of ["data-tv-loc", "data-tv-loc-active", "data-tv-loc-off"]) {
+    for (const el of Array.from(doc.querySelectorAll(`[${attr}]`))) {
+      el.removeAttribute(attr);
+    }
+  }
+  // 递归进子帧：跨帧标记清了上一帧才干净
+  for (const frame of Array.from(doc.querySelectorAll("iframe"))) {
+    const inner = safeDocument(frame);
+    if (inner) clearMarks(inner);
+  }
+}
+
+function ensureStyle(doc: Document): void {
+  if (doc.getElementById(LOC_STYLE_ID)) return;
+  const style = doc.createElement("style");
+  style.id = LOC_STYLE_ID;
+  style.textContent = LOC_CSS;
+  (doc.head ?? doc.documentElement).appendChild(style);
+}
+
+/**
+ * 一次标完一批定位。返回值里**必须**带上 `missing` ——
+ * 只有"标上了的数量"而说不出"哪些没标上"，等于让用户以为全都标上了。
+ *
+ * ★ 命中多个（`ambiguous`）时**不画**。同一 selector 命中 N 个元素时，
+ *   挑第一个画出来的框指的可能不是那条定位指的那个元素 ——
+ *   一个会说谎的框比没有框更糟。
+ */
+export function markLocators(
+  doc: Document | null,
+  marks: LocatorMark[],
+  activeId?: string | null,
+): LocatorMarkResult {
+  if (!doc) return { marked: 0, missing: [], boxes: [] };
+
+  clearMarks(doc);
+
+  let marked = 0;
+  const missing: LocatorMiss[] = [];
+  const boxes: LocatorMarkBox[] = [];
+
+  for (const mark of marks) {
+    const parsed = parsePlaywrightSelector(mark.selector);
+    if (!parsed) {
+      missing.push({ id: mark.id, selector: mark.selector, reason: "none" });
+      continue;
+    }
+
+    // 唯一性：先在目标文档里数一遍。`runQuery` 是现有的求值入口，
+    // 不另写一套 querySelectorAll 分支（否则与操作详情的判定会分叉）。
+    const hit = queryUniqueInDocumentTree(doc, parsed);
+    if (hit === "none") {
+      missing.push({ id: mark.id, selector: mark.selector, reason: "none" });
+      continue;
+    }
+    if (hit === "ambiguous") {
+      missing.push({ id: mark.id, selector: mark.selector, reason: "ambiguous" });
+      continue;
+    }
+
+    const el = hit as Element;
+    const apply = pickMarkTarget(el) ?? el;
+    const owner = apply.ownerDocument;
+    ensureStyle(owner);
+    apply.setAttribute("data-tv-loc", "1");
+    if (activeId && mark.id === activeId) apply.setAttribute("data-tv-loc-active", "1");
+    if (mark.disabled) apply.setAttribute("data-tv-loc-off", "1");
+
+    const r = apply.getBoundingClientRect();
+    boxes.push({
+      id: mark.id,
+      selector: mark.selector,
+      rect: { x: r.left, y: r.top, w: r.width, h: r.height },
+      frame: owner,
+    });
+    marked += 1;
+  }
+
+  return { marked, missing, boxes };
+}
+
+/**
+ * 在文档树里求值并要求**唯一**。
+ *
+ * 与 `queryInDocumentTree` 的区别：那个"找到第一个就返回"（操作详情只需要
+ * 一个目标）；这里必须"要么恰好一个、要么报出来"，否则无法诚实地说
+ * "这个框指的就是这条定位"。
+ */
+function queryUniqueInDocumentTree(
+  doc: Document,
+  parsed: ParsedSelector,
+): Element | "none" | "ambiguous" {
+  return uniqueIn(doc, parsed, !parsed.inFrame);
+}
+
+function uniqueIn(
+  doc: Document,
+  parsed: ParsedSelector,
+  includeSelf: boolean,
+): Element | "none" | "ambiguous" {
+  if (includeSelf) {
+    const nodes = runQuery(doc, parsed);
+    if (nodes.length === 1) return nodes[0]!;
+    if (nodes.length > 1) {
+      // `nth=N` 已经把范围收到一个：那是合法的精确指认，不算歧义
+      if (parsed.nth !== null) return nodes[parsed.nth] ?? "none";
+      return "ambiguous";
+    }
+  }
+  // 本文档没有（或明确要求进子帧）：去子帧里找。
+  // ★ 但"上一个帧里歧义"不能再往下吞掉 —— 那会让 `div` 这种选择器
+  //   在一个有 40 个 div 的帧里先报歧义，然后被跳过。
+  let ambiguous = false;
+  for (const frame of Array.from(doc.querySelectorAll("iframe"))) {
+    const inner = safeDocument(frame);
+    if (!inner) continue;
+    const hit = uniqueIn(inner, parsed, true);
+    if (hit === "ambiguous") {
+      ambiguous = true;
+      continue;
+    }
+    if (hit !== "none") return hit;
+  }
+  return ambiguous ? "ambiguous" : "none";
+}
