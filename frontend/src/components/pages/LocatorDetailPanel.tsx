@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Check, Loader2, Trash2, X } from "lucide-react";
+import { Check, Eye, EyeOff, Loader2, Trash2, X } from "lucide-react";
 
 import type { ArchiveLocator, ArchiveRegion, RegionKind } from "@/lib/api/types";
 import { PanelShell } from "@/components/ui/panel";
@@ -53,7 +53,21 @@ export function LocatorDetailPanel({
 
   if (!locator) {
     return (
-      <PanelShell title="详情" actions={<CloseButton onClose={onClose} />}>
+      <PanelShell
+        title="详情"
+        actions={
+          onClose ? (
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded px-1 text-xs leading-none text-faint-foreground hover:bg-accent hover:text-foreground"
+              title="关闭这个面板"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          ) : null
+        }
+      >
         <div className="grid place-items-center px-4 py-8">
           <p className="max-w-[28ch] text-center text-2xs leading-relaxed text-faint-foreground">
             在左侧定位列表里选一条，看它的名称、selector 与区域位置
@@ -106,7 +120,7 @@ export function LocatorDetailPanel({
     <PanelShell
       title="详情"
       actions={
-        <span className="flex shrink-0 items-center gap-0.5">
+        <span className="flex shrink-0 items-center gap-0.5" onPointerDown={(e) => e.stopPropagation()}>
           {readOnly ? null : (
             <button
               type="button"
@@ -128,10 +142,21 @@ export function LocatorDetailPanel({
               }
               title={enabled ? "停用这条定位（保留，但不参与后续对比）" : "已停用，点击启用"}
             >
-              <X className="h-3 w-3" />
+              {/* ★ 用眼睛而不是 ×：这个面板的标题栏还有"关闭面板"的 ×，
+                  两个 × 并排放用户分不清哪个是关哪个是停用。 */}
+              {enabled ? <Eye className="h-3 w-3" /> : <EyeOff className="h-3 w-3" />}
             </button>
           )}
-          <CloseButton onClose={onClose} />
+          {onClose ? (
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded px-1 text-xs leading-none text-faint-foreground hover:bg-accent hover:text-foreground"
+              title="关闭这个面板"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          ) : null}
         </span>
       }
     >
@@ -233,20 +258,5 @@ export function LocatorDetailPanel({
         )}
       </div>
     </PanelShell>
-  );
-}
-
-/** 标题栏的关闭按钮（面板容器已经有一个 ×，这里是"收起这一列"的语义）。 */
-function CloseButton({ onClose }: { onClose?: () => void }) {
-  if (!onClose) return null;
-  return (
-    <button
-      type="button"
-      onClick={onClose}
-      className="shrink-0 rounded px-1 text-xs leading-none text-faint-foreground hover:bg-accent hover:text-foreground"
-      title="关闭"
-    >
-      ×
-    </button>
   );
 }
