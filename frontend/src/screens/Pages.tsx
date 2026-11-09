@@ -20,7 +20,7 @@ import { LocatorDetailPanel } from "@/components/pages/LocatorDetailPanel";
 import { LocatorListPanel } from "@/components/pages/LocatorListPanel";
 import { PageTreePane } from "@/components/pages/PageTreePane";
 import { RegionListPanel } from "@/components/pages/RegionListPanel";
-import { MovablePanel, type PanelPos } from "@/components/ui/panel";
+import { DockedPanel, MovablePanel, type PanelPos } from "@/components/ui/panel";
 import { RegionOverlay } from "@/components/pages/RegionOverlay";
 import { RegionPopover } from "@/components/pages/RegionPopover";
 import {
@@ -42,6 +42,7 @@ import type {
   RegionMember,
 } from "@/lib/api/types";
 import { useFlag } from "@/lib/use-flag";
+import { readNum, writeNum } from "@/lib/memory";
 import { num } from "@/lib/format";
 import {
   boxOf,
@@ -57,11 +58,22 @@ import {
 } from "@/lib/regions";
 import { navigate, useRoute } from "@/lib/router";
 
-/** 两个浮动面板的尺寸（标题栏 28 + 内容）。位置由 Pages 持有，尺寸是常量。 */
+/** 两个面板的尺寸（标题栏 28 + 内容）。位置由 Pages 持有，宽度是常量。 */
 const LOC_W = 236;
 const LOC_H = 300;
+/** 定位面板拉高的上下界：低于 160 连标题栏加两行都放不下。 */
+const LOC_H_MIN = 160;
+const LOC_H_MAX = 900;
 const DET_W = 296;
 const DET_H = 430;
+const DET_H_MIN = 200;
+const DET_H_MAX = 900;
+
+/**
+ * 靠边固定时定位列占的宽度：比浮动宽一点（不压画布了，可以多给列表 20px）。
+ * 详情固定时仍是 296 —— 它是表单，再宽只是空白。
+ */
+const LOC_DOCK_W = 260;
 
 /** 把面板位置夹进视口：拖到屏幕外就再也抓不回来。 */
 function clampToViewport(p: PanelPos): PanelPos {
@@ -77,20 +89,37 @@ function clampToViewport(p: PanelPos): PanelPos {
  * 实测踩过：1920 宽的窗口里定位面板贴在画布右边缘（x=1672，宽 236），
  * 详情面板放在它右侧会从 x=1916 开始 —— 整块在屏幕外，按钮点不到。
  * 夹进视口也没用（那是"露出 96px"），得真的换到左边。
+ *
+ * `avoid` = 右侧已被靠边固定列占掉的宽度（固定列不参与浮动的坐标计算，
+ * 不扣掉就会把详情摆到列底下）。
  */
-function placeDetailBeside(loc: PanelPos): PanelPos {
+function placeDetailBeside(loc: PanelPos, avoid = 0): PanelPos {
   const gap = 8;
   const rightX = loc.x + LOC_W + gap;
-  if (rightX + DET_W <= window.innerWidth - 8) {
+  if (rightX + DET_W <= window.innerWidth - avoid - 8) {
     return { x: rightX, y: loc.y };
   }
   const leftX = loc.x - DET_W - gap;
   if (leftX >= 8) return { x: leftX, y: loc.y };
   // 两边都放不下（窗口太窄）：压在定位面板上，但至少完整在视口内
   return {
-    x: Math.max(8, Math.min(window.innerWidth - DET_W - 8, loc.x)),
+    x: Math.max(8, Math.min(window.innerWidth - avoid - DET_W - 8, loc.x)),
     y: loc.y,
   };
+}
+
+/**
+ * 把浮动面板挪出固定列占的区域（`avoid` = 右侧被固定列占掉的宽度）。
+ *
+ * ★ 为什么需要：浮动面板是 `fixed z-40`，不参与布局。定位面板一钉到右边，
+ *   同一坐标上原本露在视口里的详情面板就**钻到固定列底下**去了 —— 看得见一半、
+ *   按钮点不到，而 `z-40` 还压着列的边线，很难判断是不是坏了。
+ *   只在"切换固定/浮动"时挪一次，拖动过程中绝不动它（那才是之前那个 bug）。
+ */
+function placeAwayFromDock(p: PanelPos, width: number, avoid: number): PanelPos {
+  const limit = window.innerWidth - avoid - 8;
+  const x = p.x + width <= limit ? p.x : Math.max(8, limit - width);
+  return clampToViewport({ x, y: p.y });
 }
 
 /**
@@ -176,6 +205,30 @@ export function Pages() {
   /** 首次展开时算一次初始位置（之后完全由用户拖动决定）。 */
   const placedLocRef = useRef(false);
   const placedDetailRef = useRef(false);
+
+  /**
+   * 两个面板各自处于**靠边固定**还是**浮动**。
+   *
+   * ★ 两种形态都要有，是取舍不是替代：
+   *   · 固定：占右侧一列，随时看得见、绝不挡画布；代价是画布变窄。
+   *   · 浮动：能拖到任意位置、窄窗口里临时盖上来；代价是会遮住图。
+   *   早先只有固定（画布被压到 43%），后来只有浮动（看列表就得挡住图），
+   *   两边都被抱怨过 —— 所以给一枚图钉让人自己选，而不是替他定一个。
+   * ★ 记住选择：每次刷新都退回默认形态，等于没得选。
+   */
+  const [locDocked, setLocDocked] = useFlag("pages-loc-docked", false);
+  const [detailDocked, setDetailDocked] = useFlag("pages-detail-docked", false);
+  /** 拖出来的高度也记住 —— 每次刷新回到 300px 的话，拖高只是本次会话的临时动作。 */
+  const [locH, setLocH] = useState(() => readNum("pages-loc-h", LOC_H, LOC_H_MIN, LOC_H_MAX));
+  const [detH, setDetH] = useState(() => readNum("pages-det-h", DET_H, DET_H_MIN, DET_H_MAX));
+  const resizeLoc = (h: number) => {
+    setLocH(h);
+    writeNum("pages-loc-h", h);
+  };
+  const resizeDetail = (h: number) => {
+    setDetH(h);
+    writeNum("pages-det-h", h);
+  };
 
   /**
    * URL 目录栏的两种收起形态。
@@ -335,6 +388,78 @@ export function Pages() {
     );
   };
 
+  /** 选中一条定位：详情跟着打开，且只在第一次自动摆位置。 */
+  const selectLocator = (l: { id: string }) => {
+    setActiveLocatorId(l.id);
+    if (!placedDetailRef.current) {
+      // 右侧已被固定列占掉多少（详情不能被摆到列底下）
+      const avoid = locDocked ? LOC_DOCK_W : 0;
+      if (locDocked) {
+        // 定位固定成列时 `locPos` 停在上次浮动的坐标上，拿它算会落到屏幕外
+        const r = stageRef.current?.getBoundingClientRect();
+        setDetailPos(
+          clampToViewport({
+            x: (r ? r.right : window.innerWidth) - DET_W - 12,
+            y: r ? r.top + 12 : 120,
+          }),
+        );
+      } else {
+        setDetailPos(placeDetailBeside(locPos, avoid));
+      }
+      placedDetailRef.current = true;
+    }
+    setShowDetail(true);
+  };
+
+  const saveLocator = (v: { name: string; desc: string; note: string; enabled: boolean }) => {
+    if (!activeLocator || !selected) return;
+    patchLocator.mutate({ key: selected.manifest.archive_key, id: activeLocator.id, body: v });
+  };
+
+  const deleteLocatorById = (id: string) => {
+    if (!selected) return;
+    removeLocator.mutate(
+      { key: selected.manifest.archive_key, id },
+      { onSuccess: () => setActiveLocatorId(null) },
+    );
+  };
+
+  /**
+   * 切固定/浮动时，把仍在浮动、且可能被新列压住的面板挪出来。
+   *
+   * 两个方向都要管：
+   *   · 钉上 → 另一个浮动的要让开新列；
+   *   · 拔开 → 自己回到浮动时也要让开"另一列仍然是固定"的那块。
+   * 早先只写了"钉上"那一半，实测拔开定位时浮动面板照样钻到详情列底下
+   * （右缘 1668 vs 列左缘 1384）。
+   *
+   * 只在 toggle 时算一次 —— 拖动过程中重算就是"面板自己跑掉"那个 bug。
+   */
+  const toggleLocDock = () => {
+    const next = !locDocked;
+    setLocDocked(next);
+    const detailAvoid = detailDocked ? DET_W : 0;
+    if (!next) {
+      // 定位回到浮动：把自己挪出仍在固定的详情列
+      setLocPos((p) => placeAwayFromDock(p, LOC_W, detailAvoid));
+    }
+    if (showDetail && !detailDocked) {
+      setDetailPos((p) => placeAwayFromDock(p, DET_W, next ? LOC_DOCK_W : 0));
+    }
+  };
+
+  const toggleDetailDock = () => {
+    const next = !detailDocked;
+    setDetailDocked(next);
+    const locAvoid = locDocked ? LOC_DOCK_W : 0;
+    if (!next) {
+      setDetailPos((p) => placeAwayFromDock(p, DET_W, locAvoid));
+    }
+    if (showLocators && !locDocked) {
+      setLocPos((p) => placeAwayFromDock(p, LOC_W, next ? DET_W : 0));
+    }
+  };
+
   // 进单块视图：退出标注（那句话在单块里没意义），Esc 回整页
   useEffect(() => {
     if (!focusedSignature) return;
@@ -345,7 +470,6 @@ export function Pages() {
     placedLocRef.current = false;
     placedDetailRef.current = false;
   }, [focusedSignature]);
-
   /**
    * 首次展开定位面板时把它摆在画布右边缘（不压住内容）。
    *
@@ -878,12 +1002,34 @@ export function Pages() {
                   ) : null}
                 </div>
 
-                {focused && showLocators ? (
+                {/* ── 定位：靠边固定时占一列，浮动时是可拖/可拉高的窗 ── */}
+                {focused && showLocators && locDocked ? (
+                  <DockedPanel width={LOC_DOCK_W} side="right" onToggleDock={toggleLocDock}>
+                    <LocatorListPanel
+                      locators={regionLocators}
+                      activeId={activeLocatorId}
+                      loading={locatorsQuery.isLoading}
+                      collcting={collect.isPending}
+                      canCollect
+                      onSelect={selectLocator}
+                      onCollect={handleCollect}
+                      onClose={() => {
+                        setShowLocators(false);
+                        setShowDetail(false);
+                        placedDetailRef.current = false;
+                      }}
+                      title="定位"
+                      emptyHint={`「${focused.name || "这块"}」还没有定位。点右上「采集」把区域里的元素收进来。`}
+                    />
+                  </DockedPanel>
+                ) : focused && showLocators ? (
                   <MovablePanel
                     pos={locPos}
                     width={LOC_W}
-                    height={LOC_H}
+                    height={locH}
                     onMove={setLocPos}
+                    onResize={resizeLoc}
+                    onToggleDock={toggleLocDock}
                   >
                     <LocatorListPanel
                       locators={regionLocators}
@@ -891,15 +1037,7 @@ export function Pages() {
                       loading={locatorsQuery.isLoading}
                       collcting={collect.isPending}
                       canCollect
-                      onSelect={(l) => {
-                        setActiveLocatorId(l.id);
-                        // 点一条就是要看详情：自动展开，并摆在列表旁边（只在第一次定位）
-                        if (!placedDetailRef.current) {
-                          setDetailPos(placeDetailBeside(locPos));
-                          placedDetailRef.current = true;
-                        }
-                        setShowDetail(true);
-                      }}
+                      onSelect={selectLocator}
                       onCollect={handleCollect}
                       onClose={() => {
                         // 详情是定位的附属：列表关了，详情留着就是孤儿
@@ -913,33 +1051,33 @@ export function Pages() {
                   </MovablePanel>
                 ) : null}
 
-                {focused && showDetail ? (
+                {focused && showDetail && detailDocked ? (
+                  <DockedPanel width={DET_W} side="right" onToggleDock={toggleDetailDock}>
+                    <LocatorDetailPanel
+                      locator={activeLocator}
+                      region={focused}
+                      saving={patchLocator.isPending}
+                      onClose={() => setShowDetail(false)}
+                      onSave={saveLocator}
+                      onDelete={deleteLocatorById}
+                    />
+                  </DockedPanel>
+                ) : focused && showDetail ? (
                   <MovablePanel
                     pos={detailPos}
                     width={DET_W}
-                    height={DET_H}
+                    height={detH}
                     onMove={setDetailPos}
+                    onResize={resizeDetail}
+                    onToggleDock={toggleDetailDock}
                   >
                     <LocatorDetailPanel
                       locator={activeLocator}
                       region={focused}
                       saving={patchLocator.isPending}
                       onClose={() => setShowDetail(false)}
-                      onSave={(v) => {
-                        if (!activeLocator || !selected) return;
-                        patchLocator.mutate({
-                          key: selected.manifest.archive_key,
-                          id: activeLocator.id,
-                          body: v,
-                        });
-                      }}
-                      onDelete={(id) => {
-                        if (!selected) return;
-                        removeLocator.mutate(
-                          { key: selected.manifest.archive_key, id },
-                          { onSuccess: () => setActiveLocatorId(null) },
-                        );
-                      }}
+                      onSave={saveLocator}
+                      onDelete={deleteLocatorById}
                     />
                   </MovablePanel>
                 ) : null}

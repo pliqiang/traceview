@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Check, Eye, EyeOff, Loader2, Trash2, X } from "lucide-react";
 
 import type { ArchiveLocator, ArchiveRegion, RegionKind } from "@/lib/api/types";
+import { GrowTextarea } from "@/components/ui/grow-textarea";
 import { PanelShell } from "@/components/ui/panel";
 import { REGION_COLOR, REGION_LABEL } from "@/lib/regions";
 
@@ -96,13 +97,11 @@ export function LocatorDetailPanel({
     <label className="mb-2 block text-2xs text-faint-foreground">
       {label}
       {multiline ? (
-        <textarea
+        <GrowTextarea
           value={value}
-          onChange={(e) => set(e.target.value)}
+          onChange={set}
           readOnly={readOnly}
-          rows={2}
           placeholder={placeholder}
-          className="mt-0.5 block w-full resize-none rounded border border-input bg-transparent px-1.5 py-1 text-2xs text-foreground focus-visible:border-primary read-only:opacity-70"
         />
       ) : (
         <input

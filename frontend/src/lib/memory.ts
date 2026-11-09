@@ -69,6 +69,25 @@ export function writeFlag(key: string, value: boolean): void {
   put("flag." + key, value ? "1" : "0");
 }
 
+/**
+ * 读一个数值界面参数（面板高度这类"拖过一次就记住"的值）。
+ *
+ * 与 `readFlag` 同一套降级：解析不出来、越界、非有限数一律回退到 `fallback`。
+ * 上界不是装饰：`localStorage` 是可以被手改的，一个 `1e9` 的高度会把布局撑爆。
+ */
+export function readNum(key: string, fallback: number, min: number, max: number): number {
+  const raw = get("num." + key);
+  if (raw === null) return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(n, max));
+}
+
+export function writeNum(key: string, value: number): void {
+  if (!Number.isFinite(value)) return;
+  put("num." + key, String(value));
+}
+
 // ---------------------------------------------------------------------------
 // 选择弹框里最后一次归档的那一屏
 // ---------------------------------------------------------------------------
