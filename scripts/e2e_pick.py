@@ -1,0 +1,206 @@
+"""标注态交互（注入式）+ 切块点选定位。
+
+★ 隔离：只用临时归档，finally 删除；本文件不含任何真实归档 key。
+"""
+import json
+import sys
+import urllib.request
+import urllib.parse
+
+from playwright.sync_api import sync_playwright
+
+API = "http://127.0.0.1:9411/api"
+WEB = "http://127.0.0.1:5273"
+SIG = "#page-left|left_rail"
+
+ok = []
+
+
+def check(name, cond, extra=""):
+    ok.append((name, bool(cond), extra))
+    print(("PASS " if cond else "FAIL ") + name + (f"  [{extra}]" if extra else ""))
+
+
+def call(m, p, b=None):
+    d = json.dumps(b).encode() if b is not None else None
+    r = urllib.request.Request(API + p, data=d, method=m,
+                               headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(r) as x:
+        raw = x.read()
+        return json.loads(raw) if raw else None
+
+
+key = call("POST", "/traces/7/archives",
+           {"frame_id": "frame@main", "seq": 5, "phase": "before"})["archive_key"]
+print("临时归档:", key)
+
+try:
+    call("PUT", f"/archives/{key}/regions", {
+        "viewport": {"w": 2048, "h": 1031}, "source": "manual",
+        "regions": [{"id": "r-big", "name": "左侧导航", "kind": "left_rail",
+                     "signature": SIG, "sel": "#page-left",
+                     "box": {"x": 0, "y": 0, "w": 200, "h": 1031}}],
+    })
+
+    with sync_playwright() as p:
+        b = p.chromium.launch()
+        page = b.new_page(viewport={"width": 1680, "height": 1000})
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+
+        # ============ A. 整页标注态：页面不被遮挡 ============
+        page.goto(f"{WEB}/#/pages?arch={key}")
+        page.wait_for_selector("[data-tv-stage]", timeout=30000)
+        page.wait_for_timeout(3000)
+
+        frame = page.frames[1]
+        box = page.evaluate("""() => { const f = document.querySelector('iframe');
+            const r = f.getBoundingClientRect();
+            return { left: r.left, top: r.top, w: r.width, h: r.height }; }""")
+        vw = frame.evaluate("() => window.innerWidth")
+        scale = box["w"] / vw
+
+        # 造一个内部可滚动容器
+        probe = frame.evaluate("""() => {
+            const d = document.createElement('div');
+            d.id = 'tv-scroll-probe';
+            d.style.cssText = 'position:fixed;left:400px;top:100px;width:300px;height:200px;'
+              + 'overflow:auto;background:#fafafa;border:1px solid #ccc;z-index:99999';
+            d.innerHTML = '<div style="height:2000px">可滚动内容</div>';
+            document.body.appendChild(d);
+            const r = d.getBoundingClientRect();
+            return { x: r.left + r.width/2, y: r.top + r.height/2 };
+        }""")
+        cx = box["left"] + probe["x"] * scale
+        cy = box["top"] + probe["y"] * scale
+
+        # 非标注态基线
+        page.mouse.move(cx, cy)
+        page.mouse.wheel(0, 300)
+        page.wait_for_timeout(600)
+        idle_scroll = frame.evaluate("() => document.getElementById('tv-scroll-probe').scrollTop")
+        check("非标注态内部可滚动（基线）", idle_scroll > 0, f"{idle_scroll}")
+
+        # 进标注态
+        frame.evaluate("() => document.getElementById('tv-scroll-probe').scrollTop = 0")
+        page.locator('button:has-text("标注")').first.click()
+        page.wait_for_timeout(500)
+
+        stack = page.evaluate("""([x, y]) => document.elementsFromPoint(x, y)
+            .slice(0,4).map(e => e.tagName + (e.className && typeof e.className === 'string'
+              ? '.' + String(e.className).split(' ').filter(Boolean).slice(0,2).join('.') : ''))""",
+            [cx, cy])
+        check("标注态没有遮挡层盖在 iframe 上",
+              not any("absolute.inset-0" in s for s in stack), str(stack[:3]))
+
+        page.mouse.move(cx, cy)
+        page.mouse.wheel(0, 300)
+        page.wait_for_timeout(600)
+        pick_scroll = frame.evaluate("() => document.getElementById('tv-scroll-probe').scrollTop")
+        check("标注态内部仍可滚动", pick_scroll > 0, f"{pick_scroll}")
+
+        # 标注仍然准：点一个小元素
+        frame.evaluate("() => document.getElementById('tv-scroll-probe').remove()")
+        page.wait_for_timeout(200)
+        tgt = frame.evaluate("""() => {
+            const root = document.querySelector('#page-left');
+            const els = Array.from(root.querySelectorAll('span'))
+              .filter(e => { const r = e.getBoundingClientRect();
+                             return r.width > 8 && r.height > 8 && (e.innerText||'').trim(); });
+            const el = els[Math.floor(els.length/2)];
+            const r = el.getBoundingClientRect();
+            return { text:(el.innerText||'').trim().slice(0,10), w: r.width, h: r.height,
+                     x: r.left + r.width/2, y: r.top + r.height/2 };
+        }""")
+        page.mouse.click(box["left"] + tgt["x"] * scale, box["top"] + tgt["y"] * scale)
+        page.wait_for_timeout(800)
+        pop = page.locator("[data-tvr-popover]")
+        size_line = ""
+        if pop.count():
+            lines = pop.first.inner_text().split("\n")
+            size_line = ([l for l in lines if "×" in l] or [""])[0]
+        check("标注仍能点中最小元素",
+              size_line.strip() == f"{round(tgt['w'])}×{round(tgt['h'])}",
+              f"期望 {round(tgt['w'])}×{round(tgt['h'])}，得到 {size_line!r}")
+
+        # 拖框仍然能成组
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(300)
+        page.mouse.move(box["left"] + 10 * scale, box["top"] + 60 * scale)
+        page.mouse.down()
+        page.mouse.move(box["left"] + 190 * scale, box["top"] + 400 * scale, steps=12)
+        page.mouse.up()
+        page.wait_for_timeout(800)
+        grouped = page.locator("[data-tvr-popover]").count() > 0
+        check("拖框仍能成组（多元素）", grouped)
+
+        page.keyboard.press("Escape")
+        page.locator('button:has-text("退出标注")').first.click()
+        page.wait_for_timeout(400)
+
+        # ============ B. 切块视图：点元素选中定位 ============
+        page.goto(f"{WEB}/#/pages?arch={key}&region={urllib.parse.quote(SIG, safe='')}")
+        page.wait_for_selector('[data-tv-float="1"]', timeout=30000)
+        page.wait_for_timeout(2500)
+
+        page.locator('button:has-text("采集")').first.click()
+        page.wait_for_timeout(2500)
+        n = page.locator("[data-tvr-locator]").count()
+        check("采集出定位", n > 5, f"{n} 条")
+
+        check("未选中时没有高亮行",
+              page.locator('[data-tv-float="1"] [data-tvr-locator].bg-primary\\/15').count() == 0)
+
+        # 在画布上点一个**有定位**的元素
+        frame2 = page.frames[1]
+        box2 = page.evaluate("""() => { const f = document.querySelector('iframe');
+            const r = f.getBoundingClientRect();
+            return { left: r.left, top: r.top, w: r.width, h: r.height }; }""")
+        # 取一条定位的 selector，在文档里求值拿到它的位置
+        first_sel = page.locator("[data-tvr-locator]").first.get_attribute("title")
+        pos = frame2.evaluate("""(sel) => {
+            const el = document.querySelector(sel);
+            if (!el) return null;
+            const r = el.getBoundingClientRect();
+            return { x: r.left + r.width/2, y: r.top + r.height/2, w: r.width, h: r.height };
+        }""", first_sel)
+        check("能在 iframe 里定位到该 selector", pos is not None, first_sel[:40] if first_sel else "")
+
+        if pos:
+            vw2 = frame2.evaluate("() => window.innerWidth")
+            s2 = box2["w"] / vw2
+            page.mouse.click(box2["left"] + pos["x"] * s2, box2["top"] + pos["y"] * s2)
+            page.wait_for_timeout(900)
+            active_rows = page.locator('[data-tv-float="1"] [data-tvr-locator]')
+            # 选中行的 class 里有 bg-primary/15
+            chosen = page.evaluate("""() => {
+                const rows = Array.from(document.querySelectorAll('[data-tvr-locator]'));
+                return rows.filter(r => r.className.includes('bg-primary/15')).map(r => r.getAttribute('data-tvr-locator'));
+            }""")
+            check("点画布元素后定位行被选中", len(chosen) == 1, str(chosen))
+            check("选中的正是那一条",
+                  len(chosen) == 1 and chosen[0] == page.locator("[data-tvr-locator]").first.get_attribute("data-tvr-locator"),
+                  str(chosen))
+
+            # ★ 点画布**不**自动打开详情：详情面板浮在画布上方（实测 296×430
+            #   盖住中段），一打开就会挡住下一次点画布。想看得点列表行。
+            check("点画布不自动弹出详情（否则会挡住下一次点击）",
+                  page.locator('[data-tv-float="1"]').count() == 1,
+                  f"{page.locator('[data-tv-float="1"]').count()} 个浮动面板")
+
+            # 画布上对应元素被描框（选中态橙色）
+            marked = page.frames[1].evaluate("() => document.querySelectorAll('[data-tv-loc-active]').length")
+            check("画布上该元素被高亮描框", marked == 1, f"{marked} 个")
+
+        check("全程无 JS 报错", not errors, "; ".join(errors[:3]))
+        b.close()
+finally:
+    try:
+        call("DELETE", f"/archives/{key}")
+        print("临时归档已删除:", key)
+    except Exception as exc:
+        print("!! 删除失败:", exc)
+
+fails = [n for n, c, _ in ok if not c]
+print(f"\n{len(ok) - len(fails)}/{len(ok)} 通过")
+sys.exit(1 if fails else 0)

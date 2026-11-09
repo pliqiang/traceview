@@ -15,6 +15,13 @@ import { REGION_COLOR, REGION_LABEL } from "@/lib/regions";
  *
  * 取消的语义是"不做这块"：它从来没写过盘，所以取消 = 什么都不发生。
  * 命中已有区域时（同一 selector 已经标过），弹框变成编辑态，多一个删除。
+ *
+ * ★ 两种外壳，同一份表单（`inline`）：
+ *   · 默认（画布上）：`absolute` + 可拖 + 夹在预览台内 —— 它必须贴着点击点。
+ *   · `inline`（切块列表下方）：普通块级元素、宽度跟随父容器、不能拖也不夹 ——
+ *     那里没有"点击点"可贴，位置就是布局给的。
+ *   表单本身只写一遍：改一个字段，两个入口同时生效。早先给列表另写一份编辑框
+ *   就是"两处长得像、细节全不一样"的老路。
  */
 export function RegionPopover({
   box,
@@ -26,6 +33,7 @@ export function RegionPopover({
   existing,
   saving,
   error,
+  inline = false,
   onCancel,
   onSave,
   onDelete,
@@ -42,6 +50,8 @@ export function RegionPopover({
   existing?: ArchiveRegion;
   saving?: boolean;
   error?: string | null;
+  /** 表单式（放在列表下方）而不是画布上的浮框。 */
+  inline?: boolean;
   onCancel: () => void;
   onSave: (v: { name: string; kind: RegionKind }) => void;
   onDelete?: (id: string) => void;
@@ -63,9 +73,12 @@ export function RegionPopover({
   const dragRef = useRef<{ cx: number; cy: number; x: number; y: number } | null>(null);
 
   useEffect(() => {
+    // ★ 表单式不抢焦点：它是从列表点一下变出来的，抢焦点会把列表滚走、
+    //   也让人来不及看清"我正在改哪一块"。
+    if (inline) return;
     inputRef.current?.focus();
     inputRef.current?.select();
-  }, []);
+  }, [inline]);
 
   useLayoutEffect(() => {
     const el = boxRef.current;
@@ -76,12 +89,13 @@ export function RegionPopover({
 
   // 尺寸变了（比如出现错误行）重新夹一次，别把按钮顶出可视区
   useEffect(() => {
-    if (!size.h) return;
+    if (inline || !size.h) return;
     setPos((p) => clamp(p));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [size.w, size.h, bounds.w, bounds.h]);
+  }, [inline, size.w, size.h, bounds.w, bounds.h]);
 
   const startDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (inline) return;
     if ((e.target as HTMLElement).closest("button,input,select,textarea")) return;
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -109,8 +123,13 @@ export function RegionPopover({
     <div
       ref={boxRef}
       data-tvr-popover="1"
-      className="absolute z-20 w-[268px] rounded-md border border-border bg-card p-2 shadow-2xl"
-      style={{ left: pos.x, top: pos.y }}
+      data-tvr-popover-mode={inline ? "inline" : "float"}
+      className={
+        inline
+          ? "w-full rounded-md border border-border bg-card p-2"
+          : "absolute z-20 w-[268px] rounded-md border border-border bg-card p-2 shadow-2xl"
+      }
+      style={inline ? undefined : { left: pos.x, top: pos.y }}
       onKeyDown={(e) => {
         if (e.key === "Escape") {
           e.stopPropagation();
@@ -123,21 +142,24 @@ export function RegionPopover({
       }}
     >
       <div
-        className="mb-1.5 flex cursor-move touch-none items-center gap-1.5 select-none"
-        data-tvr-drag="1"
-        title="拖动这里可以移动弹框"
+        className={
+          "mb-1.5 flex items-center gap-1.5 " +
+          (inline ? "" : "cursor-move touch-none select-none")
+        }
+        data-tvr-drag={inline ? undefined : "1"}
+        title={inline ? undefined : "拖动这里可以移动弹框"}
         onPointerDown={startDrag}
         onPointerMove={moveDrag}
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
       >
-        <Move className="h-3 w-3 shrink-0 text-faint-foreground" />
+        {inline ? null : <Move className="h-3 w-3 shrink-0 text-faint-foreground" />}
         <span
           className="h-2 w-2 shrink-0 rounded-sm"
           style={{ background: REGION_COLOR[pickedKind] }}
         />
         <span className="text-2xs font-semibold text-foreground">
-          {existing ? "编辑区域" : "标注区域"}
+          {existing ? (inline ? "修改切块" : "编辑区域") : "标注区域"}
         </span>
         <span className="mono flex-1 truncate text-right text-2xs text-faint-foreground">
           {members && members > 1 ? `${members} 元素 · ` : ""}
@@ -183,7 +205,7 @@ export function RegionPopover({
         {sel}
       </div>
 
-      {existing ? (
+      {existing && !inline ? (
         <p className="mb-1.5 text-2xs text-faint-foreground">
           拖页面上的框边可改大小，保存后生效
         </p>

@@ -1,5 +1,5 @@
 import { useEffect, type ReactNode } from "react";
-import { X } from "lucide-react";
+import { PanelLeftOpen, X } from "lucide-react";
 
 /**
  * 「竖条 + 弹层」：把一栏宽面板收成一条细竖条，点开是一个浮在内容上的导航框。
@@ -17,7 +17,20 @@ import { X } from "lucide-react";
  *   - `Flyout`：**临时**弹出的导航，关掉即消失，属于"入口"。
  */
 
-/** 细竖条：图标 + 竖排标题 + 计数，整体就是"打开弹层"的按钮。 */
+/**
+ * 细竖条：图标 + 竖排标题 + 计数，主体是"打开弹层"的按钮。
+ *
+ * ★ 图钉紧跟在**竖排标题正下方**（不是竖条最底部）：竖条常常有 900px 高，
+ *   钉在底部等于"要点它得先把鼠标挪到屏幕另一头"，看不见也够不着。
+ *   收起唯一的目的是"把宽度让给画布"，而"还原"必须一眼能找到。
+ *
+ * ★ 图钉**不能**嵌在主体按钮里 —— 不是"浏览器会丢"（React 走 DOM API 建节点，
+ *   嵌套 button 其实能渲染出来，我实测过，32 条断言全绿），而是语义错：
+ *   · 两个动作（"打开" / "还原"）共用一个按钮，读屏和键盘 Tab 会把它们当成一件事；
+ *   · 点图钉那一刻，事件会先冒泡到外层按钮的 onClick，"还原"顺带触发一次
+ *     "打开浮层" —— 状态一对冲就出现"还原了但浮层还开着"。
+ *   所以外壳是 div，里面两个平级按钮，各自一个 data 属性，互不牵连。
+ */
 export function PaneRail({
   label,
   count,
@@ -25,6 +38,8 @@ export function PaneRail({
   onOpen,
   open,
   title,
+  onPin,
+  pinTitle,
 }: {
   label: string;
   count?: number | string;
@@ -33,32 +48,53 @@ export function PaneRail({
   /** 弹层是否正开着：开着时竖条要高亮，否则人不知道弹层从哪来、往哪关。 */
   open?: boolean;
   title?: string;
+  /** 传了才显示图钉（在竖排标题正下方）：把这一栏还原成常驻的一栏。 */
+  onPin?: () => void;
+  pinTitle?: string;
 }) {
   return (
-    <button
-      type="button"
+    <div
       data-tv-pane-rail="1"
-      onClick={onOpen}
-      title={title ?? `打开「${label}」`}
-      className={
-        "flex w-8 shrink-0 flex-col items-center gap-1.5 border-r border-border py-2 transition-colors " +
-        (open
-          ? "bg-primary/15 text-primary"
-          : "bg-card text-faint-foreground hover:bg-accent hover:text-foreground")
-      }
+      className="flex w-8 shrink-0 flex-col items-center border-r border-border bg-card"
     >
-      <span className="shrink-0">{icon}</span>
-      {/* 竖排：横排 4 个字在 32px 宽里必然换行成一堆碎片 */}
-      <span
-        className="text-2xs tracking-[0.18em]"
-        style={{ writingMode: "vertical-rl" }}
+      <button
+        type="button"
+        data-tv-pane-rail-open="1"
+        onClick={onOpen}
+        title={title ?? `打开「${label}」`}
+        className={
+          "flex w-full flex-col items-center gap-1.5 pt-2 pb-1 transition-colors " +
+          (open
+            ? "bg-primary/15 text-primary"
+            : "text-faint-foreground hover:bg-accent hover:text-foreground")
+        }
       >
-        {label}
-      </span>
-      {count !== undefined ? (
-        <span className="mono mt-auto pb-1 text-[10px] tabular-nums">{count}</span>
+        <span className="shrink-0">{icon}</span>
+        {/* 竖排：横排 4 个字在 32px 宽里必然换行成一堆碎片 */}
+        <span
+          className="text-2xs tracking-[0.18em]"
+          style={{ writingMode: "vertical-rl" }}
+        >
+          {label}
+        </span>
+      </button>
+      {onPin ? (
+        <button
+          type="button"
+          data-tv-pane-pin="1"
+          onClick={onPin}
+          title={pinTitle ?? "固定成常驻的一栏（恢复原来的样子）"}
+          className="mt-1 flex w-full shrink-0 items-center justify-center py-1 text-faint-foreground transition-colors hover:bg-accent hover:text-foreground"
+        >
+          <PanelLeftOpen className="h-3 w-3" />
+        </button>
       ) : null}
-    </button>
+      {count !== undefined ? (
+        <span className="mono mt-auto pb-1.5 text-[10px] tabular-nums text-faint-foreground">
+          {count}
+        </span>
+      ) : null}
+    </div>
   );
 }
 

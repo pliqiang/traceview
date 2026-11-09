@@ -675,6 +675,27 @@ export function Pages() {
     [scale],
   );
 
+  /**
+   * 切块列表里点铅笔 → 在列表下方就地改这一块。
+   *
+   * ★ 和 `openRegion` 是**同一份 `pending` 状态**，只是外壳不同：那边把弹框
+   *   贴在画布上的框旁边，这边把同一张表单放进列表面板的 footer。
+   *   共用一个状态而不是各开一份，好处是保存/删除/错误提示三条路径只写一遍，
+   *   不会出现"画布上能改、列表里改不了"这种两套逻辑走偏的情况。
+   * ★ `anchor` 给 `{0,0}`：inline 外壳完全忽略它（没有点击点可贴）。
+   */
+  const openRegionEditor = useCallback((region: ArchiveRegion) => {
+    setPending({
+      box: region.box,
+      sel: region.sel,
+      kind: region.kind,
+      memberSels: region.members?.map((m) => m.sel) ?? [],
+      members: region.members,
+      anchor: { x: 0, y: 0 },
+      existing: region,
+    });
+  }, []);
+
   /** 保存**这一块**：合并进已有列表后整体提交（协议是整体替换）。 */
   const commitRegion = (v: { name: string; kind: RegionKind }) => {
     if (!selected || !pending) return;
@@ -701,7 +722,23 @@ export function Pages() {
         // 视口一起存：坐标只有相对这个视口才有意义（diff 时要用）
         body: { viewport: { w: vw, h: vh }, source: "manual", regions: merged },
       },
-      { onSuccess: () => setPending(null) },
+      {
+        onSuccess: () => {
+          setPending(null);
+          /**
+           * ★ 在**单块视图**里改了类型，签名就变了，而单块视图靠 URL 上的
+           *   signature 定位这一块 —— 不跟过去的话，保存完立刻掉出单块视图、
+           *   回到整页，还弹一条"这块不存在（可能已删除）"。
+           *   表现就是"我改了个类型，块没了"。名字变了不影响签名，所以只在
+           *   签名真的变了时才跳。
+           */
+          if (focused && focused.id === region.id && focused.signature !== region.signature) {
+            navigate(
+              `/pages?arch=${selected.manifest.archive_key}&region=${encodeURIComponent(region.signature)}`,
+            );
+          }
+        },
+      },
     );
   };
 
@@ -1022,6 +1059,35 @@ export function Pages() {
                       }
                       onFocus={(r) =>
                         navigate(`/pages?arch=${selectedKey}&region=${encodeURIComponent(r.signature)}`)
+                      }
+                      onEdit={openRegionEditor}
+                      /*
+                        ★ 表单紧接在列表**最后一行之后**，不是钉在列底部：切块列有
+                          888px 高而块常常只有五行，钉在底部就离要改的那一行 559px，
+                          看起来像"点了铅笔什么也没出现"。
+                        ★ 不限定"只能改当前这块"：改的是名称/类型，不依赖画布上正显示
+                          哪一块；而限定死会让人点了别的行的铅笔后**什么也没发生**
+                          （表单不出现），那是最难查的一种"没反应"。
+                      */
+                      editingId={pending?.existing?.id ?? null}
+                      footer={
+                        pending?.existing ? (
+                          <RegionPopover
+                            inline
+                            box={pending.box}
+                            sel={pending.sel}
+                            kind={pending.kind}
+                            members={pending.members?.length}
+                            anchor={pending.anchor}
+                            bounds={{ w: 0, h: 0 }}
+                            existing={pending.existing}
+                            saving={saveRegions.isPending}
+                            error={saveRegions.error ? (saveRegions.error as Error).message : null}
+                            onCancel={() => setPending(null)}
+                            onSave={commitRegion}
+                            onDelete={deleteRegion}
+                          />
+                        ) : null
                       }
                       title="切块"
                     />

@@ -70,6 +70,14 @@ export function PageTreePane({
           onOpen={onOpenFlyout}
           open={flyoutOpen}
           title={`URL 目录 · ${count} 个归档（点开临时展开）`}
+          // 竖条上的图钉（紧跟"URL 目录"标题下方）：一次点击就恢复成常驻一栏。
+          // 没有它，"还原"只能先进浮层、再找浮层标题栏里的按钮 —— 两步，
+          // 而且浮层长得像"临时看一眼"，没人会去那里找"永久还原"。
+          onPin={() => {
+            onToggleCollapsed();
+            onCloseFlyout();
+          }}
+          pinTitle="固定成常驻的一栏（恢复原来的样子）"
         />
         {flyoutOpen ? (
           <Flyout
