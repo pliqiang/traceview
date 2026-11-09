@@ -136,7 +136,12 @@ export function Pages() {
   const vw = selected?.manifest.viewport_w || 1440;
   const vh = selected?.manifest.viewport_h || 900;
 
-  // 预览区尺寸：归档按**记录时的视口**渲染，再等比缩进可见区域
+  // 预览区尺寸：归档按**记录时的视口**渲染，再等比缩进可见区域。
+  //
+  // ★ 依赖里必须有 `selected`：选中项是从树的响应里算出来的，打开链接时
+  //   `tree.data` 还没到 → 预览台根本还没挂载，effect 里 `stageRef.current`
+  //   是 null。只依赖 `selectedKey` 的话这一轮就永久错过了，`stage` 一直是
+  //   0×0，`fitScale` 掉到 0.5 的兜底值 —— 大窗口下页面就永远是 50% 大小。
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
@@ -145,12 +150,16 @@ export function Pages() {
     ro.observe(el);
     measure();
     return () => ro.disconnect();
-  }, [selectedKey]);
+  }, [selectedKey, selected]);
 
-  // ★ 标注要精确到元素：50% 下 2048 宽的页面根本点不准，所以给一个 1:1 开关，
-  //   此时靠外层滚动看局部（不做拖拽平移 —— 鼠标拖拽会和标注点选冲突）。
+  // ★ 标注要精确到元素：小窗口下 2048 宽的页面点不准，所以给一个 1:1 开关
+  //   （此时靠外层滚动看局部，不做拖拽平移 —— 拖拽会和标注点选冲突）。
+  // ★ 只缩不放：放大到 >100% 是把 iframe 布局结果按像素拉伸，字会糊。
+  //   窗口比页面还宽时保持 1:1 居中（留白比糊字好）。
   const fitScale =
-    stage.w > 0 && stage.h > 0 ? Math.min((stage.w - 24) / vw, (stage.h - 24) / vh) : 0.5;
+    stage.w > 0 && stage.h > 0
+      ? Math.min(1, (stage.w - 24) / vw, (stage.h - 24) / vh)
+      : 0.5;
   const scale = zoom === "1" ? 1 : fitScale;
 
   const saved = regionsQuery.data?.regions ?? [];
