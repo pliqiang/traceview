@@ -176,6 +176,7 @@ export function RegionOverlay({
   regions,
   annotating,
   editing,
+  draft,
   viewport,
   onPick,
   onRegionClick,
@@ -187,6 +188,8 @@ export function RegionOverlay({
   annotating: boolean;
   /** 正在编辑的区域（弹框开着）：框用它、并给拖边把手。 */
   editing?: { id: string; box: RegionBox } | null;
+  /** 还没保存的新区域（弹框开着）：画一圈虚线提示"松手后是这个框"。 */
+  draft?: RegionBox | null;
   viewport: { w: number; h: number };
   onPick?: (target: RegionTarget, point: { x: number; y: number }) => void;
   /** 点区域角标 → 编辑/删除这一块（框本身不拦鼠标，只有角标拦）。 */
@@ -196,9 +199,16 @@ export function RegionOverlay({
 }) {
   const [hover, setHover] = useState<HoverState | null>(null);
   const [marquee, setMarquee] = useState<RegionBox | null>(null);
+  /** 拖框时"松手会落成什么"的实时预览（已吸附到 DOM 元素）。 */
+  const [snap, setSnap] = useState<{ box: RegionBox; label: string } | null>(null);
   const hostRef = useRef<HTMLDivElement>(null);
   /** 按下时的起点（client 坐标 + 预览台坐标），null = 没在拖。 */
   const dragRef = useRef<{ cx: number; cy: number; x: number; y: number } | null>(null);
+  /** 吸附预览的节流：归档页上千节点，逐帧全量算会把手感拖成幻灯片。 */
+  const lastSnapRef = useRef(0);
+  /** 最近一次的拖框（计算排在定时器里，必须用最新值，不能用捕获的旧值）。 */
+  const previewRectRef = useRef<RegionBox | null>(null);
+  const snapTimerRef = useRef<number | null>(null);
 
   const pointInHost = (clientX: number, clientY: number) => {
     const rect = hostRef.current?.getBoundingClientRect();
@@ -234,6 +244,62 @@ export function RegionOverlay({
     setHover(e.shiftKey ? { ...state, tag: `↑ ${state.tag}` } : state);
   };
 
+  const draggedRect = (drag: { x: number; y: number }, p: { x: number; y: number }): RegionBox => ({
+    x: Math.min(drag.x, p.x) / scale,
+    y: Math.min(drag.y, p.y) / scale,
+    w: Math.abs(p.x - drag.x) / scale,
+    h: Math.abs(p.y - drag.y) / scale,
+  });
+
+  const snapLabel = (target: RegionTarget): string => {
+    if (target.members.length > 1) return `${target.members.length} 个元素`;
+    const el = target.anchor;
+    const tag = el.tagName.toLowerCase();
+    if (el.id) return `${tag}#${el.id}`;
+    const cls = Array.from(el.classList).find((c) => !c.startsWith("tvr-"));
+    return cls ? `${tag}.${cls}` : tag;
+  };
+
+  /** 真正算一次吸附并更新预览。 */
+  const runSnap = () => {
+    const rect = previewRectRef.current;
+    const doc = iframe.current?.contentDocument;
+    if (!doc || !rect) return;
+    const target = groupInRect(doc, rect);
+    setSnap(target ? { box: target.box, label: snapLabel(target) } : null);
+  };
+
+  /**
+   * 把当前拖框吸附成 DOM 元素并预览。
+   *
+   * 节流 + **尾沿补算**：只做前沿节流的话，鼠标一停就不会再算 —— 松手前最后
+   * 那一帧（也是最大的那一帧）永远不显示，绿框会停在一次很小的中间状态上。
+   */
+  const previewSnap = (rect: RegionBox) => {
+    previewRectRef.current = rect;
+    const now = performance.now();
+    const wait = 120 - (now - lastSnapRef.current);
+    if (wait <= 0) {
+      lastSnapRef.current = now;
+      runSnap();
+      return;
+    }
+    if (snapTimerRef.current != null) return;
+    snapTimerRef.current = window.setTimeout(() => {
+      snapTimerRef.current = null;
+      lastSnapRef.current = performance.now();
+      runSnap();
+    }, wait);
+  };
+
+  const clearSnapTimer = () => {
+    if (snapTimerRef.current != null) {
+      window.clearTimeout(snapTimerRef.current);
+      snapTimerRef.current = null;
+    }
+    previewRectRef.current = null;
+  };
+
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!annotating || !onPick || e.button !== 0) return;
     // 不让浏览器开始选文字/拖拽，否则拖框会变成选字
@@ -243,6 +309,9 @@ export function RegionOverlay({
     e.currentTarget.setPointerCapture(e.pointerId);
     setHover(null);
     setMarquee(null);
+    setSnap(null);
+    clearSnapTimer();
+    lastSnapRef.current = 0;
   };
 
   const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -261,6 +330,7 @@ export function RegionOverlay({
       w: Math.round(Math.abs(p.x - drag.x)),
       h: Math.round(Math.abs(p.y - drag.y)),
     });
+    previewSnap(draggedRect(drag, p));
   };
 
   const onPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -278,24 +348,23 @@ export function RegionOverlay({
     const w = Math.abs(p.x - drag.x);
     const h = Math.abs(p.y - drag.y);
     setMarquee(null);
+    setSnap(null);
+    clearSnapTimer();
 
     if (w >= 6 && h >= 6) {
       const doc = iframe.current?.contentDocument;
       if (!doc || scale <= 0) return;
-      const rect: RegionBox = {
-        x: Math.min(drag.x, p.x) / scale,
-        y: Math.min(drag.y, p.y) / scale,
-        w: w / scale,
-        h: h / scale,
-      };
-      // 框选：多个同级元素合成一块；框住整块就还是那一块
+      const rect = draggedRect(drag, p);
+      // 框选：吸附到框里的 DOM 元素（多个同级元素取并集，框住整块就还是那一块）
       const target = groupInRect(doc, rect);
       if (target) {
         onPick(target, p);
         return;
       }
-      // 框里没有"整体被框住"的元素（比如拖在了大块空白里）→ 退化成落点那一块
-      const fallback = elementAt(e.clientX, e.clientY);
+      // 框里没有大小相当的元素（比如拖在大块空白里）→ 退化成**框中心**那一个元素
+      const cx = iframe.current!.getBoundingClientRect().left + (rect.x + rect.w / 2) * scale;
+      const cy = iframe.current!.getBoundingClientRect().top + (rect.y + rect.h / 2) * scale;
+      const fallback = elementAt(cx, cy);
       if (fallback) onPick(targetOfElement(fallback), p);
       return;
     }
@@ -308,6 +377,8 @@ export function RegionOverlay({
   const cancelDrag = () => {
     dragRef.current = null;
     setMarquee(null);
+    setSnap(null);
+    clearSnapTimer();
   };
 
   const editingRegion = editing ? regions.find((r) => r.id === editing.id) : undefined;
@@ -378,6 +449,30 @@ export function RegionOverlay({
         );
       })}
 
+      {/* 待保存的新区域：松手后先把框画出来，别让人对着弹框猜"我框到哪了" */}
+      {draft ? (
+        <div
+          data-tvr-draft="1"
+          style={{
+            position: "absolute",
+            left: draft.x * scale,
+            top: draft.y * scale,
+            width: draft.w * scale,
+            height: draft.h * scale,
+            border: "2px dashed #3b82f6",
+            background: "rgba(59,130,246,0.06)",
+            pointerEvents: "none",
+          }}
+        >
+          <span
+            className="mono absolute whitespace-nowrap px-1 text-[10px] font-semibold"
+            style={{ background: "#3b82f6", color: "#fff", left: 0, bottom: "100%" }}
+          >
+            待保存 · {draft.w}×{draft.h}
+          </span>
+        </div>
+      ) : null}
+
       {/* 编辑态：8 个拖边把手（只改框，保存才落盘） */}
       {editing && onResize ? (
         <ResizeHandles
@@ -409,6 +504,30 @@ export function RegionOverlay({
             style={{ background: "#ef4444", color: "#fff", right: 0, bottom: "100%" }}
           >
             {Math.round(marquee.w / scale)}×{Math.round(marquee.h / scale)}
+          </span>
+        </div>
+      ) : null}
+
+      {/* 吸附预览：拖框时实时显示"松手会落成的那块 DOM 区域" */}
+      {annotating && snap ? (
+        <div
+          data-tvr-snap="1"
+          style={{
+            position: "absolute",
+            left: snap.box.x * scale,
+            top: snap.box.y * scale,
+            width: snap.box.w * scale,
+            height: snap.box.h * scale,
+            border: "2px solid #22c55e",
+            background: "rgba(34,197,94,0.08)",
+            pointerEvents: "none",
+          }}
+        >
+          <span
+            className="mono absolute whitespace-nowrap px-1 text-[10px] font-semibold"
+            style={{ background: "#16a34a", color: "#fff", left: 0, bottom: "100%" }}
+          >
+            将选中 {snap.label} · {snap.box.w}×{snap.box.h}
           </span>
         </div>
       ) : null}

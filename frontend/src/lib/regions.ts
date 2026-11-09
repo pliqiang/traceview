@@ -173,9 +173,13 @@ const SKIP_TAGS = new Set(["script", "style", "link", "meta", "title", "noscript
 /**
  * 拖框框选 → 一组元素（跨同级元素标注）。
  *
- * 判据是"**整体被框住的最外层元素**"：一个元素覆盖率 ≥ 75% 才算被选中（框边
- * 很难像素级贴合，32px 高的工具条差 2px 就丢掉整排按钮，那太苛刻），而
- * 只要它的某个祖先也整体被框住，就只算那个祖先（否则框住一个按钮会同时选中
+ * 判据是"**整体被框住的最外层元素**"：覆盖率 ≥ 75% 的元素直接算被选中；
+ * 另外，**不比框大太多**（面积 ≤ 1.2 倍）且覆盖 ≥ 40% 的也收进来 —— 手画的框
+ * 很难刚好罩住一整行，只覆盖 65% 的行如果不收，结果会变成"行里的几个文字
+ * 单元格"，那就不是用户想标的那个区域了（实测踩过：框住半行列表，出来 581px
+ * 宽的格子并集）。但页面壳/滚动容器不享受这个宽容：否则画个小框会选出整页。
+ *
+ * 只要元素的某个祖先也整体被框住，就只算那个祖先（否则框住一个按钮会同时选中
  * 它里面的 span / svg / 文字节点，member 清单全是噪音）。
  *
  * 由此得到三种结果：
@@ -193,6 +197,7 @@ export function groupInRect(doc: Document, rect: RegionBox): RegionTarget | null
   if (!body || rect.w < 6 || rect.h < 6) return null;
 
   const m = { left: rect.x, top: rect.y, right: rect.x + rect.w, bottom: rect.y + rect.h };
+  const drawnArea = rect.w * rect.h;
   const inside: Element[] = [];
 
   for (const el of Array.from(body.querySelectorAll("*"))) {
@@ -204,7 +209,11 @@ export function groupInRect(doc: Document, rect: RegionBox): RegionTarget | null
     const ih = Math.min(m.bottom, r.bottom) - Math.max(m.top, r.top);
     if (iw <= 0 || ih <= 0) continue;
     const covered = (iw * ih) / (r.width * r.height);
-    if (covered >= 0.75) inside.push(el);
+    const area = r.width * r.height;
+    // 75% 以上直接算；40% 以上、但元素不能比框大太多（≤1.2 倍面积）才算。
+    // 上界是必须的：页面壳/滚动容器往往也被"覆盖"了六七成，收进来就会把
+    // 用户画的"半个列表"放大成整页 —— 实测 3 倍上界已经会把 #dragTarget 收进来。
+    if (covered >= 0.75 || (covered >= 0.4 && area <= drawnArea * 1.2)) inside.push(el);
   }
   if (inside.length === 0) return null;
 

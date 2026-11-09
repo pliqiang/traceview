@@ -478,6 +478,7 @@ export function Pages() {
                     regions={saved}
                     annotating={annotating}
                     editing={pending?.existing ? { id: pending.existing.id, box: pending.box } : null}
+                    draft={pending && !pending.existing ? pending.box : null}
                     viewport={{ w: vw, h: vh }}
                     onPick={handlePick}
                     onRegionClick={openRegion}
@@ -512,8 +513,8 @@ export function Pages() {
                   <>
                     <PencilRuler className="h-3 w-3 shrink-0 text-primary" />
                     <span className="min-w-0 flex-1 truncate text-primary">
-                      标注中：hover 看红框 · 点击标注一块 · 拖框框选多个同级元素 ·
-                      Shift+点击取外层容器 · 点编号可编辑/删除
+                      标注中：hover 红框看元素 · 点击标一块 · 拖框自动吸附 DOM（绿框=松手结果） ·
+                      Shift+点击取外层 · 点编号编辑/删除
                     </span>
                     <span className="shrink-0 text-primary">
                       {pending ? "填写中…" : `${saved.length} 块已保存`}
