@@ -41,38 +41,16 @@ import { readSnapshotMemory, rememberSnapshot } from "@/lib/memory";
  */
 
 /**
- * 预览台：**宽度定死，高度按快照比例算**。
+ * 预览台：**固定 1120×630（16:9）**，跟窗口无关、跟页面比例也无关。
  *
- * 之前的毛病是框的比例和页面比例对不上：固定 1120×640（1.75:1）去装
- * `console.box` 的 2048×1031（2:1），必然上下各留 38px 黑边。那空白不是
- * "留白设计"，是框比页面胖的副产品 —— 所以高度不能写死，要由 vw/vh 推出来。
+ * 上一版按页面比例算高度（`h = w × vh/vw`），好处是没有黑边，代价是
+ * 快照的 viewport 一到位框就换高度 —— 实测就是"比例异常 + 闪一下"。
+ * 固定 16:9 没有这个过程：框从打开到关闭都是一个尺寸。
  *
- * 宽度 1120 是尺寸的主轴（弹框 1466）；高度封顶 MAX.h，遇到竖屏快照
- * （如 800×1200）就改成"先卡高度、再收宽度"，不会长出一根 1680px 的柱子。
- *
- * 两个不变的约束：
- * 1. 只缩不放：窗口装不下才等比收小，够大就恒等于上面的计算值。
- * 2. 尺寸只取决于"选了哪一屏"，不取决于弹框内容 —— 展开 trace 不会让它变。
+ * 非 16:9 的页面（实测 `console.box` 是 2048×1031）会在上下留对称黑边，
+ * 这是固定比例的成本，也是它唯一的缺点 —— 页面本身永远不被拉伸。
  */
-const MAX = { w: 1120, h: 720 };
-
-/** 还没选中时用一个 16:9 的空框（此时没有页面比例可依）。 */
-const FALLBACK_ASPECT = 9 / 16;
-
-/** 弹框里除预览台之外占掉的宽/高（左栏 320、标题+底栏+工具条+内边距）。 */
-const CHROME_W = 360;
-const CHROME_H = 170;
-
-/** 窗口尺寸。只用来判断"装不装得下"，不参与放大。 */
-function useWindowBox() {
-  const [box, setBox] = useState(() => ({ w: window.innerWidth, h: window.innerHeight }));
-  useEffect(() => {
-    const on = () => setBox({ w: window.innerWidth, h: window.innerHeight });
-    window.addEventListener("resize", on);
-    return () => window.removeEventListener("resize", on);
-  }, []);
-  return box;
-}
+const STAGE = { w: 1120, h: 630 };
 
 export function AddSnapshotDialog({
   open,
@@ -259,30 +237,8 @@ export function AddSnapshotDialog({
   const vw = previewView.data?.viewport?.w ?? 0;
   const vh = previewView.data?.viewport?.h ?? 0;
 
-  /**
-   * 预览台尺寸：宽度 1120，高度 = 宽度 × 页面比例（所以上下没有黑边）。
-   * 竖屏快照先卡高度 720，再退回宽度。
-   */
-  const aspect = vw > 0 && vh > 0 ? vh / vw : FALLBACK_ASPECT;
-  let wantW = MAX.w;
-  let wantH = Math.round(wantW * aspect);
-  if (wantH > MAX.h) {
-    wantH = MAX.h;
-    wantW = Math.round(wantH / aspect);
-  }
-
-  // 只缩不放：窗口装不下时整体等比收小（防护栏，不是自适应布局）
-  const win = useWindowBox();
-  const fit = Math.min(
-    1,
-    (win.w * 0.96 - CHROME_W) / wantW,
-    (win.h * 0.92 - CHROME_H) / wantH,
-  );
-  const stageW = Math.max(320, Math.round(wantW * fit));
-  const stageH = Math.max(200, Math.round(wantH * fit));
-
-  // 按真实视口等比缩放铺进预览台（比例一致，所以正好铺满）
-  const scale = vw > 0 && vh > 0 ? Math.min(stageW / vw, stageH / vh) : 0;
+  // 按真实视口等比缩放，居中放进固定 16:9 的预览台（不拉伸、不裁切）
+  const scale = vw > 0 && vh > 0 ? Math.min(STAGE.w / vw, STAGE.h / vh) : 0;
 
   const htmlUrl =
     selected && previewView.isSuccess
@@ -341,9 +297,9 @@ export function AddSnapshotDialog({
         </>
       }
     >
-      {/* ★ 整行高度锁死在预览台上（stageH + 工具条 + 内边距）。左栏是内容
+      {/* ★ 整行高度锁死在预览台上（STAGE.h + 工具条 + 内边距）。左栏是内容
           撑高的，不锁就会"一展开 trace 弹框就变高、重新居中"，预览台整块跳。 */}
-      <div className="flex min-h-0" style={{ height: stageH + 56 }}>
+      <div className="flex min-h-0" style={{ height: STAGE.h + 56 }}>
         {/* 左：候选列表。★ 固定 320px —— 右侧预览台已定宽，左栏再用百分比
             会让整个弹框随窗口变宽，那就又回到"动态放大"了。 */}
         <div className="flex w-[320px] shrink-0 flex-col border-r border-border">
@@ -504,12 +460,12 @@ export function AddSnapshotDialog({
             ) : null}
           </div>
 
-          {/* ★ 预览台尺寸恒定（窗口够大时恒为 STAGE）：加载中/空态/出错都在
-              同一个盒子里 —— 选一条 action 不会让弹框变大小。 */}
+          {/* ★ 预览台恒为 STAGE（1120×630）：加载中/空态/出错/不同比例的页面
+              都在同一个盒子里 —— 弹框从打开到关闭不变尺寸。 */}
           <div className="shrink-0 p-3">
             <div
               className="relative grid place-items-center overflow-hidden rounded-sm bg-black/25 ring-1 ring-border-strong/40"
-              style={{ width: stageW, height: stageH }}
+              style={{ width: STAGE.w, height: STAGE.h }}
             >
               {!selected ? (
                 <div className="flex flex-col items-center gap-1.5 text-center">
@@ -525,9 +481,11 @@ export function AddSnapshotDialog({
                   {(previewView.error as Error).message}
                 </p>
               ) : (
+                // 只占"缩放后的真实尺寸"，居中放 —— 非 16:9 的页面留对称黑边，
+                // 但页面的像素永远不被拉伸（拉伸出来的"满框"是假的）
                 <div
                   className="overflow-hidden bg-white shadow-xl"
-                  style={{ width: stageW, height: stageH }}
+                  style={{ width: vw * scale, height: vh * scale }}
                 >
                   <iframe
                     key={htmlUrl}
