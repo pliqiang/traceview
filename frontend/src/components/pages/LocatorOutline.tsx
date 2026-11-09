@@ -1,7 +1,8 @@
 import { useEffect, useRef } from "react";
 
-import type { ArchiveLocator } from "@/lib/api/types";
+import type { PageElement } from "@/lib/api/types";
 import {
+  clearLocatorMarks,
   iframeDocument,
   markLocators,
   type LocatorMarkResult,
@@ -31,7 +32,7 @@ export function LocatorOutline({
 }: {
   iframe: React.RefObject<HTMLIFrameElement | null>;
   /** 当前这块区域的全部定位（含已停用的）。 */
-  locators: ArchiveLocator[];
+  locators: PageElement[];
   activeId?: string | null;
   /** 是否给全部定位描框；关着时只描选中那一条。 */
   showAll: boolean;
@@ -60,6 +61,30 @@ export function LocatorOutline({
   const sig =
     wanted.map((l) => `${l.id}|${l.selector}|${!l.enabled}`).join(";") +
     `#${activeId ?? ""}`;
+
+  /**
+   * 擦掉 iframe 里的描框 —— 只在**这个组件真的被卸载**时做。
+   *
+   * ★ 为什么不放在下面那个 `[iframe, sig]` 的 effect 清理里：
+   *   `sig` 一变（换选中项、开关描框）也会走清理，紧接着下一轮 effect 立刻
+   *   重新描框。两次之间如果顺便回报一个 `{marked: 0}`，就会和"新一轮已经
+   *   标好了"抢着写结果 —— 面板上的"已描框 N 条"会闪一下变成 0。
+   *   这个 effect 依赖数组是 `[]`，只有真卸载才跑，语义正好。
+   *
+   * ★ 描框是写进 iframe 文档的属性和节点，不是 React 渲染的 DOM：组件从树上
+   *   摘掉只是"没人再管它们了"，`data-tv-loc` 和编号徽章会一直留在页面里。
+   *   实测：从切块视图点「整页」回去，定位框和编号仍盖在页面上，和区域外框
+   *   叠成一片，看起来像"区域框坏了"。
+   */
+  useEffect(() => {
+    const frame = iframe.current;
+    return () => {
+      clearLocatorMarks(frame ? iframeDocument(frame) : null);
+      // 父窗口要知道"已经没框了"，否则面板上还挂着上一轮的回执
+      cbRef.current?.({ marked: 0, missing: [] });
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     const frame = iframe.current;

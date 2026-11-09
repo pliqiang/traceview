@@ -382,6 +382,25 @@ function clearMarks(doc: Document): void {
 }
 
 /**
+ * 撤掉所有定位描框（供组件**卸载时**调用）。
+ *
+ * ★ 为什么必须有这个导出：描框是**写进 iframe 文档**的属性和节点，不是 React
+ *   渲染出来的 DOM。React 卸载 `LocatorOutline` 只是把这个"纯副作用组件"从树上
+ *   摘掉 —— iframe 里那些 `data-tv-loc` 和编号徽章**一个都不会少**。
+ *   实测后果：从切块视图点「整页」回去，定位的描框和编号仍然盖在页面上，
+ *   和区域外框叠在一起，看起来像"区域框坏了"。
+ *   `markLocators` 内部会先 `clearMarks`，但那只在"再次描框"时发生；
+ *   退出切块视图不会触发任何一次描框。
+ */
+export function clearLocatorMarks(doc: Document | null): void {
+  if (!doc) return;
+  clearMarks(doc);
+  // 样式表留着无害（下次描框还能用），但监听器会绑住已卸载的组件，这里不动它：
+  // `repositioned` 是 WeakSet，文档自己回收时一起走；而徽章没了，
+  // 重定位的循环遍历到空集合，等于什么都不做。
+}
+
+/**
  * 给一个元素挂编号徽章。
  *
  * ★ 用**视口坐标 + `position:fixed`，并按元素当前 rect 定位**（不挂在元素内部）：
