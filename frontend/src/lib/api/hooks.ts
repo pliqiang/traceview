@@ -31,6 +31,9 @@ export const keys = {
     ["page-regions", pageKey, archiveKey] as const,
   pageElements: (pageKey: string) => ["page-elements", pageKey] as const,
   page: (pageKey: string, archiveKey: string) => ["page", pageKey, archiveKey] as const,
+  /** 跨快照对比。两侧都在 key 里：调换基准就是另一个查询。 */
+  pageDiff: (pageKey: string, left: string, right: string) =>
+    ["page-diff", pageKey, left, right] as const,
   snapshotCandidates: () => ["snapshot-candidates"] as const,
 };
 
@@ -347,6 +350,21 @@ export function useSavePageRegions() {
       void qc.invalidateQueries({ queryKey: keys.pageTree() });
       void qc.invalidateQueries({ queryKey: keys.archives() });
     },
+  });
+}
+
+/**
+ * 同一页面两份快照的块级对比。
+ *
+ * `enabled` 要求两侧都非空**且不同**：同一份快照跟自己比，后端会 422，
+ * 而界面上那只是"你还没选另一屏"，不该显示成错误。
+ */
+export function usePageDiff(pageKey: string, left: string, right: string) {
+  return useQuery({
+    queryKey: keys.pageDiff(pageKey, left, right),
+    queryFn: () => api.pageDiff(pageKey, left, right),
+    enabled: pageKey !== "" && left !== "" && right !== "" && left !== right,
+    staleTime: 0,
   });
 }
 

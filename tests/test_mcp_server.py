@@ -134,9 +134,9 @@ def test_full_token_lists_all_tools(client, full_token):
         "list_steps", "get_view", "get_step_context", "get_screenshot",
         "list_network_requests", "get_network_request", "trace_upload",
         "list_pages", "get_page",
-        "annotate_element", "get_region_screenshot",
+        "annotate_element", "get_region_screenshot", "compare_snapshots",
     }
-    assert len(names) == 11
+    assert len(names) == 12
 
 
 # ---------------------------------------------------------------------------
@@ -167,6 +167,30 @@ def test_deny_message_names_the_missing_tier(client, read_token):
     message = tiers.deny_message("get_screenshot", set(tiers and {"trace:read"}))
     assert "get_screenshot" in message
     assert "全部工具" in message
+
+
+def test_compare_snapshots_is_gated_like_other_full_tools(client, read_token):
+    """★ 新工具必须过同一道门禁，而不是"忘了注册所以谁都能用"。
+
+    档位表是**数据**（``mcp_tool_tiers``），代码只在**表为空时**播种。所以加了
+    新工具之后必须显式插一行 —— 不插的话它不是"谁都能调"，而是"谁都不能调"，
+    而且 ``/mcp/config`` 会把它标成未分配。这个测试同时卡住这两种偏差。
+    """
+    _rpc(client, read_token, _init())
+    result = _rpc(client, read_token, {
+        "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+        "params": {
+            "name": "compare_snapshots",
+            "arguments": {"page_key": "p0", "left": "a", "right": "b"},
+        },
+    })
+    assert result["result"]["isError"] is True
+    message = result["result"]["content"][0]["text"]
+    assert "全部工具" in message
+    # 只读档的 tools/list 里不能出现它
+    listed = _rpc(client, read_token, {"jsonrpc": "2.0", "id": 10, "method": "tools/list"})
+    names = [t["name"] for t in listed["result"]["tools"]]
+    assert "compare_snapshots" not in names
 
 
 # ---------------------------------------------------------------------------

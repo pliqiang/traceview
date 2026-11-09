@@ -325,3 +325,90 @@ def test_screenshot_without_inline_has_absolute_url_only(client, page):
     assert out["url_path"].startswith(f"/api/pages/{PAGE_KEY}/regions/r-left/shot")
     assert out["url"].endswith(out["url_path"])
     assert out["width"] == 200 and out["height"] == 800
+
+
+# ---------------------------------------------------------------------------
+# compare_snapshots：MCP 与 HTTP 必须给同一个答案
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def two_archives(client, page):
+    """同一页面的第二份快照（在第一份基础上把左栏挪了 20px）。"""
+    second = "bbbb2222bbbb2222"
+    layout.archive_dir(second).mkdir(parents=True, exist_ok=True)
+    layout.archive_manifest(second).write_text(
+        json.dumps(
+            {
+                "archive_key": second,
+                "label": "b",
+                "host": HOST,
+                "path_pattern": PATTERN,
+                "created_at": "2026-02-01T00:00:00Z",
+                "viewport_w": 1000,
+                "viewport_h": 800,
+                "resource_count": 0,
+                "missing_resource_count": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    client.put(
+        f"/api/pages/{PAGE_KEY}/regions",
+        json={
+            "archive_key": second,
+            "viewport": {"w": 1000, "h": 800},
+            "regions": [
+                {"id": "r-left", "name": "左侧导航栏", "kind": "left_rail", "sel": "#left",
+                 "box": {"x": 0, "y": 20, "w": 200, "h": 780}},
+            ],
+        },
+    )
+    return page, second
+
+
+def test_compare_snapshots_matches_http(client, two_archives):
+    """★ MCP 与 HTTP 必须同一个答案。
+
+    两处各写一份阈值/分类的话，MCP 说"动了"、页面上说"没动" —— 那种分歧
+    最难查：两个界面各说各话，而调用方只能相信它先看到的那个。
+    所以两边都调 ``services_diff.compare``，这里断言它们逐字段相等。
+    """
+    left, right = two_archives
+    via_mcp = _call(
+        "compare_snapshots",
+        {"page_key": PAGE_KEY, "left": left, "right": right},
+    )
+    via_http = client.get(
+        f"/api/pages/{PAGE_KEY}/diff", params={"left": left, "right": right}
+    ).json()
+    assert via_mcp == via_http
+
+
+def test_compare_snapshots_reports_move(client, two_archives):
+    left, right = two_archives
+    out = _call(
+        "compare_snapshots",
+        {"page_key": PAGE_KEY, "left": left, "right": right},
+    )
+    block = out["blocks"][0]
+    assert block["status"] in ("moved", "moved+resized")
+    assert block["delta"]["dy"] == 20
+    assert out["move_threshold"] == 8
+
+
+def test_compare_snapshots_carries_limits(client, two_archives):
+    left, right = two_archives
+    out = _call(
+        "compare_snapshots",
+        {"page_key": PAGE_KEY, "left": left, "right": right},
+    )
+    # 做不了的事必须随响应走：MCP 调用方最容易跳过它
+    assert out["limits"]
+    assert any("元素" in line for line in out["limits"])
+
+
+def test_compare_snapshots_requires_both_sides(client, page):
+    with pytest.raises(Exception) as err:
+        _call("compare_snapshots", {"page_key": PAGE_KEY, "left": page})
+    assert "left/right" in str(err.value) or "必填" in str(err.value)

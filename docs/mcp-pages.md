@@ -263,15 +263,71 @@ MCP 的图片是独立 content block，把 base64 塞在 JSON 里让模型读，
 知道自己 base 的调用方可以从相对路径重建。宁可多一个字段，也不要让人拿着
 一个"看起来对、实际连不上"的地址去猜。
 
-**档位**：`SEED_TOOL_TIERS` 已含 4 行（全新安装自动正确）。现有库**不会自动补**
+**档位**：`SEED_TOOL_TIERS` 已含 5 行（全新安装自动正确）。现有库**不会自动补**
 （`mcp_registry` 的设计是"缺就报、不静默补"）。本机的 `index.db` 已按下面这条
-SQL 补过（2026-11-09，执行后 `warnings` 归零、只读档 4 个工具可见）：
+SQL 补过两批（2026-11-09：先是 4 行，后加 `compare_snapshots`；执行后
+`warnings` 归零、只读档 4 个工具可见）：
 
 ```sql
 INSERT OR IGNORE INTO mcp_tool_tiers (tool_name, tier_id) VALUES
   ('list_pages','read'),('get_page','read'),
-  ('annotate_element','full'),('get_region_screenshot','full');
+  ('annotate_element','full'),('get_region_screenshot','full'),
+  ('compare_snapshots','full');
 ```
+
+★ 为什么 `compare_snapshots` 归"全部工具"而不是只读：它 **只读**，但响应里带走
+整页逐块的左右框与 delta，比 `get_page` 大一截，而且只有"真的在查回归"的人才需要
+（与 `get_step_context` 的"前后差异"同一类）。档位不是按读写分的，是按"解决哪类
+问题"分的。
+
+## 6.5 跨快照对比（`compare_snapshots` / `GET /api/pages/{pk}/diff`）
+
+同一页面的两份快照，逐块比几何。`left` 是基准（之前），`right` 是现在。
+**两个都必填**：给默认值就是替调用方猜"谁是基准"，而看反了 `delta` 的符号全错、
+且不会报错，只会得到相反结论。
+
+```json
+{"left":{"archive_key":"4c9b…","label":"…","created_at":"…","viewport":{"w":2048,"h":1031}},
+ "right":{…},
+ "move_threshold":8,"size_threshold":4,
+ "summary":{"blocks_total":5,"changed":2,"same":3,"moved":0,"resized":1,
+            "moved+resized":1,"one_side":0,"no_geometry":0},
+ "blocks":[{"id":"r-mw80pora","signature":"#page-left|left_rail","name":"左侧导航栏",
+            "status":"moved+resized","left":{…},"right":{…},
+            "delta":{"dx":0,"dy":12,"dw":0,"dh":-12},
+            "left_shot":"/api/pages/…/shot?archive_key=…",
+            "right_shot":"…"}],
+ "limits":["只有块级：…","没有元素级 diff…","不做像素 diff…","配对只按 signature…"]}
+```
+
+状态只有六种，**没有"可能"**：
+
+| status | 含义 |
+|---|---|
+| `same` | 位移与缩放都在阈值内（`delta` 仍然给出，"没到阈值"≠"没有差"） |
+| `moved` / `resized` / `moved+resized` | 超阈值 |
+| `one_side` | 这块在**某一侧没有几何** —— 不是"新增/删除块"：块是页面级的，它在两份快照里都在，只是那一屏没标过框 |
+| `no_geometry` | 两侧都没有框（页面级块，从没在任何一屏标过） |
+
+★ 为什么 `one_side` 不许叫"added/removed"：那等于编了一个不存在的历史，
+而读的人无法从响应里看出那是编的。测试
+`test_one_side_is_not_reported_as_added_or_removed` 守着这条（把状态改成
+`added` 会红）。
+
+★ **只有块级，元素级没做**，而且做不了（不是没时间）：
+
+1. 块名/类型是页面级一份，两份快照之间不可能不同 —— 所以这里只比几何。
+2. 元素级要按 selector 配对，但**标注的 selector 与冻结视图的 `sel` 是两套写法**
+   （标注存 `section:nth-of-type(1) > div…`，冻结视图存 `#first-loading`）；
+   实测真实页面 75 条标注在 199 个视图元素里**命中 0 条**。
+3. 兜底的"相对位置 + IoU ≥ 0.5"也用不了：**冻结视图不含元素几何**
+   （键只有 `attrs/depth/frame/i/nth/parent_i/path/sel/tag/text`）。
+4. 像素 diff 不做：iframe 不能被 canvas 抓取，html2canvas 对 grid/flex/web font
+   支持不全，出来的图会撒谎。
+
+要真做，得先存一份"元素几何冻结"（采集时量好写进归档）—— 另一个量级的改动。
+所以 `limits` 随响应走，**界面上也默认展开**（不是折叠）：折叠按钮的点击率约等于
+0，而读者此刻正需要知道元素级没算，否则会把"块没动"读成"页面没变"。
 
 ## 7. 已知会错的地方
 
@@ -283,19 +339,22 @@ INSERT OR IGNORE INTO mcp_tool_tiers (tool_name, tier_id) VALUES
 5. **截图保真度受归档资源完整性限制**：真实归档 `resource_count=0`，重渲染时
    原站图片全部 404。这是归档的属性，截图如实呈现，不是截图失败。
 
-## 8. 前端交接（尚未做）
+## 8. 前端交接（**已完成**，留作记录）
 
-本批 `frontend/src` **零改动**，5 个归档级端点保留为适配器。前端那批需要改：
+这一批已经做完（提交 `fd57c36`），下面留作"改了什么、为什么"的索引：
 
-1. `types.ts`：`ArchiveRegion.box` → 页面级 `PageRegion`（`boxes` 按归档）。
+1. `types.ts`：`ArchiveRegion.box` → 页面级 `PageRegion`（`boxes` 按归档）
+   + `ScopedRegion`（本快照视角，`box` 可 null）+ `PageElement`。
 2. `client.ts` / `hooks.ts`：`archiveRegions*` / `archiveLocators*`
-   → `pageRegions*` / `pageElements*`，queryKey 换 `page_key`。
-3. `Pages.tsx`：读写改用 `manifest.page_key`（materialize 已写该字段）；
-   画布只画 `boxes[archive_key]`，缺失的块标"未在此快照标注"。
-4. `PageTreePane.tsx`：徽章从 `archive.region_count` 换成节点级 `region_count`
-   （前者语义已改成"这份快照里有几何的块数"）。
-5. `RegionPopover` / `RegionListPanel`：members 不再带 box（改为 `boxes`）。
+   → `pageRegions*` / `pageElements*`，queryKey 带 `page_key` **和** `archive_key`。
+3. `Pages.tsx`：读写改用 `manifest.page_key`；`real`（真身，保存带全集）与
+   `saved`（本屏有框的）分开；`toSaveBody` 守住三条不变式（带全集、`box` 只给
+   正在编辑那块、`members` 必须跟着带）。
+4. `PageTreePane.tsx`：徽章从 `archive.region_count` 换成归档级 `box_count`，
+   并把**页面级**计数放到 URL 节点上。
+5. `RegionPopover` / `RegionListPanel` / `RegionOverlay` / `LocatorListPanel`：
+   收 `ScopedRegion` / `PageElement`；这一屏没框的块照样列出并标"这一屏无框"。
 
-端点删掉之前，旧契约与新存储之间只有一处已知损失：
-**旧契约无法表达"这块在这份快照没标注过"**，适配器只能不列出它
-（页面上的块数会比实际少）。
+5 个归档级兼容端点**已删除**，回归测试
+`test_archive_level_region_and_locator_endpoints_are_gone` 守着不被加回来。
+旧契约那处已知损失（无法表达"这块在这份快照没标注过"）随之消失。

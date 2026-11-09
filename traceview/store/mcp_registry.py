@@ -64,6 +64,9 @@ SEED_TOOL_TIERS: dict[str, str] = {
     "annotate_element": "full",
     # 图：要起浏览器渲染，是"多花 CPU"的操作，与 get_screenshot 同类。
     "get_region_screenshot": "full",
+    # 跨快照对比：只读，但响应里带走整页逐块的左右框与 delta，比 get_page 大一截，
+    # 而且只有"真的在查回归"的人需要。归全档，与 get_step_context（前后差异）同类。
+    "compare_snapshots": "full",
 }
 
 #: 默认身份的档位。给到全档是因为默认 token 只在回环用（方便自动化），

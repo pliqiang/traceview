@@ -410,6 +410,17 @@ export const api = {
   regionShotUrl: (pageKey: string, regionId: string, archiveKey: string) =>
     `/api/pages/${pageKey}/regions/${regionId}/shot?archive_key=${encodeURIComponent(archiveKey)}`,
 
+  /**
+   * 同一页面两份快照的**块级**对比。`left` 是基准（之前），`right` 是现在。
+   *
+   * 两个都必填：给默认值就意味着替调用方猜"谁是基准"，而看反了不会报错，
+   * 只会得到 delta 符号全错的相反结论。
+   */
+  pageDiff: (pageKey: string, left: string, right: string) =>
+    request<import("./types").PageDiff>(
+      `/api/pages/${pageKey}/diff?left=${encodeURIComponent(left)}&right=${encodeURIComponent(right)}`,
+    ),
+
   // -------------------------------------------------------------------------
   // MCP 配置面
   // -------------------------------------------------------------------------

@@ -725,6 +725,32 @@ def _list_elements(page_key: str, args: dict) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def _compare_snapshots(args: dict) -> dict:
+    """同一页面的两份快照，块级对比。
+
+    ★ 直接复用 ``services_diff.compare``（HTTP 的 ``/diff`` 也调它）：
+      两处的阈值、分类、``one_side`` 语义只能有一份实现 —— 否则 MCP 与页面
+      会对"这块变没变"给出不同答案，而那种分歧最难查（两个界面各说各话）。
+
+    ★ 不裁剪 ``limits``：它是这份 diff 的**使用说明**。MCP 调用方最容易跳过它，
+      然后把"块几何没变"读成"页面没变"。
+    """
+    page_key = _opt_str(args, "page_key")
+    left = _opt_str(args, "left")
+    right = _opt_str(args, "right")
+    if not page_key:
+        raise _bad("page_key", "string（必填，取自 list_pages）")
+    if not left or not right:
+        raise _bad(
+            "left/right",
+            "string（两个都必填：left 是基准「之前」，right 是「现在」）",
+        )
+
+    from traceview.api import services_diff
+
+    return services_diff.compare(page_key, left, right)
+
+
 def _get_region_screenshot(args: dict) -> dict:
     """取一块区域的真实截图。
 
@@ -1038,6 +1064,22 @@ _SCHEMA_ANNOTATE = {
     "required": ["action", "page_key"],
 }
 
+_SCHEMA_COMPARE = {
+    "type": "object",
+    "properties": {
+        "page_key": {"type": "string", "description": "页面标识，取自 list_pages"},
+        "left": {
+            "type": "string",
+            "description": "基准快照的 archive_key（取自 get_page 的 archives[]）——「之前」那一屏",
+        },
+        "right": {
+            "type": "string",
+            "description": "要对比的快照 archive_key ——「现在」那一屏",
+        },
+    },
+    "required": ["page_key", "left", "right"],
+}
+
 _SCHEMA_REGION_SHOT = {
     "type": "object",
     "properties": {
@@ -1205,6 +1247,22 @@ _SPECS: list[dict] = [
             "那是归档的属性，不是截图失败。"
         ),
         "inputSchema": _SCHEMA_REGION_SHOT,
+    },
+    {
+        "name": "compare_snapshots",
+        "title": "跨快照对比（块级）",
+        "fn": _compare_snapshots,
+        "description": (
+            "同一页面的两份快照，逐块比几何：位移（≥8px）/ 缩放（≥4px）/ 没变 / "
+            "这一侧没框。返回每块的 left、right、delta{d x,dy,dw,dh} 与 left_shot/right_shot。"
+            "left 是基准（之前），right 是现在 —— 方向决定 delta 的符号，看反了不会报错、"
+            "只会得到相反结论，所以两个都必填。"
+            "★ 只有块级：块的名字/类型是页面级一份，两份快照之间不可能不同。"
+            "元素级的增删与文本对比**没做**，也因为标注 selector 与冻结视图 sel 是两套写法"
+            "（实测真实页面 75 条标注命中 0 条），响应里的 limits 会逐条说明。"
+            "一侧没有几何时状态是 one_side —— 那是「这块这一屏没标框」，不是「新增/删除块」。"
+        ),
+        "inputSchema": _SCHEMA_COMPARE,
     },
 ]
 

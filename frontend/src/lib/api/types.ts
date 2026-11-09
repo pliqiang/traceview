@@ -687,6 +687,72 @@ export interface PageTree {
   orphan_pages?: string[];
 }
 
+/**
+ * 跨快照块级对比里，一块的状态。
+ *
+ * ★ 没有"可能"这种状态。`one_side` 的意思是「这块在这一侧没有几何」——
+ *   **不是** "新增/删除块"：块是页面级的，它在两份快照里都存在。
+ */
+export type DiffStatus =
+  | "same"
+  | "moved"
+  | "resized"
+  | "moved+resized"
+  | "one_side"
+  | "no_geometry";
+
+/** 一块在两份快照之间的对比。 */
+export interface DiffBlock {
+  id: string;
+  signature: string;
+  name: string;
+  kind: RegionKind;
+  status: DiffStatus;
+  /** 基准那一屏的框；null = 那一屏没标注过。 */
+  left: RegionBox | null;
+  right: RegionBox | null;
+  /** `right - left`；任一侧缺失时是 null（不是 0 —— 0 会被读成"没变"）。 */
+  delta: { dx: number; dy: number; dw: number; dh: number } | null;
+  left_shot?: string;
+  right_shot?: string;
+}
+
+/**
+ * `GET /api/pages/{pk}/diff?left=&right=` 的响应。
+ *
+ * ★ `limits` 必须显示（至少可展开）：这份 diff **只有块级** —— 没有元素级的
+ *   增删/文本对比，因为标注的 selector 与冻结视图的 `sel` 是两套写法，且冻结
+ *   视图不含元素几何。不说清就会有人把"元素数没变"当成"页面没变"。
+ */
+export interface PageDiff {
+  page_key: string;
+  diff_version: string;
+  left: {
+    archive_key: string;
+    label: string;
+    created_at: string;
+    viewport: { w: number | null; h: number | null };
+    source_phase: string;
+    source_seq: number | null;
+  };
+  right: PageDiff["left"];
+  move_threshold: number;
+  size_threshold: number;
+  summary: {
+    blocks_total: number;
+    changed: number;
+    same: number;
+    moved: number;
+    resized: number;
+    "moved+resized": number;
+    one_side: number;
+    no_geometry: number;
+  };
+  blocks: DiffBlock[];
+  limits: string[];
+  next: string;
+}
+
 /** 一个 URL 的完整画像（`GET /api/pages/{pk}`）：url / DOM / 切块 / 截图地址。 */
 export interface PageDetail {
   page_key: string;

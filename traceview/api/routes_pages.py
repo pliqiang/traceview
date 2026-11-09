@@ -18,6 +18,7 @@
 GET    /api/pages/tree                          左栏 URL 目录（含计数与孤儿页面）
 POST   /api/pages/migrate                       显式迁移旧的归档级区域/标注
 GET    /api/pages/{pk}                          四件事：url / DOM / 切块（含名称+范围）/ 截图地址
+GET    /api/pages/{pk}/diff                     两份快照的块级对比（left=之前，right=现在）
 GET    /api/pages/{pk}/regions                  块（以某份归档为视角）
 PUT    /api/pages/{pk}/regions                  整体替换块集合
 GET    /api/pages/{pk}/elements                 这一页的全部标注（跨快照一份）
@@ -46,6 +47,7 @@ from pydantic import BaseModel, Field
 from starlette.status import HTTP_304_NOT_MODIFIED
 
 from traceview.api import (
+    services_diff,
     services_locators,
     services_materialize,
     services_pages,
@@ -288,6 +290,23 @@ def _outline(elements: list[dict], depth: int) -> list[dict]:
             node["child_count"] = len(children)
         out.append(node)
     return out
+
+
+@router.get("/pages/{page_key}/diff")
+def get_page_diff(page_key: str, left: str, right: str):
+    """同一页面的两份快照，**块级**对比。
+
+    ``left`` 是基准（"之前"），``right`` 是后来（"现在"）。两个都必填：
+    给它默认值就意味着"拿最新的当基准"或"拿第一份当基准"，两种猜测都会让人
+    看反方向（``delta`` 的符号全错），而看反了不会报错、只会得到相反结论。
+
+    ★ 返回体里的 ``limits`` 必须一并读：这份 diff **只有块级**（元素级做不到，
+      理由写在里面）。跳过它就会误以为"元素数没变等于页面没变"。
+    """
+    _page(page_key)
+    _safe(left, "归档")
+    _safe(right, "归档")
+    return services_diff.compare(page_key, left, right)
 
 
 # ---------------------------------------------------------------------------

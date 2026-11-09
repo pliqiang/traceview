@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Columns2,
   ExternalLink,
   Eye,
   Globe,
@@ -20,6 +21,7 @@ import { LocatorDetailPanel } from "@/components/pages/LocatorDetailPanel";
 import { LocatorOutline } from "@/components/pages/LocatorOutline";
 import { LocatorPick } from "@/components/pages/LocatorPick";
 import { LocatorListPanel } from "@/components/pages/LocatorListPanel";
+import { CompareView } from "@/components/pages/CompareView";
 import { PageTreePane } from "@/components/pages/PageTreePane";
 import { RegionListPanel } from "@/components/pages/RegionListPanel";
 import { DockedPanel, MovablePanel, type PanelPos } from "@/components/ui/panel";
@@ -30,6 +32,7 @@ import {
   useCreateArchive,
   useDeleteArchive,
   useDeleteElement,
+  usePageDiff,
   usePageElements,
   usePageRegions,
   usePageTree,
@@ -375,6 +378,32 @@ export function Pages() {
     () => scopedAll.filter((r) => r.box === null),
     [scopedAll],
   );
+
+  // -------------------------------------------------------------------------
+  // 跨快照对比（P3-3）
+  // -------------------------------------------------------------------------
+  //
+  // URL 契约：`#/pages?arch=<当前屏>&cmp=<另一屏>`。**用查询参数不用路径段**
+  // （与 `arch` / `region` 同一套）。`arch` 是基准（之前），`cmp` 是现在 ——
+  // 方向不能反：`delta` 的符号全跟着它，而反了不会报错、只会得到相反结论。
+  //
+  // ★ 对比态与单块视图互斥：单块视图是"看这一块"，对比是"看两屏的差异"。
+  //   同时开会让「哪一屏的哪一块」失去唯一答案。
+  const cmpKey = route.params.get("cmp") ?? "";
+  const diffQuery = usePageDiff(pageKey, selectedKey, cmpKey);
+  /** 这一页名下的其它归档（对比时可选）。 */
+  const siblingArchives = useMemo(
+    () => (selected?.pattern.archives ?? []).filter((a) => a.archive_key !== selectedKey),
+    [selected, selectedKey],
+  );
+  const [compareOpen, setCompareOpen] = useState(false);
+  // 默认挑最近的那一屏（siblingArchives 是升序，所以取最后一个）
+  useEffect(() => {
+    if (!compareOpen || cmpKey || siblingArchives.length === 0) return;
+    const latest = siblingArchives[siblingArchives.length - 1];
+    if (!latest) return;
+    navigate(`/pages?arch=${selectedKey}&cmp=${latest.archive_key}`);
+  }, [compareOpen, cmpKey, siblingArchives, selectedKey]);
 
   /**
    * 单块视图：URL 里带 `region=<signature>`。
@@ -1282,6 +1311,38 @@ export function Pages() {
                     </div>
                   ) : null}
                 </span>
+                {/*
+                  ★ 对比入口：只在"这一页有多于一屏"时才有意义。
+                    一屏的时候放着它是枚死按钮（点了什么都不发生），比没有更糟。
+                */}
+                {siblingArchives.length > 0 ? (
+                  <button
+                    type="button"
+                    data-tv-compare-toggle={cmpKey ? "1" : "0"}
+                    onClick={() => {
+                      if (cmpKey) {
+                        setCompareOpen(false);
+                        navigate(`/pages?arch=${selectedKey}`);
+                      } else {
+                        setCompareOpen(true);
+                      }
+                    }}
+                    className={
+                      "flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-2xs transition-colors " +
+                      (cmpKey
+                        ? "bg-primary/20 text-primary"
+                        : "text-faint-foreground hover:bg-accent hover:text-foreground")
+                    }
+                    title={
+                      cmpKey
+                        ? "退出对比"
+                        : `和这一页的另一屏对比（共 ${siblingArchives.length} 屏可选）`
+                    }
+                  >
+                    <Columns2 className="h-3 w-3" />
+                    {cmpKey ? "退出对比" : "对比"}
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   disabled={regionsQuery.isLoading}
@@ -1330,7 +1391,29 @@ export function Pages() {
                   而"看这块长什么样"才是这一屏的主任务。
               */}
               <div className="flex min-h-0 flex-1">
-                {focused && showRegionList ? (
+                {/*
+                  ★ 对比态：左边一列逐块差异，右边两屏并排。
+                    **不进这里是刻意的** —— 这里是 `focused ?`（单块视图）链的
+                    前面，而单块视图与对比互斥：单块是"看这一块"，对比是
+                    "看两屏的差异"，同时开会让「哪一屏的哪一块」失去唯一答案。
+                */}
+                {cmpKey ? (
+                  <CompareView
+                    diff={diffQuery.data}
+                    loading={diffQuery.isLoading}
+                    error={diffQuery.error}
+                    leftArchive={selectedKey}
+                    rightArchive={cmpKey}
+                    siblings={siblingArchives}
+                    onPick={(k) => navigate(`/pages?arch=${selectedKey}&cmp=${k}`)}
+                    leftLabel={selected?.manifest.label ?? selectedKey}
+                    rightLabel={
+                      siblingArchives.find((a) => a.archive_key === cmpKey)?.label ?? cmpKey
+                    }
+                  />
+                ) : null}
+
+                {!cmpKey && focused && showRegionList ? (
                   <aside className="flex w-[196px] shrink-0 flex-col border-r border-border bg-card">
                     <RegionListPanel
                       /*
@@ -1382,6 +1465,13 @@ export function Pages() {
                   </aside>
                 ) : null}
 
+                {/*
+                  ★ 对比态下**不渲染**主画布：`CompareView` 已经自己画了两屏，
+                    再多一个 iframe 就是三个画面同时在场，而且这一份还是
+                    "基准屏"的第三份拷贝 —— 既浪费 7MB 文档，又让
+                    "哪个是我在看的那一屏"没有答案。
+                */}
+                {cmpKey ? null : (
                 <div className="flex min-w-0 flex-1 flex-col">
                   <ArchiveCanvas
                     key={selected.manifest.archive_key}
@@ -1502,9 +1592,10 @@ export function Pages() {
                     </div>
                   ) : null}
                 </div>
+                )}
 
                 {/* ── 定位：靠边固定时占一列，浮动时是可拖/可拉高的窗 ── */}
-                {focused && showLocators && locDocked ? (
+                {!cmpKey && focused && showLocators && locDocked ? (
                   <DockedPanel width={LOC_DOCK_W} side="right" onToggleDock={toggleLocDock}>
                     <LocatorListPanel
                       locators={regionLocators}
@@ -1532,7 +1623,7 @@ export function Pages() {
                       orphanHint="这一页有失去容器的标注（原切块已被删除）。它们没有被删掉 —— 切块只是容器，标注是人的判断；要重新归属请先选一块切块再采集。"
                     />
                   </DockedPanel>
-                ) : focused && showLocators ? (
+                ) : !cmpKey && focused && showLocators ? (
                   <MovablePanel
                     pos={locPos}
                     width={LOC_W}
@@ -1570,7 +1661,7 @@ export function Pages() {
                   </MovablePanel>
                 ) : null}
 
-                {focused && showDetail && detailDocked ? (
+                {!cmpKey && focused && showDetail && detailDocked ? (
                   <DockedPanel width={DET_W} side="right" onToggleDock={toggleDetailDock}>
                     <LocatorDetailPanel
                       locator={activeLocator}
@@ -1581,7 +1672,7 @@ export function Pages() {
                       onDelete={deleteLocatorById}
                     />
                   </DockedPanel>
-                ) : focused && showDetail ? (
+                ) : !cmpKey && focused && showDetail ? (
                   <MovablePanel
                     pos={detailPos}
                     width={DET_W}
