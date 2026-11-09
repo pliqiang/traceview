@@ -109,6 +109,15 @@ def archive_regions(archive_key: str) -> Path:
     return archive_dir(archive_key) / "regions.json"
 
 
+def archive_locators(archive_key: str) -> Path:
+    """从区域里采集到的定位（元素标识的地基）。
+
+    与 ``regions.json`` 同目录、同生命周期：它们都是"归档之后的编辑"，
+    删归档就该一起消失；而物化产物（page.html / view）是不可变的另一回事。
+    """
+    return archive_dir(archive_key) / "locators.json"
+
+
 def archive_resources_dir(archive_key: str) -> Path:
     return archive_dir(archive_key) / "resources"
 

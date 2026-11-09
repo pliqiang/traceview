@@ -380,3 +380,80 @@ export function fitScale(avail: { w: number; h: number }, box: RegionBox, pad = 
   if (avail.w <= 0 || avail.h <= 0) return 1;
   return Math.min(1, (avail.w - pad) / box.w, (avail.h - pad) / box.h);
 }
+
+/** 采集出来的一条候选元素（还没交给后端）。 */
+export interface CollectCandidate {
+  selector: string;
+  tag: string;
+  text: string;
+  local_box: { x: number; y: number; w: number; h: number };
+}
+
+const INTERACTIVE = new Set(["a", "button", "input", "img", "select", "textarea", "label"]);
+
+/** 元素自己的直接文本（不含子孙的），用来判断"这是不是一个人能认出的东西"。 */
+function ownText(el: Element): string {
+  let out = "";
+  for (const node of Array.from(el.childNodes)) {
+    if (node.nodeType === 3) out += node.textContent ?? "";
+  }
+  return out.replace(/\s+/g, " ").trim();
+}
+
+/**
+ * 采集一块区域里的元素候选（定位的原料）。
+ *
+ * 判据刻意保守 —— 区域里通常有几百个节点，全收下来人一眼就看不出哪条是哪条：
+ *
+ * - 中心点必须落在区域内（部分越界的算"不属于这块"）；
+ * - 尺寸 ≥ 6×6 且可见（`display:none` / 0×0 的占了 95 个零尺寸元素，实测）；
+ * - 只收**有自己文本**或**本身就是可交互元素**的节点 —— 纯布局 `div` 不收，
+ *   否则列表每一行会同时出现 行 / 行里的 4 个格子 / 格子里 2 个 span。
+ *
+ * 结果按文档顺序（≈ 视觉顺序），最多 `limit` 条。
+ */
+export function elementsInRegion(doc: Document, box: RegionBox, limit = 128): CollectCandidate[] {
+  const body = doc.body;
+  if (!body) return [];
+  const out: CollectCandidate[] = [];
+  const seen = new Set<string>();
+
+  for (const el of Array.from(body.querySelectorAll("*"))) {
+    if (out.length >= limit) break;
+    const tag = el.tagName.toLowerCase();
+    if (SKIP_TAGS.has(tag)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 6 || r.height < 6) continue;
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    if (cx < box.x || cy < box.y || cx > box.x + box.w || cy > box.y + box.h) continue;
+    const style = doc.defaultView?.getComputedStyle(el);
+    if (style && (style.display === "none" || style.visibility === "hidden")) continue;
+    if (Number(style?.opacity ?? "1") < 0.05) continue;
+
+    const text = ownText(el);
+    if (!text && !INTERACTIVE.has(tag)) continue;
+
+    let sel: string;
+    try {
+      sel = stableSelector(el);
+    } catch {
+      continue;
+    }
+    if (seen.has(sel)) continue;
+    seen.add(sel);
+
+    out.push({
+      selector: sel,
+      tag,
+      text: text.slice(0, 120),
+      local_box: {
+        x: Math.round(r.left - box.x),
+        y: Math.round(r.top - box.y),
+        w: Math.round(r.width),
+        h: Math.round(r.height),
+      },
+    });
+  }
+  return out;
+}

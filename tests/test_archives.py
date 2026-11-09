@@ -626,3 +626,178 @@ def test_regions_reject_bad_members(client, imported):
 
     # 全部拒绝，没留下半份数据
     assert client.get(f"/api/archives/{key}/regions").json()["regions"] == []
+
+
+# ---------------------------------------------------------------------------
+# 7. 定位（从区域采集的元素标识）：逐条编辑，不做整体替换
+# ---------------------------------------------------------------------------
+
+
+def _collect_body(*sels: str) -> dict:
+    return {
+        "items": [
+            {
+                "selector": sel,
+                "tag": "li",
+                "text": f"行 {i}",
+                "local_box": {"x": 10, "y": 10 + i * 30, "w": 100, "h": 24},
+            }
+            for i, sel in enumerate(sels)
+        ]
+    }
+
+
+def _region_setup(client, trace_id) -> str:
+    key = _archive(client, trace_id, action_key="call@1")["archive_key"]
+    assert client.put(f"/api/archives/{key}/regions", json=_regions_body()).status_code == 200
+    return key
+
+
+def test_locators_empty_by_default(client, imported):
+    trace_id, _ = imported
+    key = _archive(client, trace_id, action_key="call@1")["archive_key"]
+    body = client.get(f"/api/archives/{key}/locators").json()
+    assert body["locators"] == []
+    assert body["locators_version"] == "locators/1"
+
+
+def test_collect_adds_and_dedupes_by_selector(client, imported):
+    trace_id, _ = imported
+    key = _region_setup(client, trace_id)
+
+    first = client.post(f"/api/archives/{key}/regions/r1/collect", json=_collect_body("li.a", "li.b"))
+    assert first.status_code == 200, first.text
+    assert first.json()["added"] == 2
+    assert first.json()["total"] == 2
+
+    # 同一 selector 再来一次：不重复添加
+    again = client.post(f"/api/archives/{key}/regions/r1/collect", json=_collect_body("li.a"))
+    assert again.json()["added"] == 0
+    assert again.json()["total"] == 2
+
+    got = client.get(f"/api/archives/{key}/locators").json()["locators"]
+    assert [l["selector"] for l in got] == ["li.a", "li.b"]
+    assert got[0]["region_id"] == "r1"
+    assert got[0]["signature"] == "div.body-left|left_rail"
+
+
+def test_collect_maps_local_box_to_page_box(client, imported):
+    """局部坐标 → 页面坐标要存两份：区域框被改大小后，历史定位的页面位置不能被篡改。"""
+    trace_id, _ = imported
+    key = _region_setup(client, trace_id)
+    client.post(f"/api/archives/{key}/regions/r1/collect", json=_collect_body("li.a"))
+
+    loc = client.get(f"/api/archives/{key}/locators").json()["locators"][0]
+    # r1 的 box 是 {x:0,y:0,w:200,h:600}，local (10,10) → page (10,10)
+    assert loc["local_box"] == {"x": 10, "y": 10, "w": 100, "h": 24}
+    assert loc["page_box"] == {"x": 10, "y": 10, "w": 100, "h": 24}
+
+
+def test_collect_keeps_human_fields(client, imported):
+    """采集只补事实，不能覆盖人填的 name/desc/note/enabled。"""
+    trace_id, _ = imported
+    key = _region_setup(client, trace_id)
+    client.post(f"/api/archives/{key}/regions/r1/collect", json=_collect_body("li.a"))
+    lid = client.get(f"/api/archives/{key}/locators").json()["locators"][0]["id"]
+
+    patched = client.patch(
+        f"/api/archives/{key}/locators/{lid}",
+        json={"name": "第一行", "desc": "列表首行", "note": "只在搜索后出现", "enabled": False},
+    )
+    assert patched.status_code == 200, patched.text
+    hit = next(l for l in patched.json()["locators"] if l["id"] == lid)
+    assert hit["name"] == "第一行" and hit["enabled"] is False
+
+    # 再采集同一元素，人填的字段必须还在
+    client.post(f"/api/archives/{key}/regions/r1/collect", json=_collect_body("li.a"))
+    hit = next(l for l in client.get(f"/api/archives/{key}/locators").json()["locators"] if l["id"] == lid)
+    assert hit["name"] == "第一行"
+    assert hit["desc"] == "列表首行"
+    assert hit["enabled"] is False
+
+
+def test_collect_does_not_delete_unseen(client, imported):
+    """采集不删除这次没传的旧定位 —— 否则"只挑了 2 个"会变成"删掉其余 30 个"。"""
+    trace_id, _ = imported
+    key = _region_setup(client, trace_id)
+    client.post(f"/api/archives/{key}/regions/r1/collect", json=_collect_body("li.a", "li.b", "li.c"))
+    client.post(f"/api/archives/{key}/regions/r1/collect", json=_collect_body("li.a"))
+    got = client.get(f"/api/archives/{key}/locators").json()["locators"]
+    assert len(got) == 3
+
+
+def test_locator_moves_region_on_recollect(client, imported):
+    """同一元素被另一块也圈住 → 归属跟到新块（同一 selector 只有一条）。"""
+    trace_id, _ = imported
+    key = _region_setup(client, trace_id)
+    client.post(f"/api/archives/{key}/regions/r1/collect", json=_collect_body("li.a"))
+    client.post(f"/api/archives/{key}/regions/r2/collect", json=_collect_body("li.a"))
+
+    got = client.get(f"/api/archives/{key}/locators").json()["locators"]
+    assert len(got) == 1
+    assert got[0]["region_id"] == "r2"
+    assert got[0]["signature"] == "div.main|block"
+
+
+def test_locator_patch_and_delete(client, imported):
+    trace_id, _ = imported
+    key = _region_setup(client, trace_id)
+    client.post(f"/api/archives/{key}/regions/r1/collect", json=_collect_body("li.a", "li.b"))
+    locs = client.get(f"/api/archives/{key}/locators").json()["locators"]
+    lid = locs[0]["id"]
+
+    half = client.patch(f"/api/archives/{key}/locators/{lid}", json={"name": "只改名字"})
+    hit = next(l for l in half.json()["locators"] if l["id"] == lid)
+    assert hit["name"] == "只改名字"
+    assert hit["desc"] == ""  # 没传的字段不能被清成 None
+
+    gone = client.delete(f"/api/archives/{key}/locators/{lid}")
+    assert gone.status_code == 200
+    assert len(gone.json()["locators"]) == 1
+    assert client.delete(f"/api/archives/{key}/locators/{lid}").status_code == 404
+
+
+def test_locator_unknown_ids(client, imported):
+    trace_id, _ = imported
+    key = _region_setup(client, trace_id)
+    assert client.post(
+        f"/api/archives/{key}/regions/nosuch/collect", json=_collect_body("li.a")
+    ).status_code == 404
+    assert client.patch(
+        f"/api/archives/{key}/locators/nosuch", json={"name": "x"}
+    ).status_code == 404
+    assert client.get("/api/archives/nosuchkey/locators").status_code == 404
+
+
+def test_collect_rejects_bad_payloads(client, imported):
+    trace_id, _ = imported
+    key = _region_setup(client, trace_id)
+
+    assert client.post(
+        f"/api/archives/{key}/regions/r1/collect", json={"items": []}
+    ).status_code == 422
+    assert client.post(
+        f"/api/archives/{key}/regions/r1/collect",
+        json={"items": [{"selector": "", "tag": "li"}]},
+    ).status_code == 422
+    assert client.post(
+        f"/api/archives/{key}/regions/r1/collect",
+        json={"items": [{"selector": "li.a"} for _ in range(129)]},
+    ).status_code == 422
+
+    # 全拒绝，没留下半份数据
+    assert client.get(f"/api/archives/{key}/locators").json()["locators"] == []
+
+
+def test_locators_survive_region_deletion(client, imported):
+    """删区域不级联删定位：定位是人挑出来的判断依据，不该被"改框"顺手清掉。"""
+    trace_id, _ = imported
+    key = _region_setup(client, trace_id)
+    client.post(f"/api/archives/{key}/regions/r1/collect", json=_collect_body("li.a"))
+
+    body = _regions_body()
+    body["regions"] = [r for r in body["regions"] if r["id"] != "r1"]
+    assert client.put(f"/api/archives/{key}/regions", json=body).status_code == 200
+
+    locs = client.get(f"/api/archives/{key}/locators").json()["locators"]
+    assert len(locs) == 1, "删区域不该把定位一起删掉"

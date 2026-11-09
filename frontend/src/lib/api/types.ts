@@ -496,6 +496,63 @@ export interface ArchiveList {
   items: ArchiveManifest[];
 }
 
+// ---------------------------------------------------------------------------
+// 定位（从区域里采集的元素标识）
+// ---------------------------------------------------------------------------
+
+/**
+ * 一条定位：**一个元素怎么被找到** + 它属于哪块区域 + 人的命名/描述。
+ *
+ * 区域是容器，定位是容器里的东西 —— 跨快照对比真正比的是定位。
+ * `local_box` 相对区域左上角，`page_box` 是采集那一刻的页面坐标：
+ * 存两份是刻意的，区域框被人改大小之后，历史定位的页面位置不能被篡改。
+ */
+export interface ArchiveLocator {
+  id: string;
+  /** 人填的名字；空串 = 还没命名（列表里显示 selector 摘要）。 */
+  name: string;
+  desc: string;
+  note: string;
+  enabled: boolean;
+  selector: string;
+  tag: string;
+  text: string;
+  region_id: string;
+  signature: string;
+  local_box: RegionBox | null;
+  page_box: RegionBox | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ArchiveLocators {
+  archive_key: string;
+  locators_version: string;
+  saved_at: string;
+  locators: ArchiveLocator[];
+}
+
+export interface CollectItem {
+  selector: string;
+  tag: string;
+  text: string;
+  local_box: { x: number; y: number; w: number; h: number } | null;
+}
+
+export interface CollectResult extends ArchiveLocators {
+  added: number;
+  updated: number;
+  total: number;
+  before: number;
+}
+
+export interface LocatorPatch {
+  name?: string;
+  desc?: string;
+  note?: string;
+  enabled?: boolean;
+}
+
 /** 一条归一化路径下的归档集合。 */
 export interface PagePatternNode {
   path_pattern: string;

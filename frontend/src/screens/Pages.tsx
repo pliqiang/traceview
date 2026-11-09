@@ -17,13 +17,21 @@ import { Shell } from "@/components/Shell";
 import { Failed, Loading } from "@/components/States";
 import { AddSnapshotDialog } from "@/components/pages/AddSnapshotDialog";
 import { ArchiveCanvas } from "@/components/pages/ArchiveCanvas";
+import { LocatorDetailPanel } from "@/components/pages/LocatorDetailPanel";
+import { LocatorListPanel } from "@/components/pages/LocatorListPanel";
+import { RegionListPanel } from "@/components/pages/RegionListPanel";
+import { MovablePanel } from "@/components/ui/panel";
 import { RegionOverlay } from "@/components/pages/RegionOverlay";
 import { RegionPopover } from "@/components/pages/RegionPopover";
 import {
+  useArchiveLocators,
   useArchiveRegions,
+  useCollectLocators,
   useCreateArchive,
   useDeleteArchive,
+  useDeleteLocator,
   usePageTree,
+  usePatchLocator,
   useSaveArchiveRegions,
 } from "@/lib/api/hooks";
 import { api } from "@/lib/api/client";
@@ -39,6 +47,7 @@ import type {
 import { num } from "@/lib/format";
 import {
   boxOf,
+  elementsInRegion,
   fitScale,
   groupSignature,
   REGION_COLOR,
@@ -108,6 +117,20 @@ export function Pages() {
   const [regionMenu, setRegionMenu] = useState(false);
   /** 单块视图里"已复制链接"的瞬时反馈（1.5s 后自动收回）。 */
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  /** 采集结果的一句话反馈（成功/失败都说出来，不静默）。 */
+  const [collectNote, setCollectNote] = useState<string | null>(null);
+  /**
+   * 单块视图的三列各自是否展开。
+   *
+   * ★ 详情默认**收起**：四列全开时 1920 窗口的画布只剩 658px（43%），
+   *   而"看这块长什么样"才是这一屏的主任务。点一条定位会自动把它打开 ——
+   *   想看详情的人已经在列表里点过了，不需要先去按开关。
+   */
+  const [showRegionList, setShowRegionList] = useState(true);
+  const [showLocators, setShowLocators] = useState(true);
+  const [showDetail, setShowDetail] = useState(false);
+  /** 定位列表浮成可移动面板（同一组件换容器）。 */
+  const [floating, setFloating] = useState(false);
 
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -200,6 +223,54 @@ export function Pages() {
     if (next) navigate(`/pages?arch=${selectedKey}&region=${encodeURIComponent(next.signature)}`);
   };
   const exitFocus = () => navigate(`/pages?arch=${selectedKey}`);
+
+  // -------------------------------------------------------------------------
+  // 定位（单块视图右侧两列）
+  // -------------------------------------------------------------------------
+
+  const locatorsQuery = useArchiveLocators(selectedKey);
+  const collect = useCollectLocators();
+  const patchLocator = usePatchLocator();
+  const removeLocator = useDeleteLocator();
+  const allLocators = locatorsQuery.data?.locators ?? [];
+  /** 只看当前这块的定位：区域是容器，定位属于容器。 */
+  const regionLocators = useMemo(
+    () => (focused ? allLocators.filter((l) => l.region_id === focused.id) : []),
+    [allLocators, focused],
+  );
+  const [activeLocatorId, setActiveLocatorId] = useState<string | null>(null);
+  const activeLocator = regionLocators.find((l) => l.id === activeLocatorId) ?? null;
+
+  // 换区域时清空选中：上一条定位属于上一块，留着会让右边详情看起来"错位"
+  useEffect(() => {
+    setActiveLocatorId(null);
+  }, [focused?.id]);
+
+  /** 采集当前区域里的元素：几何在 iframe 里现算，父窗口不知道坐标。 */
+  const handleCollect = () => {
+    if (!focused || !selected) return;
+    const doc = iframeRef.current?.contentDocument;
+    if (!doc) return;
+    const items = elementsInRegion(doc, focused.box);
+    if (items.length === 0) {
+      setCollectNote("这块里没找到可识别的元素（可能全是纯布局容器）");
+      window.setTimeout(() => setCollectNote(null), 2600);
+      return;
+    }
+    collect.mutate(
+      { key: selected.manifest.archive_key, regionId: focused.id, items },
+      {
+        onSuccess: (data) => {
+          setCollectNote(`新增 ${data.added} 条，更新 ${data.updated} 条，共 ${data.total} 条`);
+          window.setTimeout(() => setCollectNote(null), 2600);
+        },
+        onError: (e) => {
+          setCollectNote(`采集失败：${(e as Error).message}`);
+          window.setTimeout(() => setCollectNote(null), 4000);
+        },
+      },
+    );
+  };
 
   // 进单块视图：退出标注（那句话在单块里没意义），Esc 回整页
   useEffect(() => {
@@ -416,7 +487,35 @@ export function Pages() {
                       {focused.members.length} 元素
                     </span>
                   ) : null}
+                  {collectNote ? (
+                    <span className="shrink-0 truncate text-2xs text-primary">{collectNote}</span>
+                  ) : null}
                   <span className="flex-1" />
+                  {/* 三列开关：窄窗口下把画布让出来 */}
+                  <div className="flex shrink-0 items-center gap-0.5">
+                    {(
+                      [
+                        ["切块", showRegionList, setShowRegionList],
+                        ["定位", showLocators, setShowLocators],
+                        ["详情", showDetail, setShowDetail],
+                      ] as const
+                    ).map(([label, on, set]) => (
+                      <button
+                        key={label}
+                        type="button"
+                        onClick={() => set((v) => !v)}
+                        className={
+                          "rounded px-1.5 py-0.5 text-2xs transition-colors " +
+                          (on
+                            ? "bg-accent text-foreground"
+                            : "text-faint-foreground hover:bg-accent hover:text-foreground")
+                        }
+                        title={`${on ? "收起" : "展开"}「${label}」列`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
                   <div className="flex shrink-0 items-center rounded border border-border">
                     <button
                       type="button"
@@ -455,6 +554,20 @@ export function Pages() {
                   >
                     <Link2 className="h-3 w-3" />
                     {copyState === "copied" ? "已复制" : copyState === "failed" ? "复制失败" : "链接"}
+                  </button>
+                  {/* 浮动面板：证明"同一块面板换个容器就能移动" */}
+                  <button
+                    type="button"
+                    onClick={() => setFloating((v) => !v)}
+                    className={
+                      "shrink-0 rounded px-1.5 py-0.5 text-2xs transition-colors " +
+                      (floating
+                        ? "bg-primary/20 text-primary"
+                        : "text-faint-foreground hover:bg-accent hover:text-foreground")
+                    }
+                    title="把定位列表浮成可移动面板（同一组件，换个容器）"
+                  >
+                    浮动
                   </button>
                 </div>
               ) : (
@@ -599,69 +712,167 @@ export function Pages() {
                 </div>
               )}
 
-              <ArchiveCanvas
-                key={selected.manifest.archive_key}
-                stageRef={stageRef}
-                iframeRef={iframeRef}
-                src={api.archivePageUrl(selected.manifest.archive_key)}
-                title="归档页面"
-                viewport={{ w: vw, h: vh }}
-                window={win}
-                scale={scale}
-                scroll={!focused && zoom === "1"}
-                interactive={!focused}
-              >
-                {/* 单块视图里不放叠加层/弹框：那块就是全部内容，再画框只会挡视线 */}
-                {focused ? null : (
-                  <>
-                    <RegionOverlay
-                      iframe={iframeRef}
-                      scale={scale}
+              {/*
+                单块视图 = 四列：[切块列表][画布][定位列表][定位详情]。
+                ★ 画布的父链在两种模式下**完全一样**（同样的外层 div → 内层 div →
+                  ArchiveCanvas），所以切模式不会重建 iframe —— 面板是"加在旁边"，
+                  不是"换掉整个布局"。
+                ★ 三列都可折叠：1600 宽的窗口四列全开时画布只剩 ~400px，
+                  而"看这块长什么样"才是这一屏的主任务。
+              */}
+              <div className="flex min-h-0 flex-1">
+                {focused && showRegionList ? (
+                  <aside className="flex w-[196px] shrink-0 flex-col border-r border-border bg-card">
+                    <RegionListPanel
                       regions={saved}
-                      annotating={annotating}
-                      editing={
-                        pending?.existing ? { id: pending.existing.id, box: pending.box } : null
+                      activeId={focused.id}
+                      loading={regionsQuery.isLoading}
+                      onSelect={(r) =>
+                        navigate(`/pages?arch=${selectedKey}&region=${encodeURIComponent(r.signature)}`)
                       }
-                      draft={pending && !pending.existing ? pending.box : null}
-                      viewport={{ w: vw, h: vh }}
-                      onPick={handlePick}
-                      onRegionClick={openRegion}
-                      onResize={(box) => setPending((p) => (p ? { ...p, box } : p))}
+                      onFocus={(r) =>
+                        navigate(`/pages?arch=${selectedKey}&region=${encodeURIComponent(r.signature)}`)
+                      }
+                      title="切块"
                     />
-                    {pending ? (
-                      <RegionPopover
-                        box={pending.box}
-                        sel={pending.sel}
-                        kind={pending.kind}
-                        members={pending.members?.length}
-                        anchor={pending.anchor}
-                        bounds={{ w: vw * scale, h: vh * scale }}
-                        existing={pending.existing}
-                        saving={saveRegions.isPending}
-                        error={saveRegions.error ? (saveRegions.error as Error).message : null}
-                        onCancel={() => setPending(null)}
-                        onSave={commitRegion}
-                        onDelete={deleteRegion}
-                      />
-                    ) : null}
-                  </>
-                )}
-              </ArchiveCanvas>
+                  </aside>
+                ) : null}
 
-              {focusMissing ? (
-                <div className="flex shrink-0 items-center gap-2 border-t border-warning/40 bg-warning/10 px-3 py-1 text-2xs text-warning">
-                  <AlertTriangle className="h-3 w-3 shrink-0" />
-                  <span className="min-w-0 flex-1 truncate">
-                    这个归档里没有该区域（可能已删除，或这一屏的结构变了）
-                  </span>
-                  <button
-                    type="button"
-                    onClick={exitFocus}
-                    className="shrink-0 rounded border border-warning/50 px-1.5 py-0.5 hover:bg-warning/20"
+                <div className="flex min-w-0 flex-1 flex-col">
+                  <ArchiveCanvas
+                    key={selected.manifest.archive_key}
+                    stageRef={stageRef}
+                    iframeRef={iframeRef}
+                    src={api.archivePageUrl(selected.manifest.archive_key)}
+                    title="归档页面"
+                    viewport={{ w: vw, h: vh }}
+                    window={win}
+                    scale={scale}
+                    scroll={!focused && zoom === "1"}
+                    interactive={!focused}
                   >
-                    返回整页
-                  </button>
+                    {/* 单块视图里不放叠加层/弹框：那块就是全部内容，再画框只会挡视线 */}
+                    {focused ? null : (
+                      <>
+                        <RegionOverlay
+                          iframe={iframeRef}
+                          scale={scale}
+                          regions={saved}
+                          annotating={annotating}
+                          editing={
+                            pending?.existing ? { id: pending.existing.id, box: pending.box } : null
+                          }
+                          draft={pending && !pending.existing ? pending.box : null}
+                          viewport={{ w: vw, h: vh }}
+                          onPick={handlePick}
+                          onRegionClick={openRegion}
+                          onResize={(box) => setPending((p) => (p ? { ...p, box } : p))}
+                        />
+                        {pending ? (
+                          <RegionPopover
+                            box={pending.box}
+                            sel={pending.sel}
+                            kind={pending.kind}
+                            members={pending.members?.length}
+                            anchor={pending.anchor}
+                            bounds={{ w: vw * scale, h: vh * scale }}
+                            existing={pending.existing}
+                            saving={saveRegions.isPending}
+                            error={saveRegions.error ? (saveRegions.error as Error).message : null}
+                            onCancel={() => setPending(null)}
+                            onSave={commitRegion}
+                            onDelete={deleteRegion}
+                          />
+                        ) : null}
+                      </>
+                    )}
+                  </ArchiveCanvas>
+
+                  {focusMissing ? (
+                    <div className="flex shrink-0 items-center gap-2 border-t border-warning/40 bg-warning/10 px-3 py-1 text-2xs text-warning">
+                      <AlertTriangle className="h-3 w-3 shrink-0" />
+                      <span className="min-w-0 flex-1 truncate">
+                        这个归档里没有该区域（可能已删除，或这一屏的结构变了）
+                      </span>
+                      <button
+                        type="button"
+                        onClick={exitFocus}
+                        className="shrink-0 rounded border border-warning/50 px-1.5 py-0.5 hover:bg-warning/20"
+                      >
+                        返回整页
+                      </button>
+                    </div>
+                  ) : null}
                 </div>
+
+                {focused && showLocators && !floating ? (
+                  <aside className="flex w-[224px] shrink-0 flex-col border-l border-border bg-card">
+                    <LocatorListPanel
+                      locators={regionLocators}
+                      activeId={activeLocatorId}
+                      loading={locatorsQuery.isLoading}
+                      collcting={collect.isPending}
+                      canCollect
+                      onSelect={(l) => {
+                        setActiveLocatorId(l.id);
+                        // 点了一条就是要看详情：自动展开，省掉"再按一下详情"
+                        setShowDetail(true);
+                      }}
+                      onCollect={handleCollect}
+                      emptyHint={`「${focused.name || "这块"}」还没有定位。点右上「采集」把区域里的元素收进来。`}
+                    />
+                  </aside>
+                ) : null}
+
+                {focused && showDetail ? (
+                  <aside className="flex w-[288px] shrink-0 flex-col border-l border-border bg-card">
+                    <LocatorDetailPanel
+                      locator={activeLocator}
+                      region={focused}
+                      saving={patchLocator.isPending}
+                      onSave={(v) => {
+                        if (!activeLocator || !selected) return;
+                        patchLocator.mutate({
+                          key: selected.manifest.archive_key,
+                          id: activeLocator.id,
+                          body: v,
+                        });
+                      }}
+                      onDelete={(id) => {
+                        if (!selected) return;
+                        removeLocator.mutate(
+                          { key: selected.manifest.archive_key, id },
+                          { onSuccess: () => setActiveLocatorId(null) },
+                        );
+                      }}
+                    />
+                  </aside>
+                ) : null}
+              </div>
+
+              {/* 浮动形态：同一个 LocatorListPanel，只换了外层容器 */}
+              {focused && floating ? (
+                <MovablePanel
+                  title={`定位 · ${focused.name || "这块"}`}
+                  initial={{ x: 280, y: 120 }}
+                  width={250}
+                  height={340}
+                  onClose={() => setFloating(false)}
+                >
+                  <LocatorListPanel
+                    locators={regionLocators}
+                    activeId={activeLocatorId}
+                    loading={locatorsQuery.isLoading}
+                    collcting={collect.isPending}
+                    canCollect
+                    onSelect={(l) => {
+                      setActiveLocatorId(l.id);
+                      setShowDetail(true);
+                    }}
+                    onCollect={handleCollect}
+                    title="定位"
+                  />
+                </MovablePanel>
               ) : null}
 
               {/* 状态栏高度固定：标注提示复用这一行而不是再插一行 ——

@@ -155,6 +155,9 @@ settings / model 是共享叶子
 | `GET /api/archives/{key}/resources/{sha1}` | 归档内资源字节（`immutable`） |
 | `GET /api/archives/{key}/regions` | 人工标注的区域；**没标注过返回空列表（200），不是 404** |
 | `PUT /api/archives/{key}/regions` | 保存区域。**整体替换**（少传的块 = 删掉），revision 自增，同时把 `region_count` 写回 manifest |
+| `GET /api/archives/{key}/locators` | 定位列表；没采集过返回空列表（200） |
+| `POST /api/archives/{key}/regions/{rid}/collect` | 采集区域里的元素为定位：按 selector 去重，只补事实，**不删本次没传的旧条目** |
+| `PATCH /api/archives/{key}/locators/{lid}` | 改一条定位的 name/desc/note/enabled（只改传上来的字段） |
 | `POST /api/traces/{id}/reparse` | **用当前解析器重新解析**（`trace_id` 不变）。导入是按 sha256 幂等的，重复上传不重解析 —— 这是解析层改进作用于存量 trace 的唯一入口 |
 | `POST /api/traces/import-path` | 按**服务器本地路径**导入（CI 产物已在盘上）。需配 `TRACEVIEW_IMPORT_ROOT` 白名单 |
 | `POST /api/traces/import-url` | 按**URL 下载**导入（Jenkins artifacts 等），只支持 http/https |
@@ -176,6 +179,7 @@ traceview_data/archives/{archive_key}/      # archive_key = sha256(trace_key|fra
 ├── view.json.gz    冻结视图（与 /view 同形）
 ├── manifest.json   页面身份(host/path_pattern) + 来源指针 + 计数 + render_version
 ├── regions.json    人工标注的区域块（可变元数据；没标注时不存在）
+├── locators.json   从区域里采集的定位（可变元数据；没采集时不存在）
 └── resources/{sha1}  只含这一屏**引用到**的资源
 ```
 
@@ -192,12 +196,23 @@ iframe 里做，后端只校验 + 落盘，**不生成任何框**。`regions.jso
 页面上只画边框 + **编号角标**（名字放在工具栏「区域 N」下拉里）；编辑态可拖
 8 个把手改框大小，保存才落盘。
 
-**单块视图（P3-1）**：`#/pages?arch=<key>&region=<signature>` 只显示这一块。
+**单块视图（P3）**：`#/pages?arch=<key>&region=<signature>` 只显示这一块。
 实现是**同一个 iframe 换裁剪窗口**（`ArchiveCanvas`）：结构不变、只有 style 变，
 所以切换不重载页面；单块下只读（iframe 不吃鼠标），缩放只缩不放，
 工具栏有上下一块 / 复制链接 / 返回整页（`Esc`）。
+单块视图是**四列**：切块列表 / 画布 / 定位列表 / 定位详情，三列各自可折叠
+（详情默认收起，点一条定位自动展开）。
 `RegionScope`（`toLocal/fromLocal/locateInScope/regionAt/fitScale`）是后续
 "定位 / 跨快照对比"的统一坐标系 —— 对比按**区域左上角**对齐而不是页面对齐。
+
+**定位（`locators.json`）**：区域是容器，定位是容器里的东西。
+`POST /api/archives/{k}/regions/{rid}/collect` 采集区域里的元素（按 selector 去重、
+只补事实、不删本次没传的旧条目），`PATCH/DELETE /api/archives/{k}/locators/{lid}`
+逐条改/删。**没有整体替换端点**：定位是逐条编辑的，"这次没传"不该被当成"删掉"。
+采集不覆盖人填的 name/desc/note（有测试守）；`local_box` 与 `page_box` 存两份，
+改区域框不会篡改历史定位的页面位置。
+三个面板（区域/定位/详情）是独立模块：只要数据、只报告意图、不假设位置，
+需要浮动时套 `MovablePanel`——同一组件换个容器就能移动。
 
 四个刻意的决定：
 

@@ -81,14 +81,26 @@
   ★ 工具栏「区域 N」是下拉入口：按编号列出所有块（名字 / 类型 / 成员数），点一行进编辑态。
   ★ 区域必须锚定 DOM 元素（选择器 + 跨快照 `signature`），不能是自由矩形 ——
   否则下一屏没法找到"同一块"。
-- **单块视图（P3-1）**：`#/pages?arch=<key>&region=<signature>` 只显示这一块。
+- **单块视图（P3）**：`#/pages?arch=<key>&region=<signature>` 只显示这一块。
   ★ **同一个 iframe 换个裁剪窗口**（`components/pages/ArchiveCanvas.tsx`），不是把区域的
   DOM 抽出来重画 —— 抽出来会丢祖先的 flex/grid 上下文和样式作用域，还要重载 7MB 页面。
   结构不变、只有 style 变，所以切模式 **iframe 不重载**（页面脚本状态也保留）。
   缩放只缩不放；**只读**（`iframe { pointer-events: none }`，误点不会把归档页导航走）。
-  工具栏：返回整页 / 上下一块 / `n/N` / 复制链接；`Esc` 回整页。
+  工具栏：返回整页 / 上下一块 / `n/N` / 复制链接 / 浮动；`Esc` 回整页。
   URL 存 signature 不存序号（分享指向"同一块"，序号在不同快照会变）；
   找不到该区域时明确提示，**不静默回退**。
+  ★ **四列布局**：切块列表 196px / 画布 / 定位列表 224px / 定位详情 288px。
+  三列各自可折叠（工具栏「切块 / 定位 / 详情」）：1920 窗口四列全开时画布只有 636px，
+  实测折叠切块列 638→834、折叠详情 658→946。详情默认收起，点一条定位自动展开。
+- **三个面板是独立模块**（`RegionListPanel` / `LocatorListPanel` / `LocatorDetailPanel`）：
+  **只要数据、只报告意图、不假设位置**。它们不 import hook、不导航、不调 API，
+  所以放进弹框/抽屉/对比视图都能用；需要浮动就套 `components/ui/panel.tsx` 的
+  `MovablePanel`（同一组件换个容器，面板本体一行不改）。
+  样式唯一来源也是 `ui/panel.tsx` 的 `PanelShell` / `panelRowClass`。
+- **定位（`locators.json`）**：区域是容器，定位是容器里的东西。
+  `elementsInRegion()` 采集判据：中心点在区域内 + ≥6×6 + 可见 +（有自己文本 或 可交互元素），
+  纯布局 `div` 不收（否则列表每行会同时出现行/格子/span）。采集**不覆盖**人填的
+  name/desc/note；`local_box` 与 `page_box` 存两份（改区域框不篡改历史定位的页面位置）。
 - **区域作用域**：`lib/regions.ts` 的 `RegionScope` + `toLocal/fromLocal/locateInScope/
   regionAt/fitScale` 是后续"定位 / 跨快照对比"的统一坐标系 —— 对比按区域左上角对齐，
   不按页面对齐（内容变化会让页面坐标整体漂移）。

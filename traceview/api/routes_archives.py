@@ -23,7 +23,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from starlette.status import HTTP_304_NOT_MODIFIED
 
-from traceview.api import services_materialize, services_regions
+from traceview.api import services_locators, services_materialize, services_regions
 from traceview.api.routes_read import resource_media
 from traceview.model import NotFound
 from traceview.store import layout
@@ -177,6 +177,71 @@ def put_archive_regions(archive_key: str, body: RegionsBody):
     """整体替换区域并落盘（revision 自增，manifest 同步 region_count）。"""
     _safe(archive_key, "归档")
     return services_regions.save_regions(archive_key, body.model_dump())
+
+
+# ---------------------------------------------------------------------------
+# 定位（从区域里采集的元素标识）：逐条编辑，不做整体替换
+# ---------------------------------------------------------------------------
+
+
+class LocatorLocalBoxBody(BaseModel):
+    """区域局部坐标（相对区域左上角）。"""
+
+    x: int = Field(ge=-20_000, le=20_000)
+    y: int = Field(ge=-20_000, le=20_000)
+    w: int = Field(ge=0, le=20_000)
+    h: int = Field(ge=0, le=20_000)
+
+
+class LocatorItemBody(BaseModel):
+    selector: str = Field(min_length=1, max_length=500)
+    tag: str = Field(default="", max_length=32)
+    text: str = Field(default="", max_length=200)
+    local_box: LocatorLocalBoxBody | None = None
+
+
+class CollectBody(BaseModel):
+    """采集一批元素进这块区域。只补事实，不删未见项。"""
+
+    items: list[LocatorItemBody] = Field(min_length=1, max_length=128)
+
+
+class LocatorPatchBody(BaseModel):
+    """改人填的字段。全部可选：只改传上来的那几个。"""
+
+    name: str | None = Field(default=None, max_length=80)
+    desc: str | None = Field(default=None, max_length=500)
+    note: str | None = Field(default=None, max_length=500)
+    enabled: bool | None = None
+
+
+@router.get("/archives/{archive_key}/locators")
+def get_archive_locators(archive_key: str):
+    """归档的定位列表。没采集过返回空列表（200），不是 404。"""
+    _safe(archive_key, "归档")
+    return services_locators.read_locators(archive_key)
+
+
+@router.post("/archives/{archive_key}/regions/{region_id}/collect")
+def post_collect_locators(archive_key: str, region_id: str, body: CollectBody):
+    """把一批元素采集进这块区域（按 selector 去重，不动人填字段）。"""
+    _safe(archive_key, "归档")
+    _safe(region_id, "区域")
+    return services_locators.collect(archive_key, region_id, body.model_dump())
+
+
+@router.patch("/archives/{archive_key}/locators/{locator_id}")
+def patch_archive_locator(archive_key: str, locator_id: str, body: LocatorPatchBody):
+    _safe(archive_key, "归档")
+    _safe(locator_id, "定位")
+    return services_locators.update_locator(archive_key, locator_id, body.model_dump(exclude_unset=True))
+
+
+@router.delete("/archives/{archive_key}/locators/{locator_id}")
+def delete_archive_locator(archive_key: str, locator_id: str):
+    _safe(archive_key, "归档")
+    _safe(locator_id, "定位")
+    return services_locators.delete_locator(archive_key, locator_id)
 
 
 @router.delete("/archives/{archive_key}")

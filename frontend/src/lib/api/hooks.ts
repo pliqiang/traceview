@@ -21,6 +21,7 @@ export const keys = {
   pageTree: () => ["page-tree"] as const,
   archives: () => ["archives"] as const,
   archiveRegions: (key: string) => ["archive-regions", key] as const,
+  archiveLocators: (key: string) => ["archive-locators", key] as const,
   snapshotCandidates: () => ["snapshot-candidates"] as const,
 };
 
@@ -329,6 +330,57 @@ export function useSaveArchiveRegions() {
       void qc.invalidateQueries({ queryKey: keys.archiveRegions(v.key) });
       void qc.invalidateQueries({ queryKey: keys.pageTree() });
       void qc.invalidateQueries({ queryKey: keys.archives() });
+    },
+  });
+}
+
+/** 归档的定位列表。`staleTime` 给 0：采集/改名后必须立刻看到。 */
+export function useArchiveLocators(key: string) {
+  return useQuery({
+    queryKey: keys.archiveLocators(key),
+    queryFn: () => api.archiveLocators(key),
+    enabled: key !== "",
+    staleTime: 0,
+  });
+}
+
+/** 采集一批元素进某块区域（不改动已有的人填字段）。 */
+export function useCollectLocators() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (v: { key: string; regionId: string; items: import("./types").CollectItem[] }) =>
+      api.archiveCollect(v.key, v.regionId, v.items),
+    onSuccess: (data, v) => {
+      // 先写缓存：采集是"补事实"，写回比重新拉一次更快也更稳
+      qc.setQueryData(keys.archiveLocators(v.key), {
+        archive_key: data.archive_key,
+        locators_version: data.locators_version,
+        saved_at: data.saved_at,
+        locators: data.locators,
+      });
+      void qc.invalidateQueries({ queryKey: keys.archiveLocators(v.key) });
+    },
+  });
+}
+
+/** 改一条定位（name/desc/note/enabled）。 */
+export function usePatchLocator() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (v: { key: string; id: string; body: import("./types").LocatorPatch }) =>
+      api.archiveLocatorPatch(v.key, v.id, v.body),
+    onSuccess: (data, v) => {
+      qc.setQueryData(keys.archiveLocators(v.key), data);
+    },
+  });
+}
+
+export function useDeleteLocator() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (v: { key: string; id: string }) => api.archiveLocatorDelete(v.key, v.id),
+    onSuccess: (data, v) => {
+      qc.setQueryData(keys.archiveLocators(v.key), data);
     },
   });
 }

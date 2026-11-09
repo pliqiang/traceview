@@ -247,6 +247,34 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
+  /** 归档的定位（从区域里采集的元素标识）。没采集过返回空列表。 */
+  archiveLocators: (key: string) =>
+    request<import("./types").ArchiveLocators>(`/api/archives/${key}/locators`),
+
+  /** 把一批元素采集进某块区域。只补事实，不删本次没传的旧定位。 */
+  archiveCollect: (key: string, regionId: string, items: import("./types").CollectItem[]) =>
+    request<import("./types").CollectResult>(
+      `/api/archives/${key}/regions/${regionId}/collect`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ items }),
+      },
+    ),
+
+  /** 改一条定位的人填字段（只传要改的那几个）。 */
+  archiveLocatorPatch: (key: string, id: string, body: import("./types").LocatorPatch) =>
+    request<import("./types").ArchiveLocators>(`/api/archives/${key}/locators/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+
+  archiveLocatorDelete: (key: string, id: string) =>
+    request<import("./types").ArchiveLocators>(`/api/archives/${key}/locators/${id}`, {
+      method: "DELETE",
+    }),
+
   // -------------------------------------------------------------------------
   // MCP 配置面
   // -------------------------------------------------------------------------
