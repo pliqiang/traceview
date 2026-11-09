@@ -15,6 +15,8 @@ from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
+from _e2e_cleanup import restore_page, snapshot_page  # noqa: E402
+
 BASE = "http://127.0.0.1:9411"
 WEB = "http://127.0.0.1:5273"
 FRAME_ID, SEQ, PHASE = "frame@main", 5, "before"
@@ -86,6 +88,11 @@ try:
 
     page_key = http("/api/pages/tree")["hosts"][0]["patterns"][0]["page_key"]
     print(f"page_key: {page_key}")
+
+    # ★ 记下跑之前的页面级块/标注，finally 里按它恢复。
+    #   本脚本会建一块 `r-t-e2e`：块属于 URL，删临时归档**不会**带走它，
+    #   于是每跑一次就往共享页面留一块（实测堆积过）。
+    before_page = snapshot_page(page_key)
 
     # ★ 不清理任何既有标注。
     #   页面级数据跨归档共享（临时归档与真实归档同 URL → 同一个 page_key），
@@ -204,22 +211,9 @@ try:
         check("全程无 JS 报错", not errors, "；".join(errors[:2]))
         browser.close()
 finally:
-    # ★ 清掉本轮自己写进去的那条标注。
-    #   页面级标注跨归档共享，不清理的话每跑一次就多一条 e2e-* 垃圾，
-    #   而它们会一直挂在真实归档那个 page_key 上。
-    if tagged:
-        try:
-            for loc in read_locators(page_key):
-                if loc.get("name") == run_tag:
-                    r = urllib.request.Request(
-                        f"{BASE}/api/pages/{page_key}/elements/{loc['id']}",
-                        method="DELETE",
-                    )
-                    urllib.request.urlopen(r, timeout=60).read()
-                    print(f"清理本轮标注: {loc['id']}")
-        except Exception as exc:  # noqa: BLE001
-            print(f"清理本轮标注失败: {exc}")
-
+    # ★ 先删临时归档，再按快照恢复页面级块/标注（顺序不能反：
+    #   delete_archive 会级联清掉该快照在所有块里的几何）。这比"按名字删"
+    #   更彻底：它会连本轮建的 `r-t-e2e` 块一起收掉。
     if archive_key:
         try:
             r = urllib.request.Request(f"{BASE}/api/archives/{archive_key}", method="DELETE")
@@ -227,6 +221,13 @@ finally:
             print(f"临时归档已删除: {archive_key}")
         except Exception as exc:  # noqa: BLE001
             print(f"清理失败（需手工删）: {archive_key} {exc}")
+
+    if page_key and "before_page" in dir():
+        try:
+            restore_page(page_key, before_page, archive_key=archive_key)
+            print(f"页面级块与标注已恢复: {page_key}")
+        except Exception as exc:  # noqa: BLE001
+            print(f"恢复页面失败: {exc}")
 
 print(f"\n{PASSED}/{PASSED + FAILED} 通过")
 sys.exit(0 if FAILED == 0 else 1)

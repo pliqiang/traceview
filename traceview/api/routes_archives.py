@@ -11,6 +11,14 @@
   而 ``sha1`` 来自**被测页面写的 HTML** —— 不校验就是目录穿越。
 - 404 统一抛 :class:`traceview.model.NotFound`，由 ``app.py`` 映射成
   ``{"error": "not_found", "detail": …}``，这里不自己造错误格式。
+
+★ 这里**没有**块与标注的端点
+=============================
+
+块（切块）与元素标注属于 **URL**，不属于某一份快照 —— 它们的读写全在
+``routes_pages.py``。这一层只负责"归档这个物化副本"本身：物化、列出、
+读内容、删除。曾经有过 5 个 ``/api/archives/{k}/regions|locators`` 兼容端点，
+前端改到页面级之后已删除（理由见下方那段注释）。
 """
 from __future__ import annotations
 
@@ -23,12 +31,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from starlette.status import HTTP_304_NOT_MODIFIED
 
-from traceview.api import (
-    services_locators,
-    services_materialize,
-    services_pages,
-    services_regions,
-)
+from traceview.api import services_materialize
 from traceview.api.routes_read import resource_media
 from traceview.model import NotFound
 from traceview.store import layout
@@ -121,228 +124,28 @@ def get_archive(archive_key: str):
 
 
 # ---------------------------------------------------------------------------
-# 区域（人工标注）：整体替换，不做增量合并
+# 区域 / 标注：**这里没有端点**
 # ---------------------------------------------------------------------------
-
-
-class RegionViewport(BaseModel):
-    w: int = Field(ge=100, le=20_000, description="标注时的视口宽")
-    h: int = Field(ge=100, le=20_000, description="标注时的视口高")
-
-
-class RegionBoxBody(BaseModel):
-    x: int = Field(ge=0, le=20_000)
-    y: int = Field(ge=0, le=20_000)
-    w: int = Field(ge=1, le=20_000)
-    h: int = Field(ge=1, le=20_000)
-
-
-class RegionMemberBody(BaseModel):
-    """跨同级元素标注时的一个成员元素。"""
-
-    sel: str = Field(default="", max_length=500)
-    tag: str = Field(default="", max_length=32)
-    box: RegionBoxBody
-
-
-class RegionBody(BaseModel):
-    id: str = Field(default="", max_length=32, description="本次切分内唯一")
-    name: str = Field(default="", max_length=80, description="显示名，留空用 selector")
-    kind: str = Field(
-        default="block",
-        description="left_rail|right_rail|top_bar|bottom_bar|block|overlay",
-    )
-    signature: str = Field(default="", max_length=300, description="跨快照身份，不含坐标")
-    sel: str = Field(default="", max_length=500, description="区域锚点元素的选择器")
-    box: RegionBoxBody
-    members: list[RegionMemberBody] | None = Field(
-        default=None,
-        max_length=32,
-        description="跨同级元素时的成员清单；单元素区域不传（老数据也没有这个字段）",
-    )
-
-
-class RegionsBody(BaseModel):
-    """保存区域。语义是**整体替换**：没传的块 = 删掉。"""
-
-    viewport: RegionViewport
-    source: str = Field(default="manual", description="manual|auto|edited")
-    regions: list[RegionBody] = Field(default_factory=list, max_length=64)
-
-
-def _page_key_of(archive_key: str) -> str:
-    """归档 → 它所属页面的 key（区域与标注现在挂在页面上）。"""
-    return services_pages.archive_page_key(services_materialize.read_manifest(archive_key))
-
-
-def _regions_as_archive_view(page_key: str, archive_key: str) -> dict:
-    """页面级块 → 旧版 ``regions/1`` 形状。
-
-    用 ``services_pages.regions_view()`` 的投影，因为它已经处理了
-    "成员框按快照补"和"这块在本次快照没标注过"。
-
-    ★ 这一层是**适配器**，不是第二份事实：数据只在
-      ``pages/{pk}/regions.json`` 里，这里每次读都现投影。存在理由只有一个 ——
-      前端还在用旧契约，而现在就删端点会立刻把界面打坏。等前端那批改完，
-      这整段连同 5 个端点一起删。
-    """
-    data = services_regions.read_regions(page_key)
-    view = services_pages.regions_view(page_key, archive_key)
-    # 没有几何时视口回落到 manifest：前端标注要靠它对齐坐标，
-    # 给 {0,0} 会让"还没标注过"的归档算出全零的框。
-    manifest = services_materialize.read_manifest(archive_key)
-    viewport = {
-        "w": int(manifest.get("viewport_w") or 0),
-        "h": int(manifest.get("viewport_h") or 0),
-    }
-
-    regions: list[dict] = []
-    for region in view:
-        box = region.get("range")
-        if box is None:
-            # 旧契约没有"这块在这份快照没标注过"的表达，只能不列出。
-            # 这是适配层的固有损失：页面上"块数比实际少"就是它导致的。
-            continue
-        viewport = box.get("viewport") or viewport
-        item = {
-            "id": region["id"],
-            "name": region["name"],
-            "kind": region["kind"],
-            "signature": region["signature"],
-            "sel": region["sel"],
-            # 旧契约是扁平的 box（只有 x/y/w/h）
-            "box": {k: box.get(k) for k in ("x", "y", "w", "h")},
-        }
-        if region.get("members"):
-            # 旧契约的成员带 box；成员没有独立几何时用区域框（旧版就是这么存的）
-            item["members"] = [
-                {
-                    "sel": m.get("sel") or "",
-                    "tag": m.get("tag") or "",
-                    "box": (
-                        {k: m["range"].get(k) for k in ("x", "y", "w", "h")}
-                        if m.get("range")
-                        else item["box"]
-                    ),
-                }
-                for m in region["members"]
-            ]
-        regions.append(item)
-
-    return {
-        **data,
-        # ★ 版本号回写成 **旧值**：这是一条旧契约的端点，调用方会拿它判断
-        #   "读到的数据是不是我认识的那一版"。把 /2 报给一个只会解析 /1 的
-        #   客户端，等于让它按 /1 的规则读 /2 的数据 —— 那才是真的错。
-        "regions_version": services_regions.LEGACY_VERSION,
-        "archive_key": archive_key,
-        "viewport": {
-            "w": int(viewport.get("w") or 0),
-            "h": int(viewport.get("h") or 0),
-        },
-        "regions": regions,
-    }
-
-
-@router.get("/archives/{archive_key}/regions")
-def get_archive_regions(archive_key: str):
-    """**兼容端点**：归档视角的块（页面级数据的投影）。"""
-    _safe(archive_key, "归档")
-    return _regions_as_archive_view(_page_key_of(archive_key), archive_key)
-
-
-@router.put("/archives/{archive_key}/regions")
-def put_archive_regions(archive_key: str, body: RegionsBody):
-    """**兼容端点**：按旧契约保存 → 写进页面级存储。
-
-    ``archive_key`` 从这个端点自身取，所以旧前端不需要多传一个字段。
-    """
-    _safe(archive_key, "归档")
-    page_key = _page_key_of(archive_key)
-    payload = body.model_dump()
-    payload["archive_key"] = archive_key
-    saved = services_regions.save_regions(page_key, payload)
-    return _regions_as_archive_view(page_key, archive_key) | {
-        "removed_regions": saved.get("removed_regions") or [],
-        "removed_elements": saved.get("removed_elements") or 0,
-    }
-
+#
+# 块与标注属于 URL，不属于某一份快照 —— 它们的读写全在 ``routes_pages.py``：
+#
+#   GET|PUT /api/pages/{pk}/regions                 块（PUT 只 upsert 本快照那份几何）
+#   GET     /api/pages/{pk}/elements                全页标注
+#   POST    /api/pages/{pk}/regions/{rid}/elements  采集一批元素进某块
+#   PATCH|DELETE /api/pages/{pk}/elements/{lid}     改 / 删一条
+#
+# ★ 这里曾有 5 个 ``/api/archives/{k}/regions|locators`` 兼容端点，用途是让
+#   没改完的前端继续能用。前端已全部改到页面级（E2E 里直接断言“不再请求
+#   归档级端点”），于是它们只剩坏处：**旧契约表达不了“这块在这份快照没标注过”**，
+#   只能不列出，于是界面上的块数会比实际少 —— 一个看不出来的谎。删掉它，
+#   “少列”这条路就不存在了。
+#
+# 保留在这里的只有 ``DELETE /api/archives/{k}``：删归档是归档自己的事
+#（同时会级联清掉该快照在页面级块里的几何，见 ``services_materialize.delete_archive``）。
 
 # ---------------------------------------------------------------------------
-# 定位（从区域里采集的元素标识）：逐条编辑，不做整体替换
+# 删除
 # ---------------------------------------------------------------------------
-
-
-class LocatorLocalBoxBody(BaseModel):
-    """区域局部坐标（相对区域左上角）。"""
-
-    x: int = Field(ge=-20_000, le=20_000)
-    y: int = Field(ge=-20_000, le=20_000)
-    w: int = Field(ge=0, le=20_000)
-    h: int = Field(ge=0, le=20_000)
-
-
-class LocatorItemBody(BaseModel):
-    selector: str = Field(min_length=1, max_length=500)
-    tag: str = Field(default="", max_length=32)
-    text: str = Field(default="", max_length=200)
-    local_box: LocatorLocalBoxBody | None = None
-
-
-class CollectBody(BaseModel):
-    """采集一批元素进这块区域。只补事实，不删未见项。"""
-
-    items: list[LocatorItemBody] = Field(min_length=1, max_length=128)
-
-
-class LocatorPatchBody(BaseModel):
-    """改人填的字段。全部可选：只改传上来的那几个。"""
-
-    name: str | None = Field(default=None, max_length=80)
-    desc: str | None = Field(default=None, max_length=500)
-    note: str | None = Field(default=None, max_length=500)
-    enabled: bool | None = None
-
-
-@router.get("/archives/{archive_key}/locators")
-def get_archive_locators(archive_key: str):
-    """**兼容端点**：归档视角的标注（页面级数据的投影）。"""
-    _safe(archive_key, "归档")
-    page_key = _page_key_of(archive_key)
-    data = services_locators.read_locators(page_key)
-    return {
-        **data,
-        # 旧契约的版本号（同 regions 的理由：别让只认 /1 的调用方按 /1 读 /2）
-        "locators_version": services_locators.LEGACY_VERSION,
-        "archive_key": archive_key,
-    }
-
-
-@router.post("/archives/{archive_key}/regions/{region_id}/collect")
-def post_collect_locators(archive_key: str, region_id: str, body: CollectBody):
-    """**兼容端点**：把一批元素采集进这块区域（按 selector 去重）。"""
-    _safe(archive_key, "归档")
-    _safe(region_id, "区域")
-    page_key = _page_key_of(archive_key)
-    return services_locators.collect(
-        page_key, region_id, body.model_dump(), archive_key=archive_key, actor="human"
-    )
-
-
-@router.patch("/archives/{archive_key}/locators/{locator_id}")
-def patch_archive_locator(archive_key: str, locator_id: str, body: LocatorPatchBody):
-    _safe(archive_key, "归档")
-    _safe(locator_id, "定位")
-    page_key = _page_key_of(archive_key)
-    return services_locators.update_locator(page_key, locator_id, body.model_dump(exclude_unset=True))
-
-
-@router.delete("/archives/{archive_key}/locators/{locator_id}")
-def delete_archive_locator(archive_key: str, locator_id: str):
-    _safe(archive_key, "归档")
-    _safe(locator_id, "定位")
-    page_key = _page_key_of(archive_key)
-    return services_locators.delete_locator(page_key, locator_id)
 
 
 @router.delete("/archives/{archive_key}")

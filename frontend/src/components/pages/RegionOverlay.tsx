@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import type { ArchiveRegion, RegionBox, RegionKind } from "@/lib/api/types";
+import type { RegionBox, RegionKind, ScopedRegion } from "@/lib/api/types";
 import {
   groupInRect,
   parentRegion,
@@ -195,7 +195,15 @@ export function RegionOverlay({
 }: {
   iframe: React.RefObject<HTMLIFrameElement | null>;
   scale: number;
-  regions: ArchiveRegion[];
+  /**
+   * 本快照视角的块：**只收 `box` 非 null 的**。
+   *
+   * ★ 类型就这么写（`box: RegionBox` 而非可空）：这一层只负责"画框"，
+   *   而"这块在别的快照标过、这一屏没有框"是**列表/工具栏**要说的话
+   *   （那里有位置写字）。让 overlay 收 nullable 框，只会让它内部到处判空、
+   *   或者拿区域框凑一个 —— 后者是画一个错框，比不画更糟。
+   */
+  regions: (ScopedRegion & { box: RegionBox })[];
   annotating: boolean;
   /** 正在编辑的区域（弹框开着）：框用它、并给拖边把手。 */
   editing?: { id: string; box: RegionBox } | null;
@@ -204,7 +212,7 @@ export function RegionOverlay({
   viewport: { w: number; h: number };
   onPick?: (target: RegionTarget, point: { x: number; y: number }) => void;
   /** 点区域角标 → 编辑/删除这一块（框本身不拦鼠标，只有角标拦）。 */
-  onRegionClick?: (region: ArchiveRegion) => void;
+  onRegionClick?: (region: ScopedRegion & { box: RegionBox }) => void;
   /** 编辑态拖边 → 只改框，保存时才落盘。 */
   onResize?: (box: RegionBox) => void;
 }) {

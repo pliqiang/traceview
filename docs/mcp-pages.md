@@ -114,11 +114,17 @@ host 属于部署环境（内网域名、测试 IP），暴露它没有增量信
 | GET | `/api/pages/tree` | URL 目录（节点带 `page_key` / `region_count` / `locator_count`，归档带 `box_count`） |
 | POST | `/api/pages/migrate` | 迁移，`dry_run` 默认 true |
 | GET | `/api/pages/{pk}` | 四件事：url / DOM / 切块 / 截图地址 |
-| GET/PUT | `/api/pages/{pk}/regions` | 块（真身 + 按归档的投影） |
-| GET | `/api/pages/{pk}/regions/{rid}/elements` | 元素：**名称 + 范围** |
+| GET/PUT | `/api/pages/{pk}/regions` | 块（真身 + 按归档的投影 `view`；PUT 响应也带 `view`） |
+| GET | `/api/pages/{pk}/elements` | **全页标注**（跨快照一份）；按 `region_id` 过滤 = "这块里有哪些" |
 | POST | `/api/pages/{pk}/regions/{rid}/elements` | 批量采集（只补事实） |
 | PATCH/DELETE | `/api/pages/{pk}/elements/{lid}` | 改人填字段 / 删除 |
 | GET | `/api/pages/{pk}/regions/{rid}/shot` | **PNG 字节**，ETag 由框哈希算 |
+
+★ **已删除**：`/api/archives/{k}/regions|locators` 那 5 个归档级兼容端点
+（前端已全部改到页面级，E2E 直接断言"不再请求它们"）。删的理由不是"整洁"：
+旧契约表达不了"这块在这份快照没标注过"，只能不列出 → **界面上的块数会比实际少**，
+而那个差值在界面上没有任何地方能看见。回归测试
+`test_archive_level_region_and_locator_endpoints_are_gone` 守着它不被加回来。
 
 ### 4.1 `GET /api/pages/{pk}`
 
@@ -140,22 +146,30 @@ host 属于部署环境（内网域名、测试 IP），暴露它没有增量信
   "今天重跑一遍会是什么样"，那是另一件事。
 - 块在该归档没几何 → `box: null` + `why: "not_annotated_in_archive"`。
 
-### 4.2 `GET .../elements`
+### 4.2 切块自带名称与范围（**没有单独的元素接口**）
 
-只返回**名称与范围**：
+`regions[]` 里每块直接带 `name` 与 `range`：
 
 ```json
-{"region":{"id":"…","name":"左侧导航栏","kind":"left_rail","box":{…}},
- "archive_key":"…","total":29,"unnamed":29,
- "elements":[{"id":"l1-361e1d","name":"","tag":"a","text":"首页",
-              "box":{"x":28,"y":8,"w":16,"h":60}}]}
+{"id":"r-mw80pora","name":"左侧导航栏","kind":"left_rail",
+ "sel":"#page-left","archives":["4c9bc87e153fee76"],
+ "range":{"x":0,"y":0,"w":200,"h":1031,
+          "viewport":{"w":2048,"h":1031},"scroll":{"x":0,"y":0},
+          "observed_at":"2026-11-09T04:38:40Z"},
+ "shot":"/api/pages/p…/regions/r-mw80pora/shot?archive_key=…"}
 ```
 
-- **不含 `selector`**：这个接口回答"这块里有什么、各自占多大地方"。给一条能
-  直接点中页面的选择器是另一件事（走 MCP，那条路径有鉴权与台账）。
-- `name` 为空表示还没命名，`unnamed` 计数；**不拿 selector 冒充名字**。
-- 元素的 `box` 只在 `observed_in == archive_key` 时给；跨快照标
-  `why: "geometry_from_other_snapshot"`。
+- **`range` 是存储里 `boxes[archive_key]` 的原样**，不挑字段：离开 `viewport`
+  与 `scroll`，"200×1031 是相对哪一屏"就没有答案，截图与框也对不上。
+- **MCP 那一面裁剪成 `{x,y,w,h}`**（`services_pages.brief_range`）：AI 问
+  "这块在哪、多大"，那三个字段不是答案，只是多花的 token。两个面用途不同，
+  各给各的，不加参数开关。
+- 曾有过 `GET .../regions/{rid}/elements`（元素清单），**已删除**：需求要的是
+  "页面返回里每块带名称与范围"，不是单独的元素接口。它唯一不可替代的能力
+  （拿到 `element_id` 去改/删）并进了 MCP 的 `annotate_element: list`。
+- 现在读元素清单走 `GET /api/pages/{pk}/elements`（**全页一份**）后按
+  `region_id` 过滤 —— "这块里有哪些"是**容器的过滤结果**，不是容器的一个属性。
+  为它单开端点会让同一份事实有两个来源，而两个来源迟早不一致。
 
 ### 4.3 删除语义
 
@@ -226,15 +240,18 @@ hash8 = sha1(box|viewport|scroll|SHOT_VERSION)[:8]
 | 框无效（尺寸 0 / 视口未知） | `invalid_box`，不出空图 |
 | 归档资源缺失 | 图如实破，同时返回 `resource_count` / `missing_resource_count` |
 
-## 6. MCP 工具（新增 5 个，共 12 个）
+## 6. MCP 工具（新增 4 个，共 11 个）
 
 | 工具 | 档 | 说明 |
 |---|---|---|
 | `list_pages` | read | 页面目录（url 不含 host） |
-| `get_page` | read | 四件事：url / DOM / 切块 / 截图地址 |
-| `get_region_elements` | read | 切块里的元素：名称 + 范围 |
-| `annotate_element` | full | `add` / `update` / `delete`，写入进台账 |
+| `get_page` | read | 四件事：url / DOM / 切块（含名称+范围） / 截图地址 |
+| `annotate_element` | full | `list` / `add` / `update` / `delete` 四动作 |
 | `get_region_screenshot` | full | 绝对 URL + 路径；`inline=true` 给真正的图片 |
+
+**为什么 `annotate_element` 一个工具四个动作**：`add` 与 `update` 是同一件事的
+两半（先采集再命名），拆成两个工具会让参数表教两遍；而 `list` 存在的唯一理由是
+"拿到 `element_id`"，不单开工具免得工具面变宽。
 
 **图片桥**：工具结果里带 `{"image":{"data":<b64>,"mime":…}}` 时，
 `mcp/server.py` 把它拆成"去掉 data 的 JSON 文本 + 真正的 `ImageContent`"。
@@ -246,13 +263,13 @@ MCP 的图片是独立 content block，把 base64 塞在 JSON 里让模型读，
 知道自己 base 的调用方可以从相对路径重建。宁可多一个字段，也不要让人拿着
 一个"看起来对、实际连不上"的地址去猜。
 
-**档位**：`SEED_TOOL_TIERS` 已含 5 行（全新安装自动正确）。现有库**不会自动补**
-（`mcp_registry` 的设计是"缺就报、不静默补"），所以新工具先是"未分配 → 不可用 +
-配置页标红"。要启用就显式执行：
+**档位**：`SEED_TOOL_TIERS` 已含 4 行（全新安装自动正确）。现有库**不会自动补**
+（`mcp_registry` 的设计是"缺就报、不静默补"）。本机的 `index.db` 已按下面这条
+SQL 补过（2026-11-09，执行后 `warnings` 归零、只读档 4 个工具可见）：
 
 ```sql
 INSERT OR IGNORE INTO mcp_tool_tiers (tool_name, tier_id) VALUES
-  ('list_pages','read'),('get_page','read'),('get_region_elements','read'),
+  ('list_pages','read'),('get_page','read'),
   ('annotate_element','full'),('get_region_screenshot','full');
 ```
 

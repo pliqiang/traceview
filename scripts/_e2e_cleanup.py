@@ -1,0 +1,189 @@
+"""E2E 清理：把临时归档**连同它在页面级留下的块与标注**一起收干净。
+
+★ 为什么删除归档不够了
+=====================
+
+块与标注搬到 URL 级之后（``pages/{page_key}/``），它们**不属于任何归档**：
+
+- ``DELETE /api/archives/{key}`` 只清掉该归档在 ``boxes`` 里的几何，
+  块本身和标注**故意保留**（那是人的判断，不该因为一屏截图没了就消失）；
+- 于是每次 E2E 跑完，那个共享 page_key 上都会多几块、几十条 ``outline-1``
+  之类的标注，``observed_in`` 为空。
+
+真实数据已经吃过这个亏：``p5756a537652da41`` 上堆了 30 条 ``observed_in=""``
+的残留，把后续运行里的"停用项仍描框""失效 selector 被报出来"这些
+**位置相关**的断言顶翻了（顺序和数量都变了）。
+
+★ 所以隔离规则要升级：临时归档用**同 URL**（否则验不出跨快照语义），
+  那就必须记下跑之前的块/标注快照，跑完按它恢复 —— 不是"删掉我加的"，
+  而是"回到我来之前"。前者无法区分"这条是我加的"和"这条本来就有"。
+
+用法：
+
+    from _e2e_cleanup import page_of_archive, snapshot_page, restore_page
+
+    page_key = page_of_archive(key)
+    before = snapshot_page(page_key)
+    try:
+        ...
+    finally:
+        restore_page(page_key, before)
+        call("DELETE", f"/archives/{key}")
+"""
+from __future__ import annotations
+
+import json
+import urllib.request
+
+API = "http://127.0.0.1:9411/api"
+
+
+def call(method: str, path: str, body: dict | None = None):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(
+        API + path,
+        data=data,
+        method=method,
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=120) as r:
+        raw = r.read()
+        return json.loads(raw) if raw else None
+
+
+def page_of_archive(archive_key: str) -> str:
+    """这个归档属于哪个页面。**派生**，不查表（与后端同一套规则）。"""
+    tree = call("GET", "/pages/tree")
+    for host in tree["hosts"]:
+        for pattern in host["patterns"]:
+            for archive in pattern["archives"]:
+                if archive["archive_key"] == archive_key:
+                    return pattern["page_key"]
+    raise RuntimeError(f"归档 {archive_key} 不在页面树里（是不是已经删了？）")
+
+
+def snapshot_page(page_key: str) -> dict:
+    """记下页面级的块与标注（**真身**，不带视角）。"""
+    regions = call("GET", f"/pages/{page_key}/regions")
+    elements = call("GET", f"/pages/{page_key}/elements")
+    return {
+        "regions": regions.get("regions") or [],
+        "locators": elements.get("locators") or [],
+    }
+
+
+def _region_row(region: dict, archive_key: str) -> dict:
+    """真身里的一块 → PUT 的一行。
+
+    ★ 只交回 ``archive_key`` **那一份**几何：不是这一屏的框不许由这个脚本代言
+      （这正是产品侧 ``box`` 缺省 = 不动几何的同一条约束，清理也要守）。
+    """
+    row = {
+        "id": region["id"],
+        "name": region.get("name") or "",
+        "kind": region.get("kind") or "block",
+        "signature": region.get("signature") or "",
+        "sel": region.get("sel") or "",
+    }
+    box = (region.get("boxes") or {}).get(archive_key)
+    if box:
+        row["box"] = {k: box[k] for k in ("x", "y", "w", "h")}
+    members = region.get("members")
+    if members:
+        row["members"] = [
+            {
+                "sel": m.get("sel") or "",
+                "tag": m.get("tag") or "",
+                **(
+                    {
+                        "box": {
+                            k: (m["boxes"][archive_key])[k]
+                            for k in ("x", "y", "w", "h")
+                        }
+                    }
+                    if archive_key in (m.get("boxes") or {})
+                    else {}
+                ),
+            }
+            for m in members
+        ]
+    return row
+
+
+def restore_page(page_key: str, before: dict, *, archive_key: str = "") -> None:
+    """把页面级的块与标注恢复到 ``before``。
+
+    ★ 调用时机：**先删临时归档，再调这个**。
+
+      理由：``DELETE /api/archives/{k}`` 会**级联清掉**该归档在所有块里的
+      几何（``prune_archive``），也会把 ``observed_in`` 指向它的标注标成
+      ``geometry_unknown``。所以顺序反了的话，刚恢复好的框会被那次删除再抹一遍，
+      标注的 ``observed_in`` 也保不住 —— 实测就是这样留下一批 orphan 标注。
+
+    ★ 内部顺序：**先块后标注**。标注有 ``region_id``，块不存在时采集会 404。
+
+    ★ 标注**不做整体替换**：产品没有那个端点（逐条编辑，误删一条不该由
+      "这次没传"推出来）。所以这里逐条比对：缺的补回去、多出来的删掉、
+      被改过的写回原值。
+    """
+    # ---- 块（整体替换：必须带全集） ----
+    #
+    # ★ 顺序：**先块后标注**（见 docstring）。而且不能只在"id 列表不同"时才
+    #   恢复：实测踩过 —— 跑之前页面只有 `r-t-left`，脚本改成 `r-t-big` 又删掉，
+    #   最后剩下的 id 集合恰好和跑之前一样，于是一次都不 PUT，而旧块
+    #   `r-t-left` 早被"整体替换"删了。标注于是落成 orphan（`region_id=""`），
+    #   页面看起来根本没恢复。所以**无条件**按 `before` 写一次（幂等）。
+    if not archive_key:
+        raise RuntimeError("恢复块集合必须给 archive_key（几何只能落在某一份快照上）")
+    target = before.get("regions") or []
+    call(
+        "PUT",
+        f"/pages/{page_key}/regions",
+        {
+            "archive_key": archive_key,
+            "viewport": {"w": 2048, "h": 1031},
+            "source": "manual",
+            "regions": [_region_row(r, archive_key) for r in target],
+        },
+    )
+
+    # ---- 标注 ----
+    now = call("GET", f"/pages/{page_key}/elements").get("locators") or []
+    want = {l["id"]: l for l in (before.get("locators") or [])}
+    have = {l["id"]: l for l in now}
+
+    for lid in have:
+        if lid not in want:
+            call("DELETE", f"/pages/{page_key}/elements/{lid}")
+
+    for lid, loc in want.items():
+        cur = have.get(lid)
+        if cur is None:
+            # 不在了 → 重新采集（按它原来的归属块；块已在上面恢复好）
+            rid = loc.get("region_id") or ""
+            if rid:
+                call(
+                    "POST",
+                    f"/pages/{page_key}/regions/{rid}/elements",
+                    {
+                        "archive_key": loc.get("observed_in") or "",
+                        "items": [
+                            {
+                                "selector": loc["selector"],
+                                "tag": loc.get("tag") or "",
+                                "text": loc.get("text") or "",
+                                "local_box": loc.get("local_box"),
+                            }
+                        ],
+                    },
+                )
+            continue
+        # 还在 → 把被改过的人填字段与归属写回原值
+        patch = {}
+        for k in ("name", "desc", "note"):
+            if (cur.get(k) or "") != (loc.get(k) or ""):
+                patch[k] = loc.get(k) or ""
+        if "enabled" in loc and cur.get("enabled") != loc.get("enabled"):
+            patch["enabled"] = loc.get("enabled")
+        if patch:
+            call("PATCH", f"/pages/{page_key}/elements/{lid}", patch)

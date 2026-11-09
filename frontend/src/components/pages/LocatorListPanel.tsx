@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { AlertTriangle, Loader2, Plus, SquareDashed } from "lucide-react";
 
-import type { ArchiveLocator } from "@/lib/api/types";
+import type { PageElement } from "@/lib/api/types";
 import { PanelShell, panelRowClass } from "@/components/ui/panel";
 
 /**
@@ -35,10 +35,12 @@ export function LocatorListPanel({
   outlineAll,
   onToggleOutlineAll,
   outlineNote,
+  orphanCount = 0,
+  orphanHint,
   title = "定位",
   emptyHint = "这块还没有定位。点上面的「采集」把区域里的元素收集进来。",
 }: {
-  locators: ArchiveLocator[];
+  locators: PageElement[];
   activeId?: string | null;
   loading?: boolean;
   collcting?: boolean;
@@ -49,7 +51,7 @@ export function LocatorListPanel({
    */
   pending?: { selector: string; tag: string; name: string }[];
   saving?: boolean;
-  onSelect: (locator: ArchiveLocator) => void;
+  onSelect: (locator: PageElement) => void;
   onCollect?: () => void;
   /** 给草稿第 i 条起名（只有起了名的才会被保存）。 */
   onPendingName?: (index: number, name: string) => void;
@@ -65,6 +67,14 @@ export function LocatorListPanel({
    * 只报"标了 N 条"会让用户以为全都标上了。
    */
   outlineNote?: string | null;
+  /**
+   * 这一页**失去容器**的标注条数（原切块被删）。
+   *
+   * ★ 为什么要在这里说：标注是页面级的，删掉一块并不会删掉它的标注。
+   *   不说的话那些标注就"消失了" —— 它们还在文件里，但界面上没有任何入口。
+   */
+  orphanCount?: number;
+  orphanHint?: string;
   title?: string;
   emptyHint?: string;
 }) {
@@ -160,6 +170,19 @@ export function LocatorListPanel({
         >
           <AlertTriangle className="mt-px h-2.5 w-2.5 shrink-0" />
           <span className="min-w-0 flex-1">{outlineNote}</span>
+        </div>
+      ) : null}
+      {/* 失去容器的标注：不在这块里，但也没被删 —— 必须让人知道它们存在 */}
+      {orphanCount > 0 ? (
+        <div
+          data-tv-orphan-count={orphanCount}
+          className="flex items-start gap-1 border-b border-border bg-accent/40 px-2 py-1 text-[10px] leading-snug text-muted-foreground"
+        >
+          <span className="min-w-0 flex-1">
+            这一页另有 <span className="font-semibold text-foreground">{orphanCount}</span>{" "}
+            条失去容器的标注
+            {orphanHint ? <span className="text-faint-foreground"> · {orphanHint}</span> : null}
+          </span>
         </div>
       ) : null}
       <div className="p-1">

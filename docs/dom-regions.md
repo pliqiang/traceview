@@ -370,30 +370,41 @@ URL 目录收起后是一条 32px 竖条。它原本只有一个"打开浮层"�
 `DockedPanel` 通过 `ChromeCtx` 把 pointer 事件和"是否已固定"注入给 `PanelShell`
 的标题栏，面板本体一行业务代码都不用改。
 
-### 6.4 定位（`locators.json`）
+### 6.4 定位 / 标注（页面级 `pages/{page_key}/locators.json`）
 
-定位 = **一个元素怎么被找到**（selector）+ 归属区域 + 人填的 name/desc/note。
-区域是容器，定位是容器里的东西 —— 跨快照对比真正比的是定位。
+★ 这一节写于块还挂在归档上的时候。**块与标注后来搬到了 URL 级**（`regions/2` /
+`locators/2`，见 `mcp-pages.md`），所以下面的端点表已按新位置改写；
+"为什么搬"与迁移代价记在那份文档里。
+
+标注 = **一个元素怎么被找到**（selector）+ 归属切块 + 人填的 name/desc/note。
+切块是容器，标注是容器里的东西 —— 跨快照对比真正比的是标注。
 
 ```
-regions.json   区域（框 + 锚点 + 签名）        -- 人画的
-locators.json  定位（selector + 归属 + 描述）   -- 人挑的 / 采集的
+pages/{pk}/regions.json    切块（名称 + 签名 + boxes{archive→框}）  -- 人画的
+pages/{pk}/locators.json   标注（selector + 归属 + 描述）           -- 人挑的 / 采集的
 ```
 
 | 端点 | 语义 |
 |---|---|
-| `GET /api/archives/{k}/locators` | 永远 200；没采集过返回空 |
-| `POST /api/archives/{k}/regions/{rid}/collect` | 采集一批元素：按 selector 去重，**只补事实**，不删本次没传的旧定位 |
-| `PATCH /api/archives/{k}/locators/{lid}` | 改 name/desc/note/enabled（只改传上来的） |
-| `DELETE /api/archives/{k}/locators/{lid}` | 删一条 |
+| `GET /api/pages/{pk}/elements` | 永远 200；没采集过返回空。**全页一份**，按 `region_id` 过滤就是"这块里有哪些" |
+| `POST /api/pages/{pk}/regions/{rid}/elements` | 采集一批元素：按 selector 去重，**只补事实**，不删本次没传的旧标注 |
+| `PATCH /api/pages/{pk}/elements/{lid}` | 改 name/desc/note/enabled（只改传上来的） |
+| `DELETE /api/pages/{pk}/elements/{lid}` | 删一条 |
+
+★ 归档级的 `/api/archives/{k}/locators` 等 5 个兼容端点**已删除**：旧契约表达不了
+"这块在这份快照没标注过"，只能不列出，于是界面上的块数会比实际少。
 
 三个刻意的决定：
 
-1. **没有"整体替换"保存端点**：定位是逐条编辑的，"这次没传"不该被解释成"删掉"。
+1. **没有"整体替换"保存端点**：标注是逐条编辑的，"这次没传"不该被解释成"删掉"。
 2. **采集不覆盖人填字段**：采集只写 selector/tag/text/坐标；name 改过之后
    重新采集不会把名字冲掉（有测试守）。
-3. **`local_box` 与 `page_box` 存两份**：区域框被人改大小之后，历史定位的页面
+3. **`local_box` 与 `page_box` 存两份**：切块框被人改大小之后，历史标注的页面
    位置不能被重算篡改 —— 那是"采集那一刻的事实"。
+
+第四件（搬过去之后才成为可能）：**删切块不删标注**。标注会标成
+`region_id=""` + `orphaned=true`（失去容器），仍然出现在全页列表里 —— 那是人挑出来
+的判断，容器没了不等于判断作废。
 
 采集判据（`elementsInRegion`）：中心点在区域内 + 尺寸 ≥ 6×6 + 可见 +
 （有自己文本 或 是 a/button/input/img 这类可交互元素）。纯布局 `div` 不收，
@@ -642,18 +653,19 @@ useEffect(() => {
 
 ### 6.7 API 也支持"只要部分"（未做，保留设计）
 
-```
-GET /api/archives/{key}/regions
-      ?ids=r3,r5          只回这几块
-      ?fields=box,signature  字段裁剪
-      ?include=elements   附元素摘要（实时算，较慢）
+★ 路径已按页面级改写（块属于 URL 之后，"哪一份快照"成了参数而不是路径）。
 
-GET /api/archives/{key}/regions/{rid}
-      -> 单块 + 元素清单（sel / tag / text / 相对坐标 / attrs）
+```
+GET /api/pages/{pk}/regions?archive_key={k}
+      ?ids=r3,r5            只回这几块
+      ?fields=box,signature 字段裁剪
+      ?include=elements     附元素摘要（实时算，较慢）
+
+GET /api/pages/{pk}/elements?region_id={rid}    这块的标注（现在的做法：拿全页再过滤）
       ?text_contains=     过滤元素
       ?limit=             分页
 
-GET /api/regions/compare?left={k1}&right={k2}&signature="div#dragTarget|block"
+GET /api/pages/{pk}/regions/compare?left={k1}&right={k2}&signature="div#dragTarget|block"
       -> { left, right, diff: { added[], removed[], changed[], moved[] } }
 ```
 
@@ -661,10 +673,12 @@ GET /api/regions/compare?left={k1}&right={k2}&signature="div#dragTarget|block"
 
 | 层面 | 表示 | 用途 |
 |---|---|---|
-| 同一归档的修订 | `(archive_key, revision)` | 切分改了几次 |
+| 页面块的修订 | `(page_key, revision)` | 切分改了几次 |
+| 一屏的几何 | `(page_key, archive_key)` → `boxes[archive_key]` | 这块在这一屏的位置 |
 | 跨快照的同一块 | `signature` | diff 配对：同一块的第 1/2/3 个版本 |
 
-所以"给块编个版本号再对比"不需要另建版本表 —— **归档 key + signature 就唯一确定一块的一版**。
+所以"给块编个版本号再对比"不需要另建版本表 —— **块（signature）+ 快照（archive_key）
+就唯一确定一块的一版**。这也是 P3-3 能做的前提：块现在真的跨快照共用一份。
 
 ## 7. 区域作用域：定位 / 对比的坐标系（P3-2 契约）
 
@@ -761,12 +775,17 @@ grid/flex/web font 支持不全 —— 出来的 diff 会撒谎。
 
 | 阶段 | 内容 | 依赖 |
 |---|---|---|
-| **P2-1** | `lib/regions.ts`（纯函数 + 单测）+ 叠加框 + 点击高亮 | 无（不落盘） |
-| **P2-2** | 保存/改名/删除/重算 + `PUT /api/archives/{key}/regions` + 树徽章 | P2-1 |
+| **P2-1** ✅ | `lib/regions.ts`（纯函数 + 单测）+ 叠加框 + 点击高亮 | 无（不落盘） |
+| **P2-2** ✅ | 保存/改名/删除/重算 + `PUT /api/pages/{pk}/regions` + 树徽章 | P2-1 |
 | **P3-1** ✅ | `ArchiveCanvas` + 单块视图 + URL + 入口 + 只读 + `RegionScope` 纯函数 | P2-2 |
-| **P3-2** ✅ | 画布 + 两个面板（可钉住/可浮动、可拉高）+ 三个可复用面板 + `locators.json` + 采集/改名/删除 + 定位描框（连号对应，无连线） | P3-1 |
-| **P3-3** | 跨快照配对 + 区域定位 diff + 并排对比视图（两块各一个 `ArchiveCanvas`） | P3-2 |
+| **P3-2** ✅ | 画布 + 两个面板（可钉住/可浮动、可拉高）+ 三个可复用面板 + 采集/改名/删除 + 定位描框（连号对应，无连线） | P3-1 |
+| **P4-0** ✅ | **块与标注搬到 URL 级**（`regions/2` / `locators/2`）+ 迁移 + 切块截图 + MCP 三个新工具 + 前端全部改页面级 + 删掉归档级兼容端点 | P3-2 |
+| **P3-3** | 跨快照配对 + 区域定位 diff + 并排对比视图（两块各一个 `ArchiveCanvas`） | **P4-0**（配对对象现在才真的存在） |
 | **P3-4** | 定位的"实时定位"：粘贴 selector → iframe 内高亮 + 归属判定（`locateInScope`） | P3-3 |
+
+★ P3-3 **依赖 P4-0**，不是依赖 P3-2：在块还挂在归档上时，同一 URL 的两份快照
+各有**一套互不相干的块**（两批编号、两套名字），diff 连配对对象都没有。
+搬到 URL 级之后 `signature` 才真正是"同一块"的跨快照身份。
 
 ## 12. 还需要你定的
 
@@ -776,3 +795,16 @@ grid/flex/web font 支持不全 —— 出来的 diff 会撒谎。
 3. **定位的 `enabled=false` 语义**：现在的实现是"不参与后续对比但保留"
    （列表里半透明、详情顶部标"已停用"），切换入口是详情标题栏那个 `×` 图标。
    如果你要的是"从列表里隐藏"，那得改成过滤而不是标记 —— 语义差一层。
+
+## 13. 搬迁带来的已知局限
+
+1. **块的跨快照身份是启发式的**：`signature = sel|kind`（成组时再加成员选择器）。
+   改 `kind` 或 DOM 结构变化导致 `stableSelector` 换了 `sel`，同一块会被当成两块。
+   迁移时这种情况列在 `name_conflicts` 里给人看，但**没有更强的块身份**。
+   要真正解决需要"结构指纹"（块内元素选择器集合的哈希），是另一个量级的活。
+2. **页面写只在进程内加锁**（`services_pages.page_lock`）。多 worker 部署时是
+   last-write-wins。已在 `services_pages` 文档里写明 —— 假装有跨进程锁比没有更糟。
+3. **两个页面的孤儿数据不会自动清理**：删归档会级联清几何、删块会把标注标成
+   失去容器，但"一个没有任何归档指向的 `pages/{pk}/`"只会被
+   `/api/pages/tree` 的 `orphan_pages` 列出来，不会自动删。里面可能有人写的名字，
+   静默丢弃等于替人做决定。

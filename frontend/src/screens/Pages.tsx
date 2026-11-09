@@ -26,22 +26,23 @@ import { DockedPanel, MovablePanel, type PanelPos } from "@/components/ui/panel"
 import { RegionOverlay } from "@/components/pages/RegionOverlay";
 import { RegionPopover } from "@/components/pages/RegionPopover";
 import {
-  useArchiveLocators,
-  useArchiveRegions,
-  useCollectLocators,
+  useCollectElements,
   useCreateArchive,
   useDeleteArchive,
-  useDeleteLocator,
+  useDeleteElement,
+  usePageElements,
+  usePageRegions,
   usePageTree,
-  usePatchLocator,
-  useSaveArchiveRegions,
+  usePatchElement,
+  useSavePageRegions,
 } from "@/lib/api/hooks";
 import { api } from "@/lib/api/client";
 import type {
-  ArchiveRegion,
+  PageRegion,
   RegionBox,
   RegionKind,
   RegionMember,
+  ScopedRegion,
 } from "@/lib/api/types";
 import { useFlag } from "@/lib/use-flag";
 import { readNum, writeNum } from "@/lib/memory";
@@ -156,8 +157,31 @@ export function Pages() {
   const tree = usePageTree();
   const create = useCreateArchive();
   const remove = useDeleteArchive();
-  const regionsQuery = useArchiveRegions(selectedKey);
-  const saveRegions = useSaveArchiveRegions();
+
+  /**
+   * ★ 块与标注属于 **URL**，不属于某一份快照。
+   *
+   * 所以读写的 key 是 `page_key`（从选中的归档所属节点拿），而不是
+   * `archive_key`。`archive_key` 仍然要传 —— 但它只决定**看哪一屏的框**，
+   * 不决定"有哪些块"。
+   *
+   * 这就是旧契约丢掉的那件事：一块可以在快照 A 标过、在快照 B 没标过。
+   * 旧契约表达不了"没标过"，只能不列出，于是块数会少。
+   */
+  const pageKey = useMemo(() => {
+    if (!selectedKey) return "";
+    for (const host of tree.data?.hosts ?? []) {
+      for (const pattern of host.patterns) {
+        if (pattern.archives.some((a) => a.archive_key === selectedKey)) {
+          return pattern.page_key;
+        }
+      }
+    }
+    return "";
+  }, [tree.data, selectedKey]);
+
+  const regionsQuery = usePageRegions(pageKey, selectedKey);
+  const saveRegions = useSavePageRegions();
 
   const [dialogOpen, setDialogOpen] = useState(false);
   const [annotating, setAnnotating] = useState(false);
@@ -176,7 +200,7 @@ export function Pages() {
     /** 跨同级元素时：写进 regions.json 的成员清单。 */
     members?: RegionMember[];
     anchor: { x: number; y: number };
-    existing?: ArchiveRegion;
+    existing?: PageRegion;
   } | null>(null);
   /** "fit" = 整页缩进可见区；"1" = 1:1（标注用，靠外层滚动看局部）。 */
   const [zoom, setZoom] = useState<"fit" | "1">("fit");
@@ -323,7 +347,34 @@ export function Pages() {
       ? Math.min(1, (stage.w - 24) / vw, (stage.h - 24) / vh)
       : 0.5;
 
-  const saved = regionsQuery.data?.regions ?? [];
+  /**
+   * 块的两份视角，**必须分开**：
+   *
+   * - `real`：页面级真身（跨全部快照，一份）。保存时要用它带**全集**，
+   *   否则"整体替换"会把别的快照里标过的块当成"没传"删掉。
+   * - `saved`：本快照视角（只有在这一屏有几何的那些）。绘制、列表、翻页只能
+   *   用它 —— 真身里没有"当前框"这个概念。
+   *
+   * 差集就是"这一屏没标注过的块"。它必须能被看见（见下面的 `onlyElsewhere`），
+   * 否则界面上的块数会比页面实际少，而那是个**看不出来的谎**。
+   */
+  const real: PageRegion[] = useMemo(() => regionsQuery.data?.regions ?? [], [regionsQuery.data]);
+  const scopedAll: ScopedRegion[] = useMemo(() => regionsQuery.data?.view ?? [], [regionsQuery.data]);
+  /**
+   * ★ 类型上把 `box` 收窄成非 null：`filter` 不会帮 TS 收窄，
+   *   而"能画框的那些"在这个页面里无处不在（`focused.box.w`、`region.box.x`…）。
+   *   不收窄就只有两种下场：到处 `!`（那是把断言当文档），或者到处判空
+   *   （那些分支永远进不去，是死代码）。
+   */
+  const saved = useMemo(
+    () => scopedAll.filter((r): r is ScopedRegion & { box: RegionBox } => r.box !== null),
+    [scopedAll],
+  );
+  /** 页面里有、但这一屏没框的块：不绘制，但要在界面上说出来。 */
+  const onlyElsewhere = useMemo(
+    () => scopedAll.filter((r) => r.box === null),
+    [scopedAll],
+  );
 
   /**
    * 单块视图：URL 里带 `region=<signature>`。
@@ -332,16 +383,25 @@ export function Pages() {
    * 分享出去的链接要指向"同一块"而不是"第 3 块"。
    */
   const focusedSignature = route.params.get("region") ?? "";
+  /** ★ 从 `scopedAll` 找，不是从 `saved`：这块可能在别的快照里才标过。 */
   const focused = focusedSignature
-    ? saved.find((r) => r.signature === focusedSignature) ?? null
+    ? scopedAll.find((r) => r.signature === focusedSignature) ?? null
     : null;
-  /** URL 指了区域但这屏没有（删了 / 换屏了）：必须说出来，不能静默回退。 */
+  const focusedBox = focused?.box ?? null;
+  /**
+   * URL 指了区域但这页根本没有（删了）。
+   *
+   * ★ 和"这块在这一屏没标注过"是**两件事**：前者要人说"块不存在"，
+   *   后者要人说"块在，这屏没框"。合成一条提示会让人去别处找一块其实还在的块。
+   */
   const focusMissing = focusedSignature !== "" && !regionsQuery.isLoading && !focused;
-  /** 单块模式下要显示的窗口；整页模式 = 整个视口。 */
-  const win: RegionBox = focused ? focused.box : { x: 0, y: 0, w: vw, h: vh };
+  /** 块在、但这屏没量过它的框：不能画，也不能采集。 */
+  const focusNoBox = focused !== null && focusedBox === null;
+  /** 单块模式下要显示的窗口；整页模式 = 整个视口。整页视口也用于"这屏没框"时。 */
+  const win: RegionBox = focusedBox ?? { x: 0, y: 0, w: vw, h: vh };
   // 单块：按框的大小适配可见区（只缩不放）；整页：1:1 开关照旧
-  const scale = focused
-    ? fitScale({ w: stage.w, h: stage.h }, focused.box)
+  const scale = focusedBox
+    ? fitScale({ w: stage.w, h: stage.h }, focusedBox)
     : zoom === "1"
       ? 1
       : pageScale;
@@ -357,15 +417,25 @@ export function Pages() {
   // 定位（单块视图右侧两列）
   // -------------------------------------------------------------------------
 
-  const locatorsQuery = useArchiveLocators(selectedKey);
-  const collect = useCollectLocators();
-  const patchLocator = usePatchLocator();
-  const removeLocator = useDeleteLocator();
+  const locatorsQuery = usePageElements(pageKey);
+  const collect = useCollectElements();
+  const patchLocator = usePatchElement();
+  const removeLocator = useDeleteElement();
   const allLocators = locatorsQuery.data?.locators ?? [];
   /** 只看当前这块的定位：区域是容器，定位属于容器。 */
   const regionLocators = useMemo(
     () => (focused ? allLocators.filter((l) => l.region_id === focused.id) : []),
     [allLocators, focused],
+  );
+  /**
+   * 失去容器的标注（`region_id === ""`，块被删过）。
+   *
+   * ★ 它们必须能被看见：那是人挑出来的判断，块删了不等于判断作废。
+   *   只显示条数、不做归属 —— 归属要人重新选一块，那是编辑动作。
+   */
+  const orphanLocators = useMemo(
+    () => allLocators.filter((l) => l.region_id === ""),
+    [allLocators],
   );
   const [activeLocatorId, setActiveLocatorId] = useState<string | null>(null);
   const activeLocator = regionLocators.find((l) => l.id === activeLocatorId) ?? null;
@@ -481,10 +551,10 @@ export function Pages() {
    * 离开页面 = 丢弃，符合"草稿"的语义。
    */
   const handleCollect = () => {
-    if (!focused || !selected) return;
+    if (!focused || !focusedBox || !selected) return;
     const doc = iframeRef.current?.contentDocument;
     if (!doc) return;
-    const items = elementsInRegion(doc, focused.box);
+    const items = elementsInRegion(doc, focusedBox);
     if (items.length === 0) {
       setCollectNote("这块里没找到可识别的元素（可能全是纯布局容器）");
       window.setTimeout(() => setCollectNote(null), 2600);
@@ -519,9 +589,11 @@ export function Pages() {
     }
     collect.mutate(
       {
-        key: selected.manifest.archive_key,
+        pageKey,
         regionId: focused.id,
         items: named.map(({ name, ...rest }) => ({ ...rest, text: rest.text, name })),
+        // 这批几何是哪一屏量出来的：决定 `observed_in`，也决定 `page_box` 能不能算
+        archiveKey: selected.manifest.archive_key,
       },
       {
         onSuccess: async (data) => {
@@ -535,7 +607,7 @@ export function Pages() {
             const name = bySelector.get(loc.selector);
             if (name && name !== loc.name) {
               await patchLocator.mutateAsync({
-                key: selected.manifest.archive_key,
+                pageKey,
                 id: loc.id,
                 body: { name },
               });
@@ -579,14 +651,13 @@ export function Pages() {
   };
 
   const saveLocator = (v: { name: string; desc: string; note: string; enabled: boolean }) => {
-    if (!activeLocator || !selected) return;
-    patchLocator.mutate({ key: selected.manifest.archive_key, id: activeLocator.id, body: v });
+    if (!activeLocator) return;
+    patchLocator.mutate({ pageKey, id: activeLocator.id, body: v });
   };
 
   const deleteLocatorById = (id: string) => {
-    if (!selected) return;
     removeLocator.mutate(
-      { key: selected.manifest.archive_key, id },
+      { pageKey, id },
       { onSuccess: () => setActiveLocatorId(null) },
     );
   };
@@ -695,6 +766,97 @@ export function Pages() {
   };
 
   /**
+   * 页面级真身 → 保存体。
+   *
+   * ★ 三条约束，缺一条就会悄悄毁数据：
+   *
+   * 1. **必须带全集**（`real` 里所有块，不只是这一屏有框的）。协议是"整体替换
+   *    块集合"——只传本屏那几块，其它快照里标过的块会被当成"没传"删掉。
+   * 2. **`box` 只给正在编辑的那一块**。不给 = 后端保留该块已记录的几何；
+   *    给了就会把"别的快照的框"覆盖成这一屏的坐标，而编辑者从没看过那一屏。
+   * 3. **`members` 必须跟着带**。后端对没传 members 的块不保留旧成员
+   *    （成员清单是块的一部分，不能靠"没传 = 不变"来推断），漏了就把
+   *    "这块里圈了哪几个元素"抹掉。
+   *
+   * `edited` = 正在保存的那一块（`box` 用 `pending.box`，其余用真身原值）。
+   */
+  const toSaveBody = useCallback(
+    (edited: {
+      id: string;
+      name: string;
+      kind: RegionKind;
+      signature: string;
+      sel: string;
+      box: RegionBox;
+      members?: RegionMember[];
+    } | null, deleteId?: string) => {
+      const rows = real
+        .filter((r) => r.id !== deleteId)
+        .map((r) => {
+          const isEdited = edited !== null && r.id === edited.id;
+          const row: import("@/lib/api/types").PageRegionsSaveBody["regions"][number] = {
+            id: r.id,
+            name: isEdited ? edited.name : r.name,
+            kind: isEdited ? edited.kind : r.kind,
+            signature: isEdited ? edited.signature : r.signature,
+            sel: r.sel,
+          };
+          if (isEdited) row.box = edited.box;
+          if (isEdited) {
+            if (edited.members && edited.members.length > 0) {
+              row.members = edited.members.map((m) => ({
+                sel: m.sel,
+                tag: m.tag,
+                // 这一屏没量过这个成员 → 不传框（后端保留它已有的那份）
+                ...(m.box ? { box: m.box } : {}),
+              }));
+            }
+          } else if (r.members && r.members.length > 0) {
+            // 真身里的成员：框按快照分记，只把**本快照**那份交回去
+            row.members = r.members.map((m) => {
+              const stored = m.boxes?.[selectedKey];
+              return {
+                sel: m.sel,
+                tag: m.tag,
+                ...(stored
+                  ? { box: { x: stored.x, y: stored.y, w: stored.w, h: stored.h } }
+                  : {}),
+              };
+            });
+          }
+          return row;
+        });
+      if (edited && !real.some((r) => r.id === edited.id)) {
+        // 新块：真身里还没有它
+        rows.push({
+          name: edited.name,
+          kind: edited.kind,
+          signature: edited.signature,
+          sel: edited.sel,
+          box: edited.box,
+          ...(edited.members && edited.members.length > 0
+            ? {
+                members: edited.members.map((m) => ({
+                  sel: m.sel,
+                  tag: m.tag,
+                  ...(m.box ? { box: m.box } : {}),
+                })),
+              }
+            : {}),
+        });
+      }
+      return {
+        archive_key: selectedKey,
+        // 视口一起存：坐标只有相对这个视口才有意义（diff 时要用）
+        viewport: { w: vw, h: vh },
+        source: "manual" as const,
+        regions: rows,
+      };
+    },
+    [real, selectedKey, vw, vh],
+  );
+
+  /**
    * 点中页面 → 在点击处弹框，填完才落盘。
    *
    * 目标是"一组元素"而不只是一个元素：拖框可以框住多个同级元素，这时
@@ -718,8 +880,10 @@ export function Pages() {
       const signature = members
         ? groupSignature(sel, autoKind, memberSels)
         : regionSignature(sel, autoKind);
-      // 同一个元素/同一组成员已经标过 → 进编辑态，不会叠出两块
-      const existing = saved.find((r) => r.signature === signature);
+      // 同一个元素/同一组成员已经标过 → 进编辑态，不会叠出两块。
+      // ★ 在**真身**里找，不是在本屏能画的那些里：这块可能只在别的快照标过，
+      //   那也要命中它，否则同一屏里点两次会造出两块同签名的块。
+      const existing = real.find((r) => r.signature === signature);
       setPending({
         box,
         sel,
@@ -730,23 +894,25 @@ export function Pages() {
         existing,
       });
     },
-    [vw, vh, saved],
+    [vw, vh, real],
   );
 
   /** 点区域角标 → 用已存的数据打开编辑态（不重新取几何，避免 DOM 变了框跟着跳）。 */
   const openRegion = useCallback(
-    (region: ArchiveRegion) => {
+    (region: ScopedRegion) => {
+      const box = region.box;
+      if (!box) return; // 这一屏没框，没有可编辑的几何
       setPending({
-        box: region.box,
+        box,
         sel: region.sel,
         kind: region.kind,
         memberSels: region.members?.map((m) => m.sel) ?? [],
         members: region.members,
-        anchor: { x: region.box.x * scale, y: region.box.y * scale },
-        existing: region,
+        anchor: { x: box.x * scale, y: box.y * scale },
+        existing: real.find((r) => r.id === region.id),
       });
     },
-    [scale],
+    [scale, real],
   );
 
   /**
@@ -757,45 +923,63 @@ export function Pages() {
    *   共用一个状态而不是各开一份，好处是保存/删除/错误提示三条路径只写一遍，
    *   不会出现"画布上能改、列表里改不了"这种两套逻辑走偏的情况。
    * ★ `anchor` 给 `{0,0}`：inline 外壳完全忽略它（没有点击点可贴）。
+   * ★ 这一屏没有框的块**也能在这里改名/改类型**：名称与类型属于 URL，
+   *   和"这一屏有没有量过框"无关。`box` 给一个占位值，但保存时不带它
+   *   （见 `toSaveBody` 的第 2 条约束）—— 不这样做，改个名字就会在别的
+   *   快照里写进一个这一屏的框。
    */
-  const openRegionEditor = useCallback((region: ArchiveRegion) => {
-    setPending({
-      box: region.box,
-      sel: region.sel,
-      kind: region.kind,
-      memberSels: region.members?.map((m) => m.sel) ?? [],
-      members: region.members,
-      anchor: { x: 0, y: 0 },
-      existing: region,
-    });
-  }, []);
+  const openRegionEditor = useCallback(
+    (region: ScopedRegion) => {
+      setPending({
+        box: region.box ?? { x: 0, y: 0, w: 0, h: 0 },
+        sel: region.sel,
+        kind: region.kind,
+        memberSels: region.members?.map((m) => m.sel) ?? [],
+        members: region.members,
+        anchor: { x: 0, y: 0 },
+        existing: real.find((r) => r.id === region.id),
+      });
+    },
+    [real],
+  );
 
-  /** 保存**这一块**：合并进已有列表后整体提交（协议是整体替换）。 */
+  /** 保存**这一块**：合并进页面级全集后整体提交（协议是整体替换）。 */
   const commitRegion = (v: { name: string; kind: RegionKind }) => {
-    if (!selected || !pending) return;
+    if (!pending) return;
     const isGroup = pending.memberSels.length > 1;
-    const region: ArchiveRegion = {
-      id: pending.existing?.id ?? `r-${Date.now().toString(36)}`,
-      name: v.name,
-      kind: v.kind,
+    const hasBox = pending.box.w > 0 && pending.box.h > 0;
+    const id = pending.existing?.id ?? `r-${Date.now().toString(36)}`;
+    const signature = isGroup
+      ? groupSignature(pending.sel, v.kind, pending.memberSels)
       // 类型改了签名也要跟着变（签名里含 kind），否则下次命中不到这一块
-      signature: isGroup
-        ? groupSignature(pending.sel, v.kind, pending.memberSels)
-        : regionSignature(pending.sel, v.kind),
-      sel: pending.sel,
-      box: pending.box,
-    };
-    if (pending.members) region.members = pending.members;
-    const merged = [
-      ...saved.filter((r) => r.id !== region.id && r.signature !== region.signature),
-      region,
-    ];
+      : regionSignature(pending.sel, v.kind);
+
+    const body = toSaveBody(
+      hasBox
+        ? {
+            id,
+            name: v.name,
+            kind: v.kind,
+            signature,
+            sel: pending.sel,
+            box: pending.box,
+            members: pending.members,
+          }
+        : null,
+    );
+    if (!hasBox && pending.existing) {
+      // 这一屏没有框：只改名称/类型，不碰几何
+      const row = body.regions.find((r) => r.id === pending.existing!.id);
+      if (row) {
+        row.name = v.name;
+        row.kind = v.kind;
+        row.signature = signature;
+        delete row.box;
+      }
+    }
+
     saveRegions.mutate(
-      {
-        key: selected.manifest.archive_key,
-        // 视口一起存：坐标只有相对这个视口才有意义（diff 时要用）
-        body: { viewport: { w: vw, h: vh }, source: "manual", regions: merged },
-      },
+      { pageKey, body },
       {
         onSuccess: () => {
           setPending(null);
@@ -806,9 +990,9 @@ export function Pages() {
            *   表现就是"我改了个类型，块没了"。名字变了不影响签名，所以只在
            *   签名真的变了时才跳。
            */
-          if (focused && focused.id === region.id && focused.signature !== region.signature) {
+          if (focused && focused.id === id && focused.signature !== signature) {
             navigate(
-              `/pages?arch=${selected.manifest.archive_key}&region=${encodeURIComponent(region.signature)}`,
+              `/pages?arch=${selectedKey}&region=${encodeURIComponent(signature)}`,
             );
           }
         },
@@ -817,16 +1001,9 @@ export function Pages() {
   };
 
   const deleteRegion = (id: string) => {
-    if (!selected) return;
+    // ★ 删除也走"整体替换"：必须带全集，否则没传的块会被一起删掉
     saveRegions.mutate(
-      {
-        key: selected.manifest.archive_key,
-        body: {
-          viewport: { w: vw, h: vh },
-          source: "manual",
-          regions: saved.filter((r) => r.id !== id),
-        },
-      },
+      { pageKey, body: toSaveBody(null, id) },
       { onSuccess: () => setPending(null) },
     );
   };
@@ -891,7 +1068,7 @@ export function Pages() {
                     {REGION_LABEL[focused.kind as RegionKind]}
                   </span>
                   <span className="mono shrink-0 text-2xs text-faint-foreground">
-                    {focused.box.w}×{focused.box.h}
+                    {focusedBox ? `${focusedBox.w}×${focusedBox.h}` : "这一屏无框"}
                   </span>
                   {focused.members && focused.members.length > 1 ? (
                     <span className="shrink-0 text-2xs text-faint-foreground">
@@ -1010,20 +1187,32 @@ export function Pages() {
                         ? "bg-accent text-foreground"
                         : "text-faint-foreground hover:bg-accent hover:text-foreground")
                     }
-                    title="已标注的区域：点开按编号查看 / 编辑 / 删除"
+                    title={`这一页共 ${scopedAll.length} 块，其中这一屏画得出框的 ${saved.length} 块：点开按编号查看 / 编辑 / 删除`}
                   >
                     区域 {saved.length}
+                    {onlyElsewhere.length > 0 ? (
+                      // ★ 不把差值吞掉：只显示 saved.length 会让"这页有几块"
+                      //   和"这一屏能画几块"看起来是同一个数。差集在这枚角标上
+                      //   +n，点开能看到是哪几块、为什么没框。
+                      <span
+                        className="text-faint-foreground/70"
+                        data-tv-onlyelsewhere={onlyElsewhere.length}
+                      >
+                        +{onlyElsewhere.length}
+                      </span>
+                    ) : null}
                     <ChevronDown className="h-2.5 w-2.5" />
                   </button>
                   {regionMenu ? (
-                    <div className="absolute right-0 top-full z-30 mt-1 w-[240px] rounded-md border border-border bg-card p-1 shadow-2xl">
-                      {saved.length === 0 ? (
+                    <div className="absolute right-0 top-full z-30 mt-1 w-[262px] rounded-md border border-border bg-card p-1 shadow-2xl">
+                      {scopedAll.length === 0 ? (
                         <p className="px-2 py-1.5 text-2xs text-faint-foreground">
                           还没有区域。点「标注」后在页面上点选或拖框。
                         </p>
                       ) : (
-                        saved.map((region, i) => {
+                        scopedAll.map((region, i) => {
                           const color = REGION_COLOR[region.kind as RegionKind] ?? REGION_COLOR.block;
+                          const box = region.box;
                           return (
                             <div
                               key={region.id}
@@ -1033,10 +1222,17 @@ export function Pages() {
                                 type="button"
                                 onClick={() => {
                                   setRegionMenu(false);
-                                  openRegion(region);
+                                  // 这一屏没框 → 打开编辑态（只改名称/类型），
+                                  // 不开单块视图（那里没有框可看）
+                                  if (box) openRegion(region);
+                                  else openRegionEditor(region);
                                 }}
                                 className="flex min-w-0 flex-1 items-center gap-2 py-1 text-left text-2xs"
-                                title={`${region.box.w}×${region.box.h} · ${region.sel}`}
+                                title={
+                                  box
+                                    ? `${box.w}×${box.h} · ${region.sel}`
+                                    : `这一屏无框（在 ${region.archives.length} 份快照里有）· ${region.sel}`
+                                }
                               >
                                 <span
                                   className="mono shrink-0 rounded-sm px-1 text-[10px] font-semibold"
@@ -1044,26 +1240,38 @@ export function Pages() {
                                 >
                                   {i + 1}
                                 </span>
-                                <span className="min-w-0 flex-1 truncate text-foreground">
+                                <span
+                                  className={
+                                    "min-w-0 flex-1 truncate " +
+                                    (box ? "text-foreground" : "text-muted-foreground")
+                                  }
+                                >
                                   {region.name || REGION_LABEL[region.kind as RegionKind]}
                                 </span>
                                 <span className="shrink-0 text-faint-foreground">
-                                  {region.members && region.members.length > 1
-                                    ? `${region.members.length} 元素`
-                                    : region.kind}
+                                  {!box
+                                    ? "这一屏无框"
+                                    : region.members && region.members.length > 1
+                                      ? `${region.members.length} 元素`
+                                      : region.kind}
                                 </span>
                               </button>
                               {/* 单独查看：把这块裁出来（单块视图），不重载页面 */}
                               <button
                                 type="button"
+                                disabled={!box}
                                 onClick={() => {
                                   setRegionMenu(false);
                                   navigate(
                                     `/pages?arch=${selectedKey}&region=${encodeURIComponent(region.signature)}`,
                                   );
                                 }}
-                                className="shrink-0 rounded p-0.5 text-faint-foreground hover:bg-accent hover:text-foreground"
-                                title="单独查看这一块"
+                                className="shrink-0 rounded p-0.5 text-faint-foreground hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-25"
+                                title={
+                                  box
+                                    ? "单独查看这一块"
+                                    : "这一屏没有这块的框，无法单独查看"
+                                }
                               >
                                 <Eye className="h-3 w-3" />
                               </button>
@@ -1125,7 +1333,13 @@ export function Pages() {
                 {focused && showRegionList ? (
                   <aside className="flex w-[196px] shrink-0 flex-col border-r border-border bg-card">
                     <RegionListPanel
-                      regions={saved}
+                      /*
+                        ★ 传 `scopedAll` 而不是 `saved`：这一屏没框的块也要在列表里
+                          出现（带"这一屏无框"），否则列表面板显示 5 行而这一页有 7 块，
+                          而那个差值在界面上**没有任何地方能看见**。
+                          传进来之后，改名/改类型对它们照常可用。
+                      */
+                      regions={scopedAll}
                       activeId={focused.id}
                       loading={regionsQuery.isLoading}
                       onSelect={(r) =>
@@ -1250,7 +1464,33 @@ export function Pages() {
                     <div className="flex shrink-0 items-center gap-2 border-t border-warning/40 bg-warning/10 px-3 py-1 text-2xs text-warning">
                       <AlertTriangle className="h-3 w-3 shrink-0" />
                       <span className="min-w-0 flex-1 truncate">
-                        这个归档里没有该区域（可能已删除，或这一屏的结构变了）
+                        这一页没有该切块（已删除，或链接指向别的页面）
+                      </span>
+                      <button
+                        type="button"
+                        onClick={exitFocus}
+                        className="shrink-0 rounded border border-warning/50 px-1.5 py-0.5 hover:bg-warning/20"
+                      >
+                        返回整页
+                      </button>
+                    </div>
+                  ) : null}
+
+                  {/*
+                    ★ 块在、这一屏没框：**必须说出来**，否则单块视图是一片空白
+                      页面，人只会以为页面坏了。
+                    ★ 和上面那条（块不存在）是两条不同的提示：混成一条会让人
+                      去找一块其实还在的块，或者以为"页面结构变了"而重新标一遍。
+                  */}
+                  {focusNoBox ? (
+                    <div
+                      data-tv-no-box="1"
+                      className="flex shrink-0 items-center gap-2 border-t border-warning/40 bg-warning/10 px-3 py-1 text-2xs text-warning"
+                    >
+                      <AlertTriangle className="h-3 w-3 shrink-0" />
+                      <span className="min-w-0 flex-1 truncate">
+                        这块在这一屏没有标注过框（它在 {focused?.archives.length ?? 0} 份快照里有）
+                        — 名称与类型仍可改，位置要在有框的快照里改
                       </span>
                       <button
                         type="button"
@@ -1288,6 +1528,8 @@ export function Pages() {
                       }}
                       title="定位"
                       emptyHint={`「${focused.name || "这块"}」还没有定位。点右上「采集」把区域里的元素收进来。`}
+                      orphanCount={orphanLocators.length}
+                      orphanHint="这一页有失去容器的标注（原切块已被删除）。它们没有被删掉 —— 切块只是容器，标注是人的判断；要重新归属请先选一块切块再采集。"
                     />
                   </DockedPanel>
                 ) : focused && showLocators ? (
@@ -1322,6 +1564,8 @@ export function Pages() {
                       }}
                       title="定位"
                       emptyHint={`「${focused.name || "这块"}」还没有定位。点右上「采集」把区域里的元素收进来。`}
+                      orphanCount={orphanLocators.length}
+                      orphanHint="这一页有失去容器的标注（原切块已被删除）。它们没有被删掉 —— 切块只是容器，标注是人的判断；要重新归属请先选一块切块再采集。"
                     />
                   </MovablePanel>
                 ) : null}
@@ -1368,7 +1612,7 @@ export function Pages() {
                       区域 {focusIndex + 1}/{saved.length}
                     </span>
                     <span>
-                      {focused.box.w}×{focused.box.h}
+                      {focusedBox ? `${focusedBox.w}×${focusedBox.h}` : "这一屏无框"}
                     </span>
                     <span>
                       页面 {vw}×{vh} · 显示 {Math.round(scale * 100)}%

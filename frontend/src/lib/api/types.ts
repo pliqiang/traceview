@@ -445,50 +445,120 @@ export interface RegionBox {
   h: number;
 }
 
-/** 区域内被选中的一个元素（跨同级标注时才有多个）。 */
-export interface RegionMember {
+/**
+ * 存进 `regions.json` 的一个框：几何 + **它是相对哪一屏量的**。
+ *
+ * `viewport` / `scroll` / `observed_at` 不是装饰：离开视口尺寸，`{x,y,w,h}`
+ * 这组数字无法还原成像素；`observed_at` 回答"这个框是什么时候的"。
+ */
+export interface StoredBox extends RegionBox {
+  viewport?: { w: number; h: number };
+  scroll?: { x: number; y: number };
+  observed_at?: string;
+}
+
+/** 页面级块的成员（真身）：几何按归档分记，同一元素在不同快照里位置不同。 */
+export interface PageRegionMember {
   sel: string;
   tag: string;
-  box: RegionBox;
+  /** `archive_key → 框`。这份快照没量过 → 没有那个 key。 */
+  boxes: Record<string, StoredBox>;
 }
 
 /**
- * 一块区域。
+ * 一块区域（**真身，URL 级，只存一份**）。
  *
- * `signature` 是**跨快照身份**（不含坐标）：同一页面在不同快照里，坐标会变，
- * 但这个签名不变，diff 靠它配对。`id` 只在本次切分内唯一。
+ * `signature` 是**跨快照身份**（不含坐标）：同一页面在不同快照里坐标会变，
+ * 但签名不变，diff 靠它配对。`id` 在页面内唯一。
+ *
+ * ★ 几何**不在块上**，在 `boxes` 里按归档分记。这是"块属于 URL、坐标属于快照"
+ *   的落地：一块可以在快照 A 标过、在快照 B 没标过，而"没标过"是一个能被
+ *   表达的状态（没有那个 key），不是一个错框。
  *
  * 一块区域可以是**一个元素**，也可以是**多个同级元素**（拖框框选出来）。
  * 后者 `sel` 是它们的共同父容器（用于判类型/定位），`members` 才是真正被框住的
- * 元素清单，`box` 是这些元素的并集。单元素区域没有 `members` 字段 ——
- * 老数据因此保持原样。
+ * 元素清单。单元素区域没有 `members` 字段。
  */
-export interface ArchiveRegion {
+export interface PageRegion {
   id: string;
   name: string;
   kind: RegionKind;
   signature: string;
   /** 区域锚点元素的选择器（高亮/定位用）。 */
   sel: string;
-  box: RegionBox;
+  created_at?: string;
+  updated_at?: string;
+  boxes: Record<string, StoredBox>;
   /** 跨同级元素时：成员清单（DOM 顺序）。 */
-  members?: RegionMember[];
+  members?: PageRegionMember[];
 }
 
-export interface ArchiveRegions {
-  archive_key: string;
+/** 真身里的一个成员（本快照视角）：框已经取出来，没有几何时为 null。 */
+export interface RegionMember {
+  sel: string;
+  tag: string;
+  /** null = 这份快照里没量过这个成员 —— 不拿区域框冒充。 */
+  box: RegionBox | null;
+}
+
+/**
+ * 一块区域在**某一份快照**里的样子（`GET .../regions?archive_key=` 的 `view`）。
+ *
+ * 界面只认这个形状：绘制、列表、编辑都要"这一屏的框"，而真身里没有这个概念。
+ * `box` 为 null 是**正常状态**（这块只在别的快照里标过），调用方必须显示它，
+ * 不能当成"没有这块"—— 那正是旧契约的表达损失。
+ */
+export interface ScopedRegion {
+  id: string;
+  name: string;
+  kind: RegionKind;
+  signature: string;
+  sel: string;
+  /** 这块在这一屏的框；null = 这份快照没标注过。 */
+  box: RegionBox | null;
+  /** 有几何的快照清单（含本快照时说明"在别处也标过"）。 */
+  archives: string[];
+  members?: RegionMember[];
+  /** 切块截图地址；只有这一屏有几何时才有。 */
+  shot?: string;
+  /** `box` 为 null 时的原因（后端给的，直接显示，不自己猜）。 */
+  why?: string;
+}
+
+export interface PageRegions {
+  page_key: string;
   regions_version: string;
   revision: number;
   saved_at: string;
   source: string;
-  viewport: { w: number; h: number };
-  regions: ArchiveRegion[];
+  /** 真身。 */
+  regions: PageRegion[];
+  /** 只在查询里带了 `archive_key` 时出现：本快照视角。 */
+  archive_key?: string;
+  view?: ScopedRegion[];
 }
 
-export interface RegionsSaveBody {
+/**
+ * 保存块集合（`PUT /api/pages/{pk}/regions`）。
+ *
+ * ★ `archive_key` **必填**：几何只能落在某一份快照上。给它默认值就会让
+ *   "在前端改个名字"顺手把框写到另一屏，而编辑者从没看过那一屏。
+ * ★ `box` 可以不给：不给 = 不动该块已记录的几何（别的快照的框不许被顺手抹掉）。
+ * ★ 传的是**块集合全集**（含本快照没框的那些），否则"整体替换"会把它们删掉。
+ */
+export interface PageRegionsSaveBody {
+  archive_key: string;
   viewport: { w: number; h: number };
   source: "manual" | "auto" | "edited";
-  regions: ArchiveRegion[];
+  regions: {
+    id?: string;
+    name: string;
+    kind: RegionKind;
+    signature: string;
+    sel: string;
+    box?: RegionBox;
+    members?: { sel: string; tag: string; box?: RegionBox }[];
+  }[];
 }
 
 export interface ArchiveList {
@@ -501,13 +571,19 @@ export interface ArchiveList {
 // ---------------------------------------------------------------------------
 
 /**
- * 一条定位：**一个元素怎么被找到** + 它属于哪块区域 + 人的命名/描述。
+ * 一条标注（**URL 级**）：**一个元素怎么被找到** + 它属于哪块区域 + 人的命名。
  *
- * 区域是容器，定位是容器里的东西 —— 跨快照对比真正比的是定位。
+ * 区域是容器，标注是容器里的东西 —— 跨快照对比真正比的是标注。
  * `local_box` 相对区域左上角，`page_box` 是采集那一刻的页面坐标：
- * 存两份是刻意的，区域框被人改大小之后，历史定位的页面位置不能被篡改。
+ * 存两份是刻意的，区域框被人改大小之后，历史标注的页面位置不能被篡改。
+ *
+ * ★ 几何只对 `observed_in` 那份快照有效。别的快照里这个元素在哪是**未知**，
+ *   读侧必须说"未知"（`observed_in !== 当前 archive_key` 就是这个意思），
+ *   不能把旧坐标当成当前事实。
+ * ★ `region_id` 可能为空串：块被删了，标注**不被级联删除**（那是人的判断），
+ *   而是标成失去容器（`orphaned=true`）。
  */
-export interface ArchiveLocator {
+export interface PageElement {
   id: string;
   /** 人填的名字；空串 = 还没命名（列表里显示 selector 摘要）。 */
   name: string;
@@ -517,19 +593,26 @@ export interface ArchiveLocator {
   selector: string;
   tag: string;
   text: string;
+  /** 空串 = 失去容器（原容器已被删除，见 `orphaned`）。 */
   region_id: string;
   signature: string;
   local_box: RegionBox | null;
   page_box: RegionBox | null;
+  /** 几何来自哪一份快照。空串 = 那份快照已被删除，位置未知。 */
+  observed_in?: string;
+  /** 容器被删时的标记：标注被保留，但不再属于任何块。 */
+  orphaned?: boolean;
+  orphaned_from?: string[];
+  geometry_unknown?: boolean;
   created_at: string;
   updated_at: string;
 }
 
-export interface ArchiveLocators {
-  archive_key: string;
+export interface PageElements {
+  page_key: string;
   locators_version: string;
   saved_at: string;
-  locators: ArchiveLocator[];
+  locators: PageElement[];
 }
 
 export interface CollectItem {
@@ -539,25 +622,50 @@ export interface CollectItem {
   local_box: { x: number; y: number; w: number; h: number } | null;
 }
 
-export interface CollectResult extends ArchiveLocators {
+export interface CollectResult extends PageElements {
   added: number;
   updated: number;
   total: number;
   before: number;
 }
 
-export interface LocatorPatch {
+export interface ElementPatch {
   name?: string;
   desc?: string;
   note?: string;
   enabled?: boolean;
 }
 
-/** 一条归一化路径下的归档集合。 */
+/**
+ * 一条归一化路径（= 一个 URL 页面）下的归档集合。
+ *
+ * ★ `region_count` / `locator_count` 是**页面**的计数：同一块在第二份快照里
+ *   没标注过，页面计数仍是 1。而 `archives[].box_count` 是"这一份快照里有
+ *   几块有几何"，两者不是一回事 —— 混用会让左栏徽章显示成一个错数。
+ */
 export interface PagePatternNode {
+  /** 页面身份。读写块/标注都按它走，不再按 archive_key。 */
+  page_key: string;
   path_pattern: string;
+  /** 与 `path_pattern` 相同；单独给出是因为对外的语义是"URL（不含 host）"。 */
+  url: string;
   archive_count: number;
-  archives: ArchiveManifest[];
+  /** 页面级块数（所有快照合并后有几块）。 */
+  region_count: number;
+  /** 页面级标注数。 */
+  locator_count: number;
+  archives: PageArchiveManifest[];
+}
+
+/** 归档在树里的样子：比 `ArchiveManifest` 多一个"本快照标了几块"。 */
+export interface PageArchiveManifest extends ArchiveManifest {
+  /**
+   * 这一份快照里**有几何**的块数。
+   *
+   * 与 `region_count`（页面级）不同：这块在这一屏没标注过时它在、`box_count` 是 0。
+   * 左栏徽章读它才对得上"这一屏能画出几个框"。
+   */
+  box_count?: number;
 }
 
 export interface PageHostNode {
@@ -575,6 +683,41 @@ export interface PageHostNode {
 export interface PageTree {
   hosts: PageHostNode[];
   archive_count: number;
+  /** `pages/` 下存在、但没有任何归档指向的页面（归档被删 / 归一化规则变了）。 */
+  orphan_pages?: string[];
+}
+
+/** 一个 URL 的完整画像（`GET /api/pages/{pk}`）：url / DOM / 切块 / 截图地址。 */
+export interface PageDetail {
+  page_key: string;
+  /** 归一化路径，**不含 host**。 */
+  url: string;
+  url_kind: string;
+  archive_count: number;
+  region_count: number;
+  locator_count: number;
+  archive_key: string;
+  archives: {
+    archive_key: string;
+    label: string;
+    created_at: string;
+    viewport: { w: number | null; h: number | null };
+    resource_count: number;
+    missing_resource_count: number;
+    box_count: number;
+  }[];
+  dom: {
+    source: string;
+    archive_key: string;
+    available: boolean;
+    why?: string;
+    viewport?: { w: number; h: number };
+    total_elements?: number;
+    by_tag?: Record<string, number>;
+    interactive?: number;
+    outline?: unknown[];
+  };
+  regions: ScopedRegion[];
 }
 
 /** 选择弹框里的一个候选操作（同一 call 的多相位合成一条）。 */

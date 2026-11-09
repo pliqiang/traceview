@@ -210,10 +210,68 @@ def test_archive_not_belonging_to_page_is_404(client, page_with_two_archives):
 
 
 # ---------------------------------------------------------------------------
-# 元素：名称 + 范围，**不给 selector**
+# 元素（页面级，一份）
 # ---------------------------------------------------------------------------
+#
+# ★ 这里**没有** "取某块区域的元素" 的端点，而且不该有：块只是容器，
+#   "这块里有哪些元素"是**全页标注按 `region_id` 过滤**的结果，不是容器的一个
+#   属性。为它单开一个端点会让同一份事实有两个来源，而两个来源迟早不一致。
+#
+#   读者若以为少了一个接口，请先看 ``GET /api/pages/{pk}/elements`` —— 全页一份，
+#   过滤是调用方的自由度（容器语义本来就该这么用）。
 
 
+def test_page_elements_returns_all_annotations_across_snapshots(client, page_with_two_archives):
+    """标注是页面级的：不管几何来自哪一屏，都在这一个列表里。"""
+    key, first, _ = page_with_two_archives
+    client.post(
+        f"/api/pages/{key}/regions/r-left/elements",
+        json={"items": [{"selector": "#left a", "tag": "a", "text": "首页"}],
+              "archive_key": first},
+    )
+    body = client.get(f"/api/pages/{key}/elements").json()
+    assert len(body["locators"]) == 1
+    loc = body["locators"][0]
+    assert loc["selector"] == "#left a"
+    assert loc["region_id"] == "r-left"
+    assert loc["observed_in"] == first
+    assert body["page_key"] == key
+
+
+def test_page_elements_keeps_orphans_visible(client, page_with_two_archives):
+    """删块**不删标注**：它要被标成失去容器，仍然出现在全页列表里。
+
+    这是刻意的取舍：标注是人挑出来的判断（一个 selector、一个名字、一条备注），
+    块只是容器。删容器就把判断一起删掉，是不可逆的信息损失。
+    """
+    key, first, _ = page_with_two_archives
+    client.post(
+        f"/api/pages/{key}/regions/r-list/elements",
+        json={"items": [{"selector": "#list button", "tag": "button", "text": "保存"}],
+              "archive_key": first},
+    )
+    # 删掉 r-list 这一块（整体替换，只留 r-left）
+    saved = client.get(f"/api/pages/{key}/regions", params={"archive_key": first}).json()
+    keep = [r for r in saved["regions"] if r["id"] == "r-left"]
+    body = {
+        "archive_key": first,
+        "viewport": {"w": 1000, "h": 800},
+        "regions": [
+            {"id": r["id"], "name": r["name"], "kind": r["kind"], "sel": r["sel"],
+             **({"box": {k: r["boxes"][first][k] for k in ("x", "y", "w", "h")}}
+                if first in r["boxes"] else {})}
+            for r in keep
+        ],
+    }
+    r = client.put(f"/api/pages/{key}/regions", json=body)
+    assert r.status_code == 200, r.text
+    assert r.json()["orphaned_elements"] == 1
+
+    locs = client.get(f"/api/pages/{key}/elements").json()["locators"]
+    # 标注还在，而且说得出它失去了容器
+    assert len(locs) == 1
+    assert locs[0]["region_id"] == ""
+    assert locs[0]["orphaned"] is True
 
 
 
@@ -281,6 +339,62 @@ def test_saving_second_archive_does_not_touch_first(client, page_with_two_archiv
     assert left["boxes"]["bbbb2222bbbb2222"]["w"] == 240
 
 
+def test_omitting_box_keeps_the_other_snapshots_geometry(client, page_with_two_archives):
+    """**不给 `box` = 不动几何**，不是"清空几何"。
+
+    这是"在前端改个名字"最危险的一条路径：编辑者只看得见自己那一屏，他
+    **没有能力**为别的快照作证。协议若把"没传"解释成"删掉"，一次改名就会把
+    另一屏量出来的框抹成空 —— 而那个框没有第二处来源。
+    """
+    key, first, _ = page_with_two_archives
+    # 只改名字，不带 box
+    r = client.put(
+        f"/api/pages/{key}/regions",
+        json={
+            "archive_key": "bbbb2222bbbb2222",  # 故意用另一份（没有几何的那份）
+            "viewport": {"w": 1000, "h": 800},
+            "regions": [
+                {"id": "r-left", "name": "新的名字", "kind": "left_rail", "sel": "#left"},
+                {"id": "r-list", "name": "列表", "kind": "block", "sel": "#list"},
+            ],
+        },
+    )
+    assert r.status_code == 200, r.text
+    raw = client.get(f"/api/pages/{key}/regions").json()
+    left = next(r for r in raw["regions"] if r["id"] == "r-left")
+    assert left["name"] == "新的名字"
+    # 第一份快照的框原样还在
+    assert left["boxes"]["aaaa1111aaaa1111"]["w"] == 200
+    # 而第二份仍然没有几何 —— 不能被"改个名字"顺手写上
+    assert "bbbb2222bbbb2222" not in left["boxes"]
+
+
+def test_put_response_carries_view_so_cache_write_is_shape_compatible(client, page_with_two_archives):
+    """保存的响应必须和查询同形（含 `view`）。
+
+    前端保存后把响应**直接写进缓存**（否则下一次标注会拿失效前的旧列表，
+    把刚存的块当成"没传"再删一遍）。少一个 `view` 会让界面在重新拉取之前
+    把所有块画成"这一屏没有" —— 那是一个只在保存瞬间出现、刷新就消失的 bug。
+    """
+    key, first, _ = page_with_two_archives
+    r = client.put(
+        f"/api/pages/{key}/regions",
+        json={
+            "archive_key": first,
+            "viewport": {"w": 1000, "h": 800},
+            "regions": [
+                {"id": "r-left", "name": "左侧导航栏", "kind": "left_rail", "sel": "#left",
+                 "box": {"x": 0, "y": 0, "w": 200, "h": 800}},
+            ],
+        },
+    )
+    body = r.json()
+    assert body["archive_key"] == first
+    assert isinstance(body["view"], list) and len(body["view"]) == 1
+    assert body["view"][0]["range"]["w"] == 200
+    assert body["view"][0]["id"] == "r-left"
+
+
 # ---------------------------------------------------------------------------
 # 截图端点
 # ---------------------------------------------------------------------------
@@ -338,47 +452,44 @@ def test_migrate_defaults_to_dry_run(client, page_with_two_archives):
 # ---------------------------------------------------------------------------
 
 
-def test_legacy_archive_endpoints_read_the_same_page_level_data(client, page_with_two_archives):
-    """旧端点读到的就是页面级数据 —— 不存在两份事实。"""
+# ---------------------------------------------------------------------------
+# 归档级兼容端点**已删除**（前端已全部改到页面级）
+# ---------------------------------------------------------------------------
+
+
+def test_archive_level_region_and_locator_endpoints_are_gone(client, page_with_two_archives):
+    """5 个兼容端点必须真的没了，而且**不能再被加回来**。
+
+    ★ 为什么删：旧契约是"一块 = 一个框"，表达不了"这块在这份快照没标注过"。
+      它只能不列出，于是界面上的块数比实际少 —— 而那个差值在界面上**没有
+      任何地方能看见**。保留它等于保留一个会说谎的接口。
+
+    ★ 为什么写测试：这些路径看起来"挺合理"（`/archives/{k}/regions`），
+      下次有人要做备份/导出时很容易顺手加回来。加回来就又多一份数据来源，
+      而两份来源迟早不一致。
+    """
     key, first, _ = page_with_two_archives
-    legacy = client.get(f"/api/archives/{first}/regions").json()
-    assert {r["id"] for r in legacy["regions"]} == {"r-left", "r-list"}
-    left = next(r for r in legacy["regions"] if r["id"] == "r-left")
-    assert left["box"] == {"x": 0, "y": 0, "w": 200, "h": 800}   # 扁平化回旧形状
-
-    # 另一份归档：没有几何 → 旧契约无法表达，如实少列
-    other = client.get(f"/api/archives/bbbb2222bbbb2222/regions").json()
-    assert other["regions"] == []
-
-
-def test_legacy_put_writes_page_level_and_shows_up_in_page_api(client, page_with_two_archives):
-    key, first, _ = page_with_two_archives
-    r = client.put(
-        f"/api/archives/{first}/regions",
-        json={
-            "viewport": {"w": 1000, "h": 800},
-            "regions": [
-                {"id": "r-left", "name": "改后的名字", "kind": "left_rail",
-                 "sel": "#left", "box": {"x": 0, "y": 0, "w": 210, "h": 800}},
-            ],
-        },
-    )
-    assert r.status_code == 200, r.text
-
-    page = client.get(f"/api/pages/{key}", params={"archive_key": first}).json()
-    assert {r["id"] for r in page["regions"]} == {"r-left"}
-    left = page["regions"][0]
-    assert left["name"] == "改后的名字"
-    assert left["range"]["w"] == 210
+    for method, path in [
+        ("get", f"/api/archives/{first}/regions"),
+        ("put", f"/api/archives/{first}/regions"),
+        ("get", f"/api/archives/{first}/locators"),
+        ("post", f"/api/archives/{first}/regions/r-left/collect"),
+        ("patch", f"/api/archives/{first}/locators/x"),
+        ("delete", f"/api/archives/{first}/locators/x"),
+    ]:
+        r = getattr(client, method)(path, **({"json": {}} if method in ("put", "post", "patch") else {}))
+        assert r.status_code in (404, 405), f"{method.upper()} {path} 仍然可用（{r.status_code}）"
 
 
-def test_legacy_locators_endpoint_reads_page_level(client, page_with_two_archives):
-    key, first, _ = page_with_two_archives
-    client.post(
-        f"/api/archives/{first}/regions/r-left/collect",
-        json={"items": [{"selector": "#left a", "tag": "a", "text": "首页"}]},
-    )
-    legacy = client.get(f"/api/archives/{first}/locators").json()
-    assert len(legacy["locators"]) == 1
-    assert legacy["archive_key"] == first
-    assert legacy["locators"][0]["selector"] == "#left a"
+def test_page_level_endpoints_are_the_only_way(client, page_with_two_archives):
+    """页面级端点在，而且给出旧契约给不了的那件事：`view` 里 `range=null`。"""
+    key, first, second = page_with_two_archives
+    body = client.get(f"/api/pages/{key}/regions", params={"archive_key": second}).json()
+    # 第二份快照没有几何，但**块照样列出来**，只是 range 为 null
+    assert len(body["regions"]) == 2
+    view = {r["id"]: r for r in body["view"]}
+    assert set(view) == {"r-left", "r-list"}
+    assert view["r-left"]["range"] is None
+    assert view["r-left"]["why"] == "not_annotated_in_archive"
+    assert first in view["r-left"]["archives"]
+

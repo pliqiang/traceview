@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Check, Move, Trash2, X } from "lucide-react";
 
-import type { ArchiveRegion, RegionBox, RegionKind } from "@/lib/api/types";
+import type { PageRegion, RegionBox, RegionKind } from "@/lib/api/types";
 import { REGION_COLOR, REGION_LABEL } from "@/lib/regions";
 
 /**
@@ -47,7 +47,13 @@ export function RegionPopover({
   anchor: { x: number; y: number };
   /** 预览台尺寸，用来把弹框夹在可视区内。 */
   bounds: { w: number; h: number };
-  existing?: ArchiveRegion;
+  /**
+   * 已存在的块（**页面级真身**）。
+   *
+   * 用它判断"编辑态 vs 标注态"，并给删除按钮一个 id。名称/类型的初值也从它来
+   * —— 而 `box` 的显示值走上面那个 prop：真身里没有"当前框"，框是按快照分的。
+   */
+  existing?: PageRegion;
   saving?: boolean;
   error?: string | null;
   /** 表单式（放在列表下方）而不是画布上的浮框。 */

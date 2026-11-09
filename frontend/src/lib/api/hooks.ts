@@ -20,8 +20,17 @@ export const keys = {
   extension: () => ["extension"] as const,
   pageTree: () => ["page-tree"] as const,
   archives: () => ["archives"] as const,
-  archiveRegions: (key: string) => ["archive-regions", key] as const,
-  archiveLocators: (key: string) => ["archive-locators", key] as const,
+  /**
+   * 页面级块。
+   *
+   * ★ key 里必须带 `pageKey` **和** `archiveKey`：返回的是"以这份快照为视角"
+   *   的投影，同一页的另一份快照是完全不同的一组框。只用 pageKey 做 key，
+   *   切快照后会读到上一屏的框 —— 那是"看到的位置是错的、而且看不出来"。
+   */
+  pageRegions: (pageKey: string, archiveKey: string) =>
+    ["page-regions", pageKey, archiveKey] as const,
+  pageElements: (pageKey: string) => ["page-elements", pageKey] as const,
+  page: (pageKey: string, archiveKey: string) => ["page", pageKey, archiveKey] as const,
   snapshotCandidates: () => ["snapshot-candidates"] as const,
 };
 
@@ -304,83 +313,96 @@ export function useDeleteArchive() {
 }
 
 /**
- * 归档的区域。
+ * 一页的块，**以某一份快照为视角**。
  *
  * `staleTime` 给 0：标注保存后必须立刻看到新结果，而这个请求只有几 KB。
+ *
+ * ★ 返回里的 `view` 才是能拿来画框的那份（每块的 `box` 可能为 null =
+ *   这块在这一屏没标注过）。真身 `regions` 只在保存时用来带全集。
  */
-export function useArchiveRegions(key: string) {
+export function usePageRegions(pageKey: string, archiveKey: string) {
   return useQuery({
-    queryKey: keys.archiveRegions(key),
-    queryFn: () => api.archiveRegions(key),
-    enabled: key !== "",
+    queryKey: keys.pageRegions(pageKey, archiveKey),
+    queryFn: () => api.pageRegions(pageKey, archiveKey),
+    enabled: pageKey !== "" && archiveKey !== "",
     staleTime: 0,
   });
 }
 
-/** 保存区域（整体替换）。成功后刷区域 + 树（树上的徽章读 manifest 的计数）。 */
-export function useSaveArchiveRegions() {
+/**
+ * 保存块集合（整体替换块集合、几何只 upsert 本次快照）。
+ *
+ * 成功后要失效**两处**：本快照视角（含新框）与左栏树（徽章读的是计数）。
+ */
+export function useSavePageRegions() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (v: { key: string; body: import("./types").RegionsSaveBody }) =>
-      api.archiveRegionsSave(v.key, v.body),
+    mutationFn: (v: { pageKey: string; body: import("./types").PageRegionsSaveBody }) =>
+      api.pageRegionsSave(v.pageKey, v.body),
     onSuccess: (data, v) => {
       // ★ 先写缓存再失效：保存是整体替换，如果下一次标注用的是失效前的旧列表，
       //   刚存进去的块会被当成"没传"删掉。写缓存让下一次点击立刻看到新事实。
-      qc.setQueryData(keys.archiveRegions(v.key), data);
-      void qc.invalidateQueries({ queryKey: keys.archiveRegions(v.key) });
+      qc.setQueryData(keys.pageRegions(v.pageKey, v.body.archive_key), data);
+      void qc.invalidateQueries({ queryKey: keys.pageRegions(v.pageKey, v.body.archive_key) });
       void qc.invalidateQueries({ queryKey: keys.pageTree() });
       void qc.invalidateQueries({ queryKey: keys.archives() });
     },
   });
 }
 
-/** 归档的定位列表。`staleTime` 给 0：采集/改名后必须立刻看到。 */
-export function useArchiveLocators(key: string) {
+/** 这一页的全部标注。`staleTime` 0：采集/改名/删除后必须立刻看到。 */
+export function usePageElements(pageKey: string) {
   return useQuery({
-    queryKey: keys.archiveLocators(key),
-    queryFn: () => api.archiveLocators(key),
-    enabled: key !== "",
+    queryKey: keys.pageElements(pageKey),
+    queryFn: () => api.pageElements(pageKey),
+    enabled: pageKey !== "",
     staleTime: 0,
   });
 }
 
 /** 采集一批元素进某块区域（不改动已有的人填字段）。 */
-export function useCollectLocators() {
+export function useCollectElements() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (v: { key: string; regionId: string; items: import("./types").CollectItem[] }) =>
-      api.archiveCollect(v.key, v.regionId, v.items),
+    mutationFn: (v: {
+      pageKey: string;
+      regionId: string;
+      items: import("./types").CollectItem[];
+      archiveKey: string;
+    }) => api.pageCollect(v.pageKey, v.regionId, v.items, v.archiveKey),
     onSuccess: (data, v) => {
       // 先写缓存：采集是"补事实"，写回比重新拉一次更快也更稳
-      qc.setQueryData(keys.archiveLocators(v.key), {
-        archive_key: data.archive_key,
+      qc.setQueryData(keys.pageElements(v.pageKey), {
+        page_key: data.page_key,
         locators_version: data.locators_version,
         saved_at: data.saved_at,
         locators: data.locators,
       });
-      void qc.invalidateQueries({ queryKey: keys.archiveLocators(v.key) });
+      void qc.invalidateQueries({ queryKey: keys.pageElements(v.pageKey) });
+      void qc.invalidateQueries({ queryKey: keys.pageTree() });
     },
   });
 }
 
-/** 改一条定位（name/desc/note/enabled）。 */
-export function usePatchLocator() {
+/** 改一条标注（name/desc/note/enabled）。 */
+export function usePatchElement() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (v: { key: string; id: string; body: import("./types").LocatorPatch }) =>
-      api.archiveLocatorPatch(v.key, v.id, v.body),
+    mutationFn: (v: { pageKey: string; id: string; body: import("./types").ElementPatch }) =>
+      api.pageElementPatch(v.pageKey, v.id, v.body),
     onSuccess: (data, v) => {
-      qc.setQueryData(keys.archiveLocators(v.key), data);
+      qc.setQueryData(keys.pageElements(v.pageKey), data);
     },
   });
 }
 
-export function useDeleteLocator() {
+export function useDeleteElement() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (v: { key: string; id: string }) => api.archiveLocatorDelete(v.key, v.id),
+    mutationFn: (v: { pageKey: string; id: string }) => api.pageElementDelete(v.pageKey, v.id),
     onSuccess: (data, v) => {
-      qc.setQueryData(keys.archiveLocators(v.key), data);
+      qc.setQueryData(keys.pageElements(v.pageKey), data);
+      void qc.invalidateQueries({ queryKey: keys.pageTree() });
     },
   });
 }

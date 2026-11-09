@@ -17,6 +17,67 @@ export class ApiError extends Error {
 
 const TIMEOUT_MS = 30_000;
 
+/**
+ * 把后端 `regions` 响应里的 `range` 映射成前端的 `box`。
+ *
+ * ★ 只有这一处转换。线上契约沿用 `range`（它和存储里的 `boxes[archive_key]`
+ *   是同一个东西，MCP 与文档也都这么叫），前端内部统一叫 `box`
+ *   —— 因为在这个界面里它始终是"一块的框"，而 `range` 在中文语境下会被
+ *   读成"范围/区间"，和 `box` 想表达的不是一回事。两套名字各自在自己的边界内
+ *   一致，跨界只在这一行发生。
+ */
+/**
+ * 线上的一块（`range` 是 `boxes[archive_key]` 的原样）。
+ *
+ * ★ 契约沿用 `range`（存储、MCP、文档都用这个名字），前端内部统一叫 `box`。
+ *   转换只在这里发生一次，别在组件里再写一遍 —— 半 `range` 半 `box` 的
+ *   代码最后一定会有一处读错字段，而它的表现是"框画在 0,0"。
+ */
+type WireMember = {
+  sel: string;
+  tag: string;
+  range?: import("./types").RegionBox | null;
+};
+
+type WireRegion = {
+  id: string;
+  name: string;
+  kind: import("./types").RegionKind;
+  signature: string;
+  sel: string;
+  range?: import("./types").RegionBox | null;
+  archives?: string[];
+  members?: WireMember[];
+  shot?: string;
+  why?: string;
+};
+
+/** 线上的一块 → 前端的一块。 */
+function mapScoped(r: WireRegion): import("./types").ScopedRegion {
+  const { range, members, ...rest } = r;
+  const mapped: import("./types").ScopedRegion = {
+    ...rest,
+    // 后端总会给 `archives`（哪些快照有这块的几何）；缺了就当"只有这一屏"
+    archives: rest.archives ?? [],
+    box: range ?? null,
+  };
+  if (members) {
+    mapped.members = members.map((m) => ({
+      sel: m.sel,
+      tag: m.tag,
+      // 成员框同样是按快照分的：这一屏没量过 → null，不拿区域框冒充
+      box: m.range ?? null,
+    }));
+  }
+  return mapped;
+}
+
+/** 把 `regions` 响应里的 `view` 就地换成前端形状。 */
+function normalizeRegions(data: import("./types").PageRegions): import("./types").PageRegions {
+  const view = data.view as unknown as WireRegion[] | undefined;
+  return view ? { ...data, view: view.map(mapScoped) } : data;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
@@ -235,45 +296,119 @@ export const api = {
   /** 冻结视图，与 `/api/traces/{id}/view` 同形。 */
   archiveView: (key: string) => request<import("./types").View>(`/api/archives/${key}/view`),
 
-  /** 归档的区域（人工标注）。没标注过返回空列表，不是 404。 */
-  archiveRegions: (key: string) =>
-    request<import("./types").ArchiveRegions>(`/api/archives/${key}/regions`),
+  // -------------------------------------------------------------------------
+  // URL 级页面（块与标注属于 URL，不属于某一份快照）
+  // -------------------------------------------------------------------------
+  //
+  // ★ 这里**没有** `archiveRegions` / `archiveLocators` 一类的调用：那批端点
+  //   是归档级旧契约的适配器（现在还在，是为了别把没改完的界面打坏）。
+  //   新代码一律走页面级 —— 归档级拿不到"这块在这份快照没标注过"这个状态，
+  //   会把块数少列，那是一个会显示的谎。
 
-  /** 保存区域。**整体替换**：没传的块 = 删掉。 */
-  archiveRegionsSave: (key: string, body: import("./types").RegionsSaveBody) =>
-    request<import("./types").ArchiveRegions>(`/api/archives/${key}/regions`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }),
+  /**
+   * 一个 URL 的完整画像：url（不含 host）/ DOM / 切块（含名称 + 本屏范围）/
+   * 每块可读取的截图地址。
+   *
+   * `archive_key` 留空 = 取该页最新归档。
+   */
+  page: async (
+    pageKey: string,
+    opts: { archiveKey?: string; includeDom?: "none" | "outline" | "elements"; elementsLimit?: number } = {},
+  ) => {
+    const q = new URLSearchParams();
+    if (opts.archiveKey) q.set("archive_key", opts.archiveKey);
+    if (opts.includeDom) q.set("include_dom", opts.includeDom);
+    if (opts.elementsLimit != null) q.set("elements_limit", String(opts.elementsLimit));
+    const body = await request<import("./types").PageDetail>(`/api/pages/${pageKey}?${q}`);
+    // 明细里的 `regions[]` 与 `/regions` 的 `view` 是同一个形状、同一个映射
+    return {
+      ...body,
+      regions: (body.regions as unknown as WireRegion[]).map(mapScoped),
+    };
+  },
 
-  /** 归档的定位（从区域里采集的元素标识）。没采集过返回空列表。 */
-  archiveLocators: (key: string) =>
-    request<import("./types").ArchiveLocators>(`/api/archives/${key}/locators`),
+  /**
+   * 块的**真身**（页面级，含每块的 `boxes`）。
+   *
+   * 带 `archive_key` 时额外返回 `view`：以该快照为视角的投影（本屏的框可能
+   * 是 null）。界面绘制只认 `view`，真身不要直接拿去画框 —— 真身里没有
+   * "当前框"这个概念。
+   *
+   * ★ 线上字段叫 `range`（存储里是 `boxes[archive_key]` 的原样，文档与 MCP
+   *   也用这个名字），前端统一改叫 `box`：这里就做一次映射，别让组件里
+   *   一半 `range` 一半 `box`。**别在组件里再写一遍这个转换**。
+   */
+  pageRegions: async (pageKey: string, archiveKey = "") =>
+    normalizeRegions(
+      await request<import("./types").PageRegions>(
+        `/api/pages/${pageKey}/regions${archiveKey ? `?archive_key=${encodeURIComponent(archiveKey)}` : ""}`,
+      ),
+    ),
 
-  /** 把一批元素采集进某块区域。只补事实，不删本次没传的旧定位。 */
-  archiveCollect: (key: string, regionId: string, items: import("./types").CollectItem[]) =>
+  /**
+   * 保存块集合。**整体替换块集合**，几何只 upsert 本次 `archive_key` 那一份。
+   *
+   * 返回体带 `removed_regions` / `orphaned_elements`：删除是整体替换的副作用，
+   * 必须显示出来，否则"我只是改了个名字"会悄悄删掉块并改变几十条标注的归属。
+   */
+  pageRegionsSave: async (pageKey: string, body: import("./types").PageRegionsSaveBody) =>
+    normalizeRegions(
+      await request<
+        import("./types").PageRegions & { removed_regions: string[]; orphaned_elements: number }
+      >(`/api/pages/${pageKey}/regions`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    ),
+
+  /**
+   * 这个页面的**全部标注**（页面级真身，跨全部快照共用一份）。
+   *
+   * ★ 这是"一个 URL 有哪些标注"，不是"某块区域有哪些元素"。块只是容器：
+   *   按块看就在调用方按 `region_id` 过滤 —— 那正是容器语义，不需要第二套
+   *   数据来源。失去容器的标注（`region_id === ""`）也在这里，它们不能消失。
+   */
+  pageElements: (pageKey: string) =>
+    request<import("./types").PageElements>(`/api/pages/${pageKey}/elements`),
+
+  /**
+   * 把一批元素采集进某块区域。只补事实，不删本次没传的旧标注。
+   *
+   * `archiveKey` = 这批几何来自哪份快照（决定 `observed_in`，进而决定
+   * `page_box` 能不能算）。
+   */
+  pageCollect: (
+    pageKey: string,
+    regionId: string,
+    items: import("./types").CollectItem[],
+    archiveKey = "",
+  ) =>
     request<import("./types").CollectResult>(
-      `/api/archives/${key}/regions/${regionId}/collect`,
+      `/api/pages/${pageKey}/regions/${regionId}/elements`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ items }),
+        body: JSON.stringify({ items, archive_key: archiveKey }),
       },
     ),
 
-  /** 改一条定位的人填字段（只传要改的那几个）。 */
-  archiveLocatorPatch: (key: string, id: string, body: import("./types").LocatorPatch) =>
-    request<import("./types").ArchiveLocators>(`/api/archives/${key}/locators/${id}`, {
+  /** 改一条标注的人填字段（只传要改的那几个）。 */
+  pageElementPatch: (pageKey: string, id: string, body: import("./types").ElementPatch) =>
+    request<import("./types").PageElements>(`/api/pages/${pageKey}/elements/${id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),
 
-  archiveLocatorDelete: (key: string, id: string) =>
-    request<import("./types").ArchiveLocators>(`/api/archives/${key}/locators/${id}`, {
+  pageElementDelete: (pageKey: string, id: string) =>
+    request<import("./types").PageElements>(`/api/pages/${pageKey}/elements/${id}`, {
       method: "DELETE",
     }),
+
+  /** 切块截图地址（直接当 `<img src>` 用，不经 fetch）。 */
+  regionShotUrl: (pageKey: string, regionId: string, archiveKey: string) =>
+    `/api/pages/${pageKey}/regions/${regionId}/shot?archive_key=${encodeURIComponent(archiveKey)}`,
 
   // -------------------------------------------------------------------------
   // MCP 配置面

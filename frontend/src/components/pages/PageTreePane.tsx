@@ -10,7 +10,12 @@ import {
 
 import { Failed, Loading } from "@/components/States";
 import { Flyout, PaneRail } from "@/components/ui/pane";
-import type { ArchiveManifest, PageHostNode, PagePatternNode, PageTree } from "@/lib/api/types";
+import type {
+  PageArchiveManifest,
+  PageHostNode,
+  PagePatternNode,
+  PageTree,
+} from "@/lib/api/types";
 import { navigate } from "@/lib/router";
 import { useState } from "react";
 
@@ -233,6 +238,20 @@ function PatternNode({
         <span className="mono min-w-0 flex-1 truncate text-2xs text-muted-foreground">
           {pattern.path_pattern}
         </span>
+        {/*
+          ★ 块/标注的计数属于 **URL**，所以显示在这个节点上，不显示在归档行上。
+            归档行显示的是"这一屏标了几块"（`box_count`）—— 两个数不一样，
+            各自放在它成立的那一层。
+        */}
+        {pattern.region_count > 0 ? (
+          <span
+            data-tv-page-regioncount={pattern.region_count}
+            className="mono shrink-0 rounded bg-primary/10 px-1 text-[10px] text-primary"
+            title={`这个 URL 共 ${pattern.region_count} 块、${pattern.locator_count} 条标注（跨快照共用一份）`}
+          >
+            {pattern.region_count} 块
+          </span>
+        ) : null}
         <span className="mono shrink-0 text-2xs text-faint-foreground">
           {pattern.archive_count}
         </span>
@@ -256,7 +275,7 @@ function ArchiveRow({
   active,
   onPick,
 }: {
-  archive: ArchiveManifest;
+  archive: PageArchiveManifest;
   active: boolean;
   onPick?: () => void;
 }) {
@@ -268,6 +287,16 @@ function ArchiveRow({
     if (active) ref.current?.scrollIntoView({ block: "nearest" });
   }, [active]);
 
+  /**
+   * ★ 徽章读 `box_count`（这一份快照里有几何的块数），**不是** `region_count`。
+   *
+   * 块属于 URL，所以 `region_count` 是"这一页一共有几块"；把它挂在某一屏上，
+   * 就等于说"这一屏有 5 块"—— 而那 5 块里可能只有 3 块在这一屏量过框。
+   * 实测就是这样：`/v/list/self/:id` 上界面上有 1 块，树里却显示 0，
+   * 因为那个 0 来自另一处历史镜像，跟这一屏的框无关。
+   */
+  const boxes = archive.box_count ?? 0;
+
   return (
     <button
       ref={ref}
@@ -276,7 +305,7 @@ function ArchiveRow({
         navigate(`/pages?arch=${archive.archive_key}`);
         onPick?.();
       }}
-      title={`${archive.label}\n${archive.source_trace_key}`}
+      title={`${archive.label}\n${archive.source_trace_key}\n这一屏标了 ${boxes} 块`}
       className={
         "flex w-full items-start gap-1.5 border-l-2 py-1 pr-2 pl-9 text-left transition-colors " +
         (active ? "border-l-primary bg-primary/10" : "border-l-transparent hover:bg-accent/50")
@@ -289,12 +318,13 @@ function ArchiveRow({
           {archive.missing_resource_count > 0 ? ` · 缺 ${archive.missing_resource_count}` : ""}
         </span>
       </span>
-      {archive.region_count ? (
+      {boxes > 0 ? (
         <span
+          data-tv-archive-boxcount={boxes}
           className="mono mt-0.5 shrink-0 rounded bg-primary/15 px-1 text-[10px] text-primary"
-          title={`已标注 ${archive.region_count} 块区域`}
+          title={`这一屏标了 ${boxes} 块区域`}
         >
-          {archive.region_count} 块
+          {boxes} 块
         </span>
       ) : null}
     </button>

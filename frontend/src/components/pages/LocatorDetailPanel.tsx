@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Check, Eye, EyeOff, Loader2, Trash2, X } from "lucide-react";
 
-import type { ArchiveLocator, ArchiveRegion, RegionKind } from "@/lib/api/types";
+import type { PageElement, RegionKind, ScopedRegion } from "@/lib/api/types";
 import { GrowTextarea } from "@/components/ui/grow-textarea";
 import { PanelShell } from "@/components/ui/panel";
 import { REGION_COLOR, REGION_LABEL } from "@/lib/regions";
@@ -30,8 +30,8 @@ export function LocatorDetailPanel({
   onDelete,
   onClose,
 }: {
-  locator: ArchiveLocator | null;
-  region?: ArchiveRegion | null;
+  locator: PageElement | null;
+  region?: ScopedRegion | null;
   readOnly?: boolean;
   saving?: boolean;
   onSave: (v: { name: string; desc: string; note: string; enabled: boolean }) => void;

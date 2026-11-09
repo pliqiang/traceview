@@ -4,6 +4,7 @@ import urllib.request
 import urllib.parse
 
 from playwright.sync_api import sync_playwright
+from _e2e_cleanup import page_of_archive, restore_page, snapshot_page  # noqa: E402
 
 API = "http://127.0.0.1:9411/api"
 WEB = "http://127.0.0.1:5273"
@@ -23,8 +24,12 @@ key = call("POST", "/traces/7/archives",
            {"frame_id": "frame@main", "seq": 5, "phase": "before"})["archive_key"]
 print("临时归档:", key)
 
+page_key = page_of_archive(key)
+before = snapshot_page(page_key)
+
 try:
-    call("PUT", f"/archives/{key}/regions", {
+    call("PUT", f"/pages/{page_key}/regions", {
+        "archive_key": key,
         "viewport": {"w": 2048, "h": 1031}, "source": "manual",
         "regions": [{"id": "r-t-left", "name": "左侧导航", "kind": "left_rail",
                      "signature": SIG, "sel": "#page-left",

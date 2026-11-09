@@ -1,7 +1,7 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { ExternalLink, Loader2, Pencil } from "lucide-react";
 
-import type { ArchiveRegion, RegionKind } from "@/lib/api/types";
+import type { RegionKind, ScopedRegion } from "@/lib/api/types";
 import { PanelShell } from "@/components/ui/panel";
 import { REGION_COLOR, REGION_LABEL } from "@/lib/regions";
 
@@ -11,13 +11,18 @@ import { REGION_COLOR, REGION_LABEL } from "@/lib/regions";
  * 独立的三条边界（这是"复用到别处"的前提）：
  *
  * 1. **只要数据，不要查询**：`regions` 由调用方传进来。面板不认识
- *    `useArchiveRegions`，所以放进弹框、抽屉、并排对比、浮动面板都能用。
+ *    `usePageRegions`，所以放进弹框、抽屉、并排对比、浮动面板都能用。
  * 2. **只报告意图**：点击 → `onSelect`，眼睛 → `onFocus`。它不导航、不改 URL。
  * 3. **不假设位置**：面板本身 `h-full` 撑满父容器，宽高由调用方定。
  *    需要浮动时套 `MovablePanel`，这里一行不用改。
  *
  * 视觉来自 `ui/panel.tsx` 的 `PanelShell` / `panelRowClass`：三个面板共用同一套
  * 行样式，改一次全都变。
+ *
+ * ★ 收的是**本快照视角**（`ScopedRegion`），其中 `box` 为 null 的那些是
+ *   "这块在这一屏没标注过"。它们必须照样列出来（带一枚说明），而且**可以改名**
+ *   —— 名称与类型属于 URL，跟"这一屏量没量过框"无关。把它们藏起来就是让
+ *   界面上的块数比页面实际少，那是个看不出来的谎。
  */
 export function RegionListPanel({
   regions,
@@ -32,13 +37,13 @@ export function RegionListPanel({
   emptyHint = "还没有区域。点「标注」后在页面上点选或拖框。",
   title = "区域",
 }: {
-  regions: ArchiveRegion[];
+  regions: ScopedRegion[];
   activeId?: string | null;
   loading?: boolean;
-  onSelect: (region: ArchiveRegion) => void;
-  onFocus?: (region: ArchiveRegion) => void;
+  onSelect: (region: ScopedRegion) => void;
+  onFocus?: (region: ScopedRegion & { box: { x: number; y: number; w: number; h: number } }) => void;
   /** 传了才在每行显示一支铅笔：修改这一块的名称/类型。 */
-  onEdit?: (region: ArchiveRegion) => void;
+  onEdit?: (region: ScopedRegion) => void;
   /**
    * 正在编辑的那一块（表单在 `footer` 里）。
    *
@@ -102,8 +107,13 @@ export function RegionListPanel({
                   type="button"
                   data-tvr-regionrow={region.id}
                   data-tvr-regionrow-editing={editing ? "1" : "0"}
+                  data-tvr-regionrow-boxed={region.box ? "1" : "0"}
                   onClick={() => onSelect(region)}
-                  title={`${region.box.w}×${region.box.h} · ${region.sel}`}
+                  title={
+                    region.box
+                      ? `${region.box.w}×${region.box.h} · ${region.sel}`
+                      : `这一屏没有这块的框（在 ${region.archives.length} 份快照里有）· ${region.sel}`
+                  }
                   className="flex min-w-0 flex-1 items-center gap-1.5 px-1 py-1 text-left text-2xs"
                 >
                   <span
@@ -115,8 +125,20 @@ export function RegionListPanel({
                   <span className="min-w-0 flex-1 truncate text-foreground">
                     {region.name || REGION_LABEL[region.kind as RegionKind]}
                   </span>
-                  <span className="shrink-0 text-2xs text-faint-foreground">
-                    {members ? `${members} 元素` : REGION_LABEL[region.kind as RegionKind]}
+                  {/*
+                    ★ 这一屏没框的块**必须显式标出来**。它和"没有这块"是两件事：
+                      前者是"这块在别的快照里标过、这一屏没量"，后者已经不存在。
+                      混成一句"没有区域"会让人去别处找一块其实看得见的块。
+                  */}
+                  <span
+                    className="shrink-0 text-2xs text-faint-foreground"
+                    data-tvr-regionrow-why={region.box ? "" : (region.why ?? "no_box")}
+                  >
+                    {!region.box
+                      ? "这一屏无框"
+                      : members
+                        ? `${members} 元素`
+                        : REGION_LABEL[region.kind as RegionKind]}
                   </span>
                 </button>
                 {onEdit ? (
@@ -143,9 +165,19 @@ export function RegionListPanel({
                 {onFocus ? (
                   <button
                     type="button"
-                    onClick={() => onFocus(region)}
-                    className="shrink-0 rounded p-0.5 text-faint-foreground opacity-0 transition-opacity group-hover:opacity-100 hover:bg-accent hover:text-foreground focus-visible:opacity-100"
-                    title={focusLabel}
+                    onClick={() => {
+                      // ★ 这一屏没框就没有"单独查看"可言：按钮不隐藏（隐藏会让人
+                      //   以为这块不存在），而是给出解释 —— 空点一下没反应最难查。
+                      if (!region.box) return;
+                      onFocus(region as ScopedRegion & { box: NonNullable<ScopedRegion["box"]> });
+                    }}
+                    disabled={!region.box}
+                    className="shrink-0 rounded p-0.5 text-faint-foreground opacity-0 transition-opacity group-hover:opacity-100 hover:bg-accent hover:text-foreground focus-visible:opacity-100 disabled:cursor-not-allowed disabled:opacity-20"
+                    title={
+                      region.box
+                        ? focusLabel
+                        : "这一屏没有这块的框，无法单独查看（换有它的快照）"
+                    }
                   >
                     <ExternalLink className="h-3 w-3" />
                   </button>

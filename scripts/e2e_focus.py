@@ -8,6 +8,7 @@ from playwright.sync_api import sync_playwright
 
 
 from _collect_helpers import collect_and_save  # noqa: E402
+from _e2e_cleanup import page_of_archive, restore_page, snapshot_page  # noqa: E402
 API = "http://127.0.0.1:9411/api"
 WEB = "http://127.0.0.1:5273"
 SIG = "#page-left|left_rail"
@@ -33,10 +34,16 @@ key = call("POST", "/traces/7/archives",
            {"frame_id": "frame@main", "seq": 5, "phase": "before"})["archive_key"]
 print("临时归档:", key)
 
+# ★ 块与标注是 URL 级的：删归档不会带走它们，必须记下跑之前的页面快照再恢复
+page_key = page_of_archive(key)
+before = snapshot_page(page_key)
+print("before:", type(before).__name__, "regions", len(before.get("regions") or []), "locators", len(before.get("locators") or []))
+
 try:
-    call("PUT", f"/archives/{key}/regions", {
+    call("PUT", f"/pages/{page_key}/regions", {
+        "archive_key": key,
         "viewport": {"w": 2048, "h": 1031}, "source": "manual",
-        "regions": [{"id": "r-big", "name": "左侧导航", "kind": "left_rail",
+        "regions": [{"id": "r-t-big", "name": "左侧导航", "kind": "left_rail",
                      "signature": SIG, "sel": "#page-left",
                      "box": {"x": 0, "y": 0, "w": 200, "h": 1031}}],
     })
@@ -118,9 +125,13 @@ try:
         floats_after = page.locator('[data-tv-float="1"]').count()
         print(f"  关闭详情后浮动面板数: {floats_after}")
 
-        before = page.frames[1].evaluate(
+        # ★ 变量名不能叫 `before`：那是 finally 里要恢复的页面快照，
+        #   覆盖掉它 restore_page 就会收到一个 int（实测报
+        #   `'int' object has no attribute 'get'`，而那样一来恢复**静默失败**，
+        #   每跑一次就往共享页面留 10 条 orphan 标注）。
+        marks_before = page.frames[1].evaluate(
             "() => document.querySelectorAll('[data-tv-loc]').length")
-        print("  关闭详情后、点画布前，描框数:", before)
+        print("  关闭详情后、点画布前，描框数:", marks_before)
         if pos:
             page.mouse.click(box["left"] + pos["x"] * scale, box["top"] + pos["y"] * scale)
             page.wait_for_timeout(900)
@@ -183,11 +194,23 @@ try:
         check("全程无 JS 报错", not errors, "; ".join(errors[:2]))
         b.close()
 finally:
+    # ★ 顺序不能反：**先删临时归档，再恢复页面级块/标注**。
+    #   ``delete_archive`` 会级联清掉该快照在所有块里的几何，并把
+    #   ``observed_in`` 指向它的标注标成几何未知 —— 先恢复就等于
+    #   刚写回去的东西马上被抹一遍（实测每跑一次多 10 条 orphan 标注）。
     try:
         call("DELETE", f"/archives/{key}")
         print("临时归档已删除:", key)
     except Exception as exc:
         print("!! 删除失败:", exc)
+    try:
+        restore_page(page_key, before, archive_key=key)
+        print("页面级块与标注已恢复:", page_key)
+    except Exception as exc:
+        import traceback
+
+        traceback.print_exc()
+        print("!! 恢复页面失败:", exc)
 
 fails = [n for n, c, _ in ok if not c]
 print(f"\n{len(ok) - len(fails)}/{len(ok)} 通过")

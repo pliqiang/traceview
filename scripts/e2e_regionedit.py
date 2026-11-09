@@ -11,6 +11,7 @@ import urllib.request
 import urllib.parse
 
 from playwright.sync_api import sync_playwright
+from _e2e_cleanup import page_of_archive, restore_page, snapshot_page  # noqa: E402
 
 API = "http://127.0.0.1:9411/api"
 WEB = "http://127.0.0.1:5273"
@@ -38,6 +39,10 @@ key = call("POST", "/traces/7/archives",
            {"frame_id": "frame@main", "seq": 5, "phase": "before"})["archive_key"]
 print("临时归档:", key)
 
+# ★ 块与标注是 URL 级的：删归档不会带走它们，必须记下跑之前的页面快照再恢复
+page_key = page_of_archive(key)
+before = snapshot_page(page_key)
+
 try:
     # ★ 块数必须是**真实量级**（5 块，不是 16 块）：块一多列表就撑满整列，
     #   "表单紧接末尾"和"表单钉在列底部"看起来一样，断言就成了安慰剂。
@@ -48,7 +53,8 @@ try:
          "box": {"x": 0, "y": 0, "w": 200, "h": 200}}
         for i in range(3)
     ]
-    call("PUT", f"/archives/{key}/regions", {
+    call("PUT", f"/pages/{page_key}/regions", {
+        "archive_key": key,
         "viewport": {"w": 2048, "h": 1031}, "source": "manual",
         "regions": [
             {"id": "r-t-left", "name": "左侧导航", "kind": "left_rail",
@@ -177,7 +183,7 @@ try:
               str(saved_names[:3]))
 
         # 真的落盘了（重新读接口，不信前端）
-        got = call("GET", f"/archives/{key}/regions")
+        got = call("GET", f"/pages/{page_key}/regions")
         names = [r["name"] for r in got["regions"]]
         check("改名已落盘", "改过的名字" in names, str(names[:3]))
 
@@ -189,9 +195,9 @@ try:
         page.wait_for_timeout(1800)
         check("改类型后仍在单块视图", page.locator('[data-tv-stage]').count() == 1
               and "region=" in page.url)
-        check("没有掉出单块（无『没有该区域』提示）",
-              page.locator("text=这个归档里没有该区域").count() == 0)
-        got2 = call("GET", f"/archives/{key}/regions")
+        check("没有掉出单块（无『没有该切块』提示）",
+              page.locator("text=这一页没有该切块").count() == 0)
+        got2 = call("GET", f"/pages/{page_key}/regions")
         hit = [r for r in got2["regions"] if r["id"] == "r-t-left"]
         check("类型已落盘", hit and hit[0]["kind"] == "top_bar",
               hit[0]["kind"] if hit else "missing")
@@ -205,7 +211,7 @@ try:
         page.locator('[data-tvr-popover="1"] button:has-text("取消")').first.click()
         page.wait_for_timeout(600)
         check("取消后表单消失", page.locator('[data-tvr-popover="1"]').count() == 0)
-        got3 = call("GET", f"/archives/{key}/regions")
+        got3 = call("GET", f"/pages/{page_key}/regions")
         check("取消没有落盘",
               "不该保存的名字" not in [r["name"] for r in got3["regions"]])
 
@@ -215,18 +221,27 @@ try:
         page.wait_for_timeout(400)
         page.locator('[data-tvr-popover="1"] button:has-text("删除")').first.click()
         page.wait_for_timeout(1500)
-        got4 = call("GET", f"/archives/{key}/regions")
+        got4 = call("GET", f"/pages/{page_key}/regions")
         check("删除生效", len(got4["regions"]) == n_before - 1,
               f"{n_before} → {len(got4['regions'])}")
 
         check("全程无 JS 报错", not errors, "; ".join(errors[:3]))
         b.close()
 finally:
+    # ★ 顺序不能反：**先删临时归档，再恢复页面级块/标注**。
+    #   ``delete_archive`` 会级联清掉该快照在所有块里的几何，并把
+    #   ``observed_in`` 指向它的标注标成几何未知 —— 先恢复就等于
+    #   刚写回去的东西马上被抹一遍（实测每跑一次多 10 条 orphan 标注）。
     try:
         call("DELETE", f"/archives/{key}")
         print("临时归档已删除:", key)
     except Exception as exc:
         print("!! 删除失败:", exc)
+    try:
+        restore_page(page_key, before, archive_key=key)
+        print("页面级块与标注已恢复:", page_key)
+    except Exception as exc:
+        print("!! 恢复页面失败:", exc)
 
 fails = [n for n, c, _ in ok if not c]
 print(f"\n{len(ok) - len(fails)}/{len(ok)} 通过")

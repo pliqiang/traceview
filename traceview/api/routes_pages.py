@@ -20,6 +20,7 @@ POST   /api/pages/migrate                       显式迁移旧的归档级区�
 GET    /api/pages/{pk}                          四件事：url / DOM / 切块（含名称+范围）/ 截图地址
 GET    /api/pages/{pk}/regions                  块（以某份归档为视角）
 PUT    /api/pages/{pk}/regions                  整体替换块集合
+GET    /api/pages/{pk}/elements                 这一页的全部标注（跨快照一份）
 POST   /api/pages/{pk}/regions/{rid}/elements   批量增改（只补事实）
 PATCH  /api/pages/{pk}/elements/{lid}           改人填字段
 DELETE /api/pages/{pk}/elements/{lid}           删除
@@ -28,8 +29,10 @@ GET    /api/pages/{pk}/regions/{rid}/shot       直接返回 PNG
 
 ★ 没有"单独取切块元素"的端点：切块的**名称 + 范围**就在
 ``GET /api/pages/{pk}`` 的 ``regions[]`` 里（``name`` + ``range``，``range`` 是
-存储里 ``boxes[archive_key]`` 的原样）。元素清单不是切块的属性，要它就走 MCP
-的 ``annotate_element``（那条路径有鉴权与台账）。
+存储里 ``boxes[archive_key]`` 的原样）。要元素清单就走
+``GET /api/pages/{pk}/elements``（全页一份）后按 ``region_id`` 过滤 ——
+"这块里有哪些元素"是**容器的过滤结果**，不是容器的一个属性，为它单开端点
+会让同一份事实有两个来源。MCP 侧的 ``annotate_element(action=list)`` 做的就是这件事。
 """
 from __future__ import annotations
 
@@ -314,8 +317,20 @@ class ScrollBody(BaseModel):
 
 
 class RegionMemberBody(BaseModel):
+    """跨同级元素标注时的一个成员元素。
+
+    ★ 必须有 ``box``：成员的框是拖框标注时**当场量出来**的唯一真值，
+      没有第二处来源（只能重渲染再量一次，而那是另一个数）。少了这个字段，
+      请求体能过 Pydantic 校验、框被静默丢掉，最后存成"成员只有 sel/tag"
+      —— 而读侧完全看不出来是"没传"还是"被吃了"。
+    """
+
     sel: str = Field(default="", max_length=500)
     tag: str = Field(default="", max_length=32)
+    box: RegionBoxBody | None = Field(
+        default=None,
+        description="本快照量出来的框；不传 = 不动该成员已记录的几何",
+    )
 
 
 class RegionBody(BaseModel):
@@ -370,10 +385,20 @@ def put_page_regions(page_key: str, body: RegionsSaveBody):
 
     返回体带 ``removed_regions`` / ``removed_elements``：删除是整体替换的
     副作用，必须说出来。
+
+    ★ 还带 ``view``：与 ``GET .../regions?archive_key=`` 同形。前端保存后要把
+      响应直接写进缓存（否则下一次标注会拿失效前的旧列表，把刚存进去的块
+      当成"没传"再删一遍），而缓存里的形状必须和查询一致 —— 少一个 ``view``
+      会让界面在重新拉取之前**把所有块画成不存在**。
     """
     _page(page_key)
     _safe(body.archive_key, "归档")
-    return services_regions.save_regions(page_key, body.model_dump())
+    saved = services_regions.save_regions(page_key, body.model_dump())
+    return {
+        **saved,
+        "archive_key": body.archive_key,
+        "view": services_pages.regions_view(page_key, body.archive_key),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -415,6 +440,21 @@ def post_collect_elements(page_key: str, region_id: str, body: CollectBody):
     return services_locators.collect(
         page_key, region_id, body.model_dump(), archive_key=body.archive_key, actor="human"
     )
+
+
+@router.get("/pages/{page_key}/elements")
+def get_page_elements(page_key: str):
+    """这一页的**全部**标注（页面级真身，跨快照共用一份）。
+
+    ★ 这是"这个 URL 有哪些标注"，**不是**"这块区域有哪些元素"。后者不是
+      切块的属性：块只是容器，按块看就在调用方按 ``region_id`` 过滤（容器语义
+      本来就该这么用），不需要第二套数据来源、也不需要按区域切分的端点。
+
+    ★ 失去容器的标注（``region_id == ""``，块被删过）**也在这里**：它们是人的
+      判断，不能因为没有容器就从列表里消失。
+    """
+    _page(page_key)
+    return services_locators.read_locators(page_key)
 
 
 @router.patch("/pages/{page_key}/elements/{locator_id}")
