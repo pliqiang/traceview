@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { ArchiveRegion, RegionBox, RegionKind } from "@/lib/api/types";
 import {
@@ -9,15 +9,25 @@ import {
   targetOfElement,
   type RegionTarget,
 } from "@/lib/regions";
+import {
+  documentAtPath,
+  frameOffset,
+  injectPick,
+  type PickMessage,
+} from "@/lib/regions/pick-inject";
 
 /**
  * 区域叠加层。
  *
- * 画在**父窗口**的坐标系里，而不是注入 iframe：
+ * ★ 标注态**不再盖一层透明遮挡层**。原来的做法是在画布上放一个
+ *   `absolute inset-0` 的 div 吃掉鼠标事件，结果页面自己再也收不到事件 ——
+ *   实测标注态下页面内部可滚动区域滚不动（非标注态 `scrollTop` 0→300，
+ *   标注态 0→0），内部 hover、光标、滚动条拖动全部失效。用户的原话是
+ *   "只能点击内部的元素"，根因就是这层遮挡。
  *
- * - 框的位置 = `el.getBoundingClientRect() × scale`，父窗口算得直接；
- * - 标注时需要一层"吃掉鼠标事件"的透明层，否则页面自己的 `onclick` 会先跑
- *   （归档页是允许脚本的），点一下可能触发原站的行为。
+ *   现在照 V2 的做法：往 iframe 文档里**注入监听器**（`lib/regions/pick-inject`），
+ *   页面完全不被遮挡。注入脚本只报告坐标，判定（`targetOfElement` /
+ *   `groupInRect`）仍然只有一份实现，留在父窗口。
  *
  * ★ 已保存的框**不带任何交互**（`pointer-events: none`），只有左上角那枚序号
  *   角标可点（编辑/删除）。框必须只是"套在区域外面的边框"：它一旦吃掉鼠标，
@@ -29,7 +39,8 @@ import {
  *   保存前的改动只活在 `pending` 里，取消即丢弃。
  *
  * 换算：iframe 用 `width=vw; transform: scale(s)` 渲染，所以
- * `视口坐标 = (clientX - iframeRect.left) / s`。
+ * `视口坐标 = (clientX - iframeRect.left) / s`。注入的消息给的是**页面坐标**，
+ * 展示时统一乘 `scale`。
  */
 
 export interface HoverState {
@@ -202,53 +213,28 @@ export function RegionOverlay({
   /** 拖框时"松手会落成什么"的实时预览（已吸附到 DOM 元素）。 */
   const [snap, setSnap] = useState<{ box: RegionBox; label: string } | null>(null);
   const hostRef = useRef<HTMLDivElement>(null);
-  /** 按下时的起点（client 坐标 + 预览台坐标），null = 没在拖。 */
-  const dragRef = useRef<{ cx: number; cy: number; x: number; y: number } | null>(null);
+  /** 按下时的起点（**页面坐标**，配合注入消息用），null = 没在拖。 */
+  const dragRef = useRef<{ x: number; y: number; shift: boolean } | null>(null);
+  /** 拖框手势里已经移动了多少像素（页面坐标）：小于阈值算"点击"。 */
+  const movedRef = useRef(0);
   /** 吸附预览的节流：归档页上千节点，逐帧全量算会把手感拖成幻灯片。 */
   const lastSnapRef = useRef(0);
   /** 最近一次的拖框（计算排在定时器里，必须用最新值，不能用捕获的旧值）。 */
   const previewRectRef = useRef<RegionBox | null>(null);
   const snapTimerRef = useRef<number | null>(null);
+  /** 最近一次处理的注入消息序号：同一帧里 move 会重复来，去掉重复的。 */
+  const lastSeqRef = useRef<string>("");
 
-  const pointInHost = (clientX: number, clientY: number) => {
-    const rect = hostRef.current?.getBoundingClientRect();
-    if (!rect) return { x: 0, y: 0 };
-    return { x: clientX - rect.left, y: clientY - rect.top };
-  };
 
-  const elementAt = useCallback(
-    (clientX: number, clientY: number): Element | null => {
-      const frame = iframe.current;
-      const doc = frame?.contentDocument;
-      if (!frame || !doc || scale <= 0) return null;
-      const rect = frame.getBoundingClientRect();
-      const x = (clientX - rect.left) / scale;
-      const y = (clientY - rect.top) / scale;
-      if (x < 0 || y < 0 || x > rect.width / scale || y > rect.height / scale) return null;
-      const el = doc.elementFromPoint(x, y);
-      if (!el || el === doc.documentElement || el === doc.body) return null;
-      return el;
-    },
-    [iframe, scale],
-  );
-
-  const hoverAt = (e: React.PointerEvent) => {
-    const raw = elementAt(e.clientX, e.clientY);
-    if (!raw) {
-      setHover(null);
-      return;
-    }
-    // Shift 时预览的是"上一层容器"：所见即所点，不会点完才发现跳过头
-    const target = targetOfElement(e.shiftKey ? parentRegion(raw) : raw);
-    const state = describe(target);
-    setHover(e.shiftKey ? { ...state, tag: `↑ ${state.tag}` } : state);
-  };
-
-  const draggedRect = (drag: { x: number; y: number }, p: { x: number; y: number }): RegionBox => ({
-    x: Math.min(drag.x, p.x) / scale,
-    y: Math.min(drag.y, p.y) / scale,
-    w: Math.abs(p.x - drag.x) / scale,
-    h: Math.abs(p.y - drag.y) / scale,
+  /**
+   * 注入消息携带的是**页面坐标**（那个文档自己的 px）。画到父窗口要乘 `scale`，
+   * 吸附/命中判定则直接用页面坐标 —— 和区域框、描框同一套。
+   */
+  const draggedRect = (from: { x: number; y: number }, p: { x: number; y: number }): RegionBox => ({
+    x: Math.min(from.x, p.x),
+    y: Math.min(from.y, p.y),
+    w: Math.abs(p.x - from.x),
+    h: Math.abs(p.y - from.y),
   });
 
   const snapLabel = (target: RegionTarget): string => {
@@ -300,86 +286,121 @@ export function RegionOverlay({
     previewRectRef.current = null;
   };
 
-  const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!annotating || !onPick || e.button !== 0) return;
-    // 不让浏览器开始选文字/拖拽，否则拖框会变成选字
-    e.preventDefault();
-    const p = pointInHost(e.clientX, e.clientY);
-    dragRef.current = { cx: e.clientX, cy: e.clientY, x: p.x, y: p.y };
-    e.currentTarget.setPointerCapture(e.pointerId);
+  /**
+   * 注入消息的总入口。**所有坐标都是页面坐标**（该文档自己的 px）。
+   *
+   * ★ 只做判定，不碰事件：页面本身完全没被遮挡，滚动/hover/光标都照旧。
+   */
+  const onInject = useCallback(
+    (m: PickMessage) => {
+      if (!annotating || !onPick) return;
+      // 同一事件可能在多个文档里各触发一次（捕获阶段穿透嵌套帧），
+      // 用「帧路径 + 序号」组合去重；只比序号会误伤其它帧的消息。
+      const key = `${m.framePath.join(".")}|${m.seq}`;
+      if (key === lastSeqRef.current) return;
+      lastSeqRef.current = key;
+
+      const root = iframe.current?.contentDocument ?? null;
+      const doc = documentAtPath(root, m.framePath);
+      if (!doc || scale <= 0) return;
+      // 嵌套帧的坐标要加回偏移，才能和区域框/描框对上
+      const off = frameOffset(root, m.framePath);
+      const page = { x: m.x + off.x, y: m.y + off.y };
+
+      const elAt = (): Element | null => {
+        const el = doc.elementFromPoint(m.x, m.y);
+        if (!el || el === doc.documentElement || el === doc.body) return null;
+        return el;
+      };
+
+      if (m.kind === "hover") {
+        const el = elAt();
+        setHover(el ? describe(targetOfElement(m.shift ? parentRegion(el) : el)) : null);
+        return;
+      }
+
+      if (m.kind === "down") {
+        dragRef.current = { x: page.x, y: page.y, shift: m.shift };
+        movedRef.current = 0;
+        setMarquee(null);
+        setSnap(null);
+        clearSnapTimer();
+        lastSnapRef.current = 0;
+        return;
+      }
+
+      const drag = dragRef.current;
+      if (!drag) return;
+
+      if (m.kind === "move") {
+        const dx = Math.abs(page.x - drag.x);
+        const dy = Math.abs(page.y - drag.y);
+        movedRef.current = Math.max(movedRef.current, Math.max(dx, dy));
+        // 5px 以内还当"点击"：手抖不该把点选变成框选
+        if (movedRef.current < 5) return;
+        setMarquee({
+          x: Math.round(Math.min(drag.x, page.x)),
+          y: Math.round(Math.min(drag.y, page.y)),
+          w: Math.round(Math.abs(page.x - drag.x)),
+          h: Math.round(Math.abs(page.y - drag.y)),
+        });
+        previewSnap(draggedRect(drag, page));
+        return;
+      }
+
+      // up：落定
+      dragRef.current = null;
+      setMarquee(null);
+      setSnap(null);
+      clearSnapTimer();
+
+      const rect = draggedRect(drag, page);
+      if (rect.w >= 6 && rect.h >= 6) {
+        const target = groupInRect(doc, rect);
+        if (target) {
+          onPick(target, page);
+          return;
+        }
+        // 框里没有大小相当的元素（拖在大块空白里）→ 退化成框中心那一个元素
+        const el = doc.elementFromPoint(rect.x + rect.w / 2, rect.y + rect.h / 2);
+        if (el && el !== doc.documentElement && el !== doc.body) {
+          onPick(targetOfElement(el), page);
+        }
+        return;
+      }
+
+      const el = elAt();
+      if (!el) return;
+      onPick(targetOfElement(drag.shift ? parentRegion(el) : el), page);
+    },
+    [annotating, onPick, iframe, scale],
+  );
+
+  /**
+   * 标注态挂注入，退出就摘干净。
+   *
+   * ★ 依赖只有 `annotating` / iframe：`onInject` 每次渲染都是新函数，
+   *   放进依赖会每次重渲染都摘了再挂一遍（拖框拖到一半监听器被换掉）。
+   *   所以用 ref 转一层。
+   */
+  const injectRef = useRef(onInject);
+  injectRef.current = onInject;
+  useEffect(() => {
+    if (!annotating) return;
+    const doc = iframe.current?.contentDocument;
+    if (!doc) return;
+    return injectPick(doc, (m) => injectRef.current(m), []);
+  }, [annotating, iframe]);
+
+  // 退出标注：清掉所有预览状态（注入监听器由上面的 effect 负责摘）
+  useEffect(() => {
+    if (annotating) return;
     setHover(null);
     setMarquee(null);
     setSnap(null);
     clearSnapTimer();
-    lastSnapRef.current = 0;
-  };
-
-  const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!annotating) return;
-    const drag = dragRef.current;
-    if (!drag) {
-      hoverAt(e);
-      return;
-    }
-    // 5px 以内还当"点击"：手抖不该把点选变成框选
-    if (Math.abs(e.clientX - drag.cx) < 5 && Math.abs(e.clientY - drag.cy) < 5) return;
-    const p = pointInHost(e.clientX, e.clientY);
-    setMarquee({
-      x: Math.round(Math.min(drag.x, p.x)),
-      y: Math.round(Math.min(drag.y, p.y)),
-      w: Math.round(Math.abs(p.x - drag.x)),
-      h: Math.round(Math.abs(p.y - drag.y)),
-    });
-    previewSnap(draggedRect(drag, p));
-  };
-
-  const onPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!annotating || !onPick) return;
-    const drag = dragRef.current;
     dragRef.current = null;
-    try {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    } catch {
-      /* 指针已经没了，忽略 */
-    }
-    if (!drag) return;
-
-    const p = pointInHost(e.clientX, e.clientY);
-    const w = Math.abs(p.x - drag.x);
-    const h = Math.abs(p.y - drag.y);
-    setMarquee(null);
-    setSnap(null);
-    clearSnapTimer();
-
-    if (w >= 6 && h >= 6) {
-      const doc = iframe.current?.contentDocument;
-      if (!doc || scale <= 0) return;
-      const rect = draggedRect(drag, p);
-      // 框选：吸附到框里的 DOM 元素（多个同级元素取并集，框住整块就还是那一块）
-      const target = groupInRect(doc, rect);
-      if (target) {
-        onPick(target, p);
-        return;
-      }
-      // 框里没有大小相当的元素（比如拖在大块空白里）→ 退化成**框中心**那一个元素
-      const cx = iframe.current!.getBoundingClientRect().left + (rect.x + rect.w / 2) * scale;
-      const cy = iframe.current!.getBoundingClientRect().top + (rect.y + rect.h / 2) * scale;
-      const fallback = elementAt(cx, cy);
-      if (fallback) onPick(targetOfElement(fallback), p);
-      return;
-    }
-
-    const el = elementAt(e.clientX, e.clientY);
-    if (!el) return;
-    onPick(targetOfElement(e.shiftKey ? parentRegion(el) : el), p);
-  };
-
-  const cancelDrag = () => {
-    dragRef.current = null;
-    setMarquee(null);
-    setSnap(null);
-    clearSnapTimer();
-  };
+  }, [annotating]);
 
   const editingRegion = editing ? regions.find((r) => r.id === editing.id) : undefined;
   const editingColor = editingRegion
@@ -389,18 +410,12 @@ export function RegionOverlay({
   return (
     <div
       ref={hostRef}
+      data-tvr-overlay="1"
       className="absolute inset-0"
       style={{
-        cursor: annotating ? "crosshair" : "default",
-        pointerEvents: annotating ? "auto" : "none",
-        touchAction: "none",
-      }}
-      onPointerDown={onPointerDown}
-      onPointerMove={onPointerMove}
-      onPointerUp={onPointerUp}
-      onPointerCancel={cancelDrag}
-      onPointerLeave={() => {
-        if (!dragRef.current) setHover(null);
+        // ★ 整层**永不接收鼠标事件**：事件走 iframe 内部的注入监听器。
+        //   这一层只负责画框（框本身也都 pointer-events:none，只有角标例外）。
+        pointerEvents: "none",
       }}
     >
       {/* 已保存 / 草稿的区域框：只有边框，不吃鼠标 */}

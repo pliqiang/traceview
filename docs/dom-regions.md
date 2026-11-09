@@ -404,9 +404,51 @@ locators.json  定位（selector + 归属 + 描述）   -- 人挑的 / 采集的
 
 整页视图不描框 —— 那里已经有区域框和标注态，再叠一层会让"我在标什么"变模糊。
 
+#### 6.5.7 切块里点元素 → 选中对应的定位
+
+单块视图里点画布上的元素，右侧定位列表会选中它对应的那一条（并打开详情）。
+
+- 判据用 `stableSelector`（**和采集时同一个函数**）。用别的比对会出现
+  "同一个元素算出两个 selector，于是永远选不中"。
+- 从点中的元素**往上找 6 层**：点到的多半是元素内部的 `span`/`img`，
+  定位记的是外层。
+- 点中的不是任何定位时**不报错**，但在状态栏说一句
+  "这个元素不是这块的定位（可能是容器或没采集过）" —— 点了没反应会被当成坏了。
+- 这一层的点击是**安全的**：单块视图里 iframe 本来就是 `pointer-events: none`
+  （只读预览），再盖一层接受点击不减少任何能力。整页标注态**没有**这层。
+
+### 6.6 标注态：注入 iframe，不再盖遮挡层
+
+**踩过的坑**：原来标注态在画布上盖一个 `absolute inset-0` 的透明 div 来收
+鼠标事件。结果是**页面自己再也收不到事件** —— 实测标注态下页面内部可滚动
+区域滚不动（非标注态 `scrollTop` 0→300，标注态 0→0），页面内部的 hover、
+光标、滚动条拖动全部失效。用户的原话是"只能点击内部的元素"，根因就是这层。
+
+参考 V2 `lib/annotate/script.ts` 的 `injectPickScriptIntoDocument`，改成往
+iframe 文档里**注入监听器**（`lib/regions/pick-inject.ts` 的 `injectPick`）。
+
+| 项 | 做法 |
+|---|---|
+| 谁收事件 | iframe 文档自己（`mousemove` / `mousedown` / `mouseup` / `click`，全部捕获阶段） |
+| 叠加层 | `pointer-events: none`，**只画框**，永不接收鼠标 |
+| 判定逻辑 | 仍在父窗口一份（`targetOfElement` / `groupInRect` / `boxOf`）；注入脚本**只报告坐标** |
+| 坐标 | 消息带 `framePath`（逐层下钻的 iframe 下标）；`frameOffset` 把嵌套帧偏移加回顶层页面坐标 |
+| 拖框时选字 | 给 `documentElement` 加 `user-select: none`，退出时恢复；**不** `preventDefault` 在 mousedown 上（那会让滚动条拖不动） |
+| 页面被导航走 | 只在 `click` 上 `preventDefault + stopPropagation` |
+
+★ **判断"是否在拖"必须用 `e.buttons`，不能用自己维护的"按下过没有"变量**：
+实测按下后所有 move 都被当成 hover 上报（父窗口收到 `hover 13 + down 1`，
+没有一条 move），拖框永远成不了组 —— 因为按下点可能落在父窗口叠加层上或
+另一个帧里，本帧根本没收到那个 `down`。`buttons` 是浏览器给的按键位图，
+跨帧一致。
+
+★ **消息序号必须跨帧共享**：每个文档各有一个从 0 开始的计数器时，父窗口的
+去重判断会把第二帧之后的所有消息当重复丢掉（症状同上：只有第一条能到达）。
 
 
-### 6.6 API 也支持"只要部分"（未做，保留设计）
+
+
+### 6.7 API 也支持"只要部分"（未做，保留设计）
 
 ```
 GET /api/archives/{key}/regions

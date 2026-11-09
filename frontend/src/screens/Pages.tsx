@@ -405,6 +405,57 @@ export function Pages() {
     setHoveredLocatorId(null);
   }, [focused?.id]);
 
+  /**
+   * 切块视图里**点击画布上的元素 → 选中它对应的定位行**。
+   *
+   * 和区域标注态是两件事：那边是"标一块"，这里是"这是哪条定位"。
+   * 命中判据用 `stableSelector`（和采集时同一个函数）—— 采集写进去的就是它，
+   * 用别的函数比对会出现"同一个元素算出两个 selector，于是永远选不中"。
+   *
+   * ★ 点中的元素可能**不是**某条定位（容器、纯布局 div、没采过的元素）。
+   *   那就什么都不选，并且**不报错**——用户只是点在空白上，不是出错。
+   *   但如果这一块有定位而一个都对不上，要给出可见反馈，否则"点了没反应"
+   *   会让人以为是坏了。
+   */
+  const handleCanvasClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!focused || !regionLocators.length) return;
+    const frame = iframeRef.current;
+    const doc = frame?.contentDocument;
+    if (!frame || !doc || scale <= 0) return;
+    const fr = frame.getBoundingClientRect();
+    const x = (e.clientX - fr.left) / scale;
+    const y = (e.clientY - fr.top) / scale;
+    if (x < 0 || y < 0 || x > fr.width / scale || y > fr.height / scale) return;
+    const el = doc.elementFromPoint(x, y);
+    if (!el || el === doc.documentElement || el === doc.body) return;
+
+    // 从点中的元素往上找：点到的多半是元素内部的 span/img，定位记的是外层
+    let node: Element | null = el;
+    for (let i = 0; i < 6 && node; i += 1) {
+      const sel = (() => {
+        try {
+          return stableSelector(node!);
+        } catch {
+          return "";
+        }
+      })();
+      const hit = sel ? regionLocators.find((l) => l.selector === sel) : undefined;
+      if (hit) {
+        setActiveLocatorId(hit.id);
+        if (!placedDetailRef.current) {
+          setDetailPos(placeDetailBeside(locPos, locDocked ? LOC_DOCK_W : 0));
+          placedDetailRef.current = true;
+        }
+        setShowDetail(true);
+        return;
+      }
+      node = node.parentElement;
+    }
+
+    setCollectNote("这个元素不是这块的定位（可能是容器或没采集过）");
+    window.setTimeout(() => setCollectNote(null), 2400);
+  };
+
   /** 采集当前区域里的元素：几何在 iframe 里现算，父窗口不知道坐标。 */
   const handleCollect = () => {
     if (!focused || !selected) return;
@@ -999,13 +1050,27 @@ export function Pages() {
                       ★ 描框本身是注入 iframe 的 outline，返回 null，不参与布局。
                     */}
                     {focused ? (
-                      <LocatorOutline
-                        iframe={iframeRef}
-                        locators={regionLocators}
-                        activeId={activeLocatorId}
-                        showAll={outlineAll}
-                        onResult={setMarkResult}
-                      />
+                      <>
+                        <LocatorOutline
+                          iframe={iframeRef}
+                          locators={regionLocators}
+                          activeId={activeLocatorId}
+                          showAll={outlineAll}
+                          onResult={setMarkResult}
+                        />
+                        {/*
+                          单块视图里 iframe 本来就是 `pointer-events: none`（只读预览），
+                          所以再盖一层接受点击**不减少任何能力**：它只用来回答
+                          "我点的是哪条定位"。
+                          整页标注态**没有**这层 —— 那里页面必须能自己收事件。
+                        */}
+                        <div
+                          data-tv-locpick="1"
+                          className="absolute inset-0"
+                          style={{ cursor: "pointer" }}
+                          onClick={handleCanvasClick}
+                        />
+                      </>
                     ) : null}
 
                     {/* 单块视图里不放叠加层/弹框：那块就是全部内容，再画框只会挡视线 */}
