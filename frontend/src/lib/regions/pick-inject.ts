@@ -46,6 +46,16 @@ export function injectPick(
   onMessage: (m: PickMessage) => void,
   framePath: number[] = [],
   seqRef: { v: number } = { v: 0 },
+  /**
+   * 是否**接管**点击（拦掉页面自己的跳转/提交）。
+   *
+   * 标注态要接管：那是在给页面画框，点一下把归档页导航走就全丢了。
+   * 切块展示态也要接管**导航**，但要让页面自己的交互跑：
+   * 实测不拦的话，点一个 `<a href>` 会把整个归档页导航走 —— 描框、采集结果
+   * 全没了（`page.frames[1]` 直接换成另一个文档）。所以这里拆成两件事：
+   * 见下方 `blockNavigation`。
+   */
+  takeOverClicks = true,
 ): () => void {
   const post = (kind: PickMessage["kind"], e: MouseEvent) => {
     onMessage({
@@ -86,14 +96,23 @@ export function injectPick(
     if (e.button !== 0) return;
     post("down", e);
   };
-
   // up 不依赖本帧是否收到过 down：父窗口可能先收到 down，也可能只收到 up
   const onUp = (e: MouseEvent) => post("up", e);
 
   const onClick = (e: MouseEvent) => {
-    // 拦住归档页自己的跳转/提交：预览被导航走就再也回不来了
-    e.preventDefault();
-    e.stopPropagation();
+    // ★ 拦导航必须**无条件**做，和"是否接管交互"是两件事。
+    //   实测：展示态放行 click 后，点一个 `<a href>` 把归档页整个导航走
+    //   （`page.frames[1]` 换成另一个文档，之前那条 selector 在文档里再也
+    //   找不到，描框全空 —— 看起来像"描框坏了"，实际是预览被导航掉了）。
+    //   归档是**只读副本**，任何跳转都只会离开这一屏，没有一次是用户想要的。
+    const href = (e.target as HTMLElement | null)?.closest?.("a[href]") as
+      | HTMLAnchorElement
+      | null;
+    const isNav = Boolean(href && !href.getAttribute("href")?.startsWith("#"));
+    if (isNav || takeOverClicks) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
   };
 
   doc.addEventListener("mousemove", onMove, true);
@@ -109,11 +128,13 @@ export function injectPick(
   if (!doc.getElementById(STYLE_ID)) {
     const style = doc.createElement("style");
     style.id = STYLE_ID;
-    // 光标提示放在这里，不用父窗口去改 iframe 的 cursor
-    style.textContent =
-      '[data-tv-picking="1"] *{cursor:crosshair !important}' +
-      '[data-tv-picking="1"] a,' +
-      '[data-tv-picking="1"] button{cursor:crosshair !important}';
+    // 光标提示放在这里，不用父窗口去改 iframe 的 cursor。
+    // ★ 展示态不改成 crosshair：那里不是"框选"，只是点一下认元素。
+    style.textContent = takeOverClicks
+      ? '[data-tv-picking="1"] *{cursor:crosshair !important}' +
+        '[data-tv-picking="1"] a,' +
+        '[data-tv-picking="1"] button{cursor:crosshair !important}'
+      : "";
     (doc.head ?? root).appendChild(style);
   }
 
@@ -127,7 +148,9 @@ export function injectPick(
     } catch {
       sub = null; // 跨源：注入不了，跳过
     }
-    if (sub) inner.push(injectPick(sub, onMessage, [...framePath, i], seqRef));
+    if (sub) {
+      inner.push(injectPick(sub, onMessage, [...framePath, i], seqRef, takeOverClicks));
+    }
   }
 
   return () => {

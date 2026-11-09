@@ -19,6 +19,7 @@ import { ArchiveCanvas } from "@/components/pages/ArchiveCanvas";
 import { LocatorDetailPanel } from "@/components/pages/LocatorDetailPanel";
 import { LocatorLinkOverlay } from "@/components/pages/LocatorLinkOverlay";
 import { LocatorOutline } from "@/components/pages/LocatorOutline";
+import { LocatorPick } from "@/components/pages/LocatorPick";
 import { LocatorListPanel } from "@/components/pages/LocatorListPanel";
 import { PageTreePane } from "@/components/pages/PageTreePane";
 import { RegionListPanel } from "@/components/pages/RegionListPanel";
@@ -412,49 +413,47 @@ export function Pages() {
    * 命中判据用 `stableSelector`（和采集时同一个函数）—— 采集写进去的就是它，
    * 用别的函数比对会出现"同一个元素算出两个 selector，于是永远选不中"。
    *
+   * ★ 事件来源是**注入 iframe 的监听器**（`LocatorPick`），不是画布上的遮挡层。
+   *   遮挡层会把 iframe 的鼠标事件全吃掉（页面内部滚不动、悬停失效），
+   *   这条弯路已经走过两次。
+   *
    * ★ 点中的元素可能**不是**某条定位（容器、纯布局 div、没采过的元素）。
    *   那就什么都不选，并且**不报错**——用户只是点在空白上，不是出错。
    *   但如果这一块有定位而一个都对不上，要给出可见反馈，否则"点了没反应"
    *   会让人以为是坏了。
    */
-  const handleCanvasClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!focused || !regionLocators.length) return;
-    const frame = iframeRef.current;
-    const doc = frame?.contentDocument;
-    if (!frame || !doc || scale <= 0) return;
-    const fr = frame.getBoundingClientRect();
-    const x = (e.clientX - fr.left) / scale;
-    const y = (e.clientY - fr.top) / scale;
-    if (x < 0 || y < 0 || x > fr.width / scale || y > fr.height / scale) return;
-    const el = doc.elementFromPoint(x, y);
-    if (!el || el === doc.documentElement || el === doc.body) return;
+  const handleCanvasPick = useCallback(
+    (el: Element | null) => {
+      if (!focused || !regionLocators.length) return;
+      if (!el) return;
 
-    // 从点中的元素往上找：点到的多半是元素内部的 span/img，定位记的是外层
-    let node: Element | null = el;
-    for (let i = 0; i < 6 && node; i += 1) {
-      const sel = (() => {
-        try {
-          return stableSelector(node!);
-        } catch {
-          return "";
+      // 从点中的元素往上找：点到的多半是元素内部的 span/img，定位记的是外层
+      let node: Element | null = el;
+      for (let i = 0; i < 6 && node; i += 1) {
+        const sel = (() => {
+          try {
+            return stableSelector(node!);
+          } catch {
+            return "";
+          }
+        })();
+        const hit = sel ? regionLocators.find((l) => l.selector === sel) : undefined;
+        if (hit) {
+          // ★ 这里**不自动打开详情面板**。点画布是为了"看这块图上的元素是哪条"，
+          //   而详情面板浮在画布上方（实测 296×430 盖住画布中段）——
+          //   一打开就把下一次点击挡住，形成"点一次画布就再也点不了画布"。
+          //   想看详情就点列表行（那边才自动展开）。
+          setActiveLocatorId(hit.id);
+          return;
         }
-      })();
-      const hit = sel ? regionLocators.find((l) => l.selector === sel) : undefined;
-      if (hit) {
-        setActiveLocatorId(hit.id);
-        if (!placedDetailRef.current) {
-          setDetailPos(placeDetailBeside(locPos, locDocked ? LOC_DOCK_W : 0));
-          placedDetailRef.current = true;
-        }
-        setShowDetail(true);
-        return;
+        node = node.parentElement;
       }
-      node = node.parentElement;
-    }
 
-    setCollectNote("这个元素不是这块的定位（可能是容器或没采集过）");
-    window.setTimeout(() => setCollectNote(null), 2400);
-  };
+      setCollectNote("这个元素不是这块的定位（可能是容器或没采集过）");
+      window.setTimeout(() => setCollectNote(null), 2400);
+    },
+    [focused, regionLocators, locPos, locDocked],
+  );
 
   /** 采集当前区域里的元素：几何在 iframe 里现算，父窗口不知道坐标。 */
   const handleCollect = () => {
@@ -1040,7 +1039,7 @@ export function Pages() {
                     window={win}
                     scale={scale}
                     scroll={!focused && zoom === "1"}
-                    interactive={!focused}
+                    interactive
                   >
                     {/*
                       ★ 定位描框挂在**这道门禁之外**：下面那组（区域叠加层/标注弹框）
@@ -1059,17 +1058,14 @@ export function Pages() {
                           onResult={setMarkResult}
                         />
                         {/*
-                          单块视图里 iframe 本来就是 `pointer-events: none`（只读预览），
-                          所以再盖一层接受点击**不减少任何能力**：它只用来回答
-                          "我点的是哪条定位"。
-                          整页标注态**没有**这层 —— 那里页面必须能自己收事件。
+                          ★ 这里**没有**任何遮挡层。上一版为"点元素选中定位"
+                            盖了一层 `absolute inset-0` 的 div，结果和标注态
+                            一模一样的毛病：iframe 的鼠标事件全被吃掉，页面内部
+                            滚动/悬停/滚动条拖动全废。
+                            现在改成 `LocatorPick`：往 iframe 文档注入监听，
+                            只报告"点到哪儿了"，页面本身完全不被遮挡。
                         */}
-                        <div
-                          data-tv-locpick="1"
-                          className="absolute inset-0"
-                          style={{ cursor: "pointer" }}
-                          onClick={handleCanvasClick}
-                        />
+                        <LocatorPick iframe={iframeRef} onPick={handleCanvasPick} />
                       </>
                     ) : null}
 
