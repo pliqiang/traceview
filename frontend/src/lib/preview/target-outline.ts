@@ -280,6 +280,12 @@ export interface LocatorMark {
   selector: string;
   /** 已停用：框要弱化，但**不隐藏**（列表里还看得见它）。 */
   disabled?: boolean;
+  /**
+   * 这一条在列表里的编号（1 起）。**必须由调用方给**：
+   * 编号得和右侧列表一致，而列表的顺序属于调用方，描框层不该自己猜。
+   * 不传就不画编号（只有框）。
+   */
+  num?: number;
 }
 
 export interface LocatorMiss {
@@ -293,19 +299,9 @@ export interface LocatorMiss {
   reason: "none" | "ambiguous";
 }
 
-export interface LocatorMarkBox {
-  id: string;
-  selector: string;
-  /** 元素在自己文档里的矩形（页面坐标，未乘展示缩放）。 */
-  rect: { x: number; y: number; w: number; h: number };
-  /** 元素所在的文档，连线换算时要拿它的 frame 去对。 */
-  frame: Document;
-}
-
 export interface LocatorMarkResult {
   marked: number;
   missing: LocatorMiss[];
-  boxes: LocatorMarkBox[];
 }
 
 const LOC_STYLE_ID = "tv-locator-mark";
@@ -316,6 +312,16 @@ const LOC_STYLE_ID = "tv-locator-mark";
  * ★ 停用项用**虚线 + 半透明描边**，绝不给元素加 `opacity` —— 那会把页面本身
  *   画淡，等于篡改预览内容（用户会以为那一块在归档里本来就是淡的）。
  *   只有"框"变淡，元素像素不动。
+ *
+ * ★ 编号是**子元素徽章**，不是 `::before` 伪元素：
+ *   · `outline` 只能画线、画不了文字，编号必须另外落一个元素；
+ *   · 伪元素要求元素本身能承载子内容（`<img>` / `<input>` 这类空元素不行），
+ *     而定位里恰好有大量 `img` / `input` —— 伪元素方案会在那一半上静默失效。
+ *   徽章用 `position:absolute` 需要一个 `position` 非 static 的包含块。
+ *   **不改元素自己的 position**（那会改变页面布局）：改为在它外面套一层
+ *   零尺寸的锚点 div，绝对定位的徽章挂在这个锚点上。锚点 `display:contents`
+ *   不行（没有盒子就没有包含块），所以用 `position:absolute; width:0; height:0`
+ *   并**不插入到元素的父链中间**，只是把一个定位上下文放在元素左上角。
  */
 const LOC_CSS =
   '[data-tv-loc="1"]{' +
@@ -330,6 +336,31 @@ const LOC_CSS =
   '[data-tv-loc-off="1"]{' +
   "outline-style:dashed !important;" +
   "outline-color:rgba(99,102,241,.45) !important;" +
+  "}" +
+  // 编号徽章本体。左右/上下由 JS 按**视口坐标**写进 inline style。
+  //
+  // ★ 为什么用 `fixed` + 视口坐标，而不是 `absolute` + 文档坐标（第一版就是那样，
+  //   实测是错的）：归档页里的侧栏是 `position: fixed` 的，页面滚 64px 后元素
+  //   的 `rect.top` 仍是 8 —— 元素没动，而 `absolute` 徽章跟着文档往上走了 64px，
+  //   编号直接漂到别的元素头上。`fixed` 徽章 + 每次按元素当前 rect 重算，
+  //   fixed / sticky / 普通滚动内容三种情况用的是同一套算法，不需要分别判断。
+  '[data-tv-locnum]{' +
+  "position:fixed;" +
+  "min-width:14px;height:14px;padding:0 3px;box-sizing:border-box;" +
+  "display:flex;align-items:center;justify-content:center;" +
+  "font:600 10px/1 ui-monospace,SFMono-Regular,Menlo,monospace;" +
+  "color:#fff;background:#6366f1;" +
+  "border-radius:2px;" +
+  "box-shadow:0 1px 2px rgba(0,0,0,.35);" +
+  "pointer-events:none;" +
+  "z-index:2147483647;" +
+  "}" +
+  '[data-tv-locnum="active"]{' +
+  "background:#f97316;" +
+  "height:16px;min-width:16px;font-size:11px;" +
+  "}" +
+  '[data-tv-locnum="off"]{' +
+  "background:rgba(99,102,241,.45);" +
   "}";
 
 /** 清掉上一次的所有标记（标记可能散落在多个文档里）。 */
@@ -339,11 +370,88 @@ function clearMarks(doc: Document): void {
       el.removeAttribute(attr);
     }
   }
+  // 编号徽章是独立节点，直接删掉（它们是注入的，不是页面自己的内容）
+  for (const el of Array.from(doc.querySelectorAll("[data-tv-locnum]"))) {
+    el.remove();
+  }
   // 递归进子帧：跨帧标记清了上一帧才干净
   for (const frame of Array.from(doc.querySelectorAll("iframe"))) {
     const inner = safeDocument(frame);
     if (inner) clearMarks(inner);
   }
+}
+
+/**
+ * 给一个元素挂编号徽章。
+ *
+ * ★ 用**视口坐标 + `position:fixed`，并按元素当前 rect 定位**（不挂在元素内部）：
+ *   · 挂进元素内部会改变它的布局（多一个子节点，flex/grid 全乱），而预览必须
+ *     逐像素等于归档页面；
+ *   · 用 `absolute` + 文档坐标在 fixed/sticky 元素上会出错：实测归档页侧栏是
+ *     `position:fixed`，页面滚 64px 后元素 rect.top 仍是 8，徽章却跟着文档漂了
+ *     64px，编号落到别的元素头上。
+ *   三种情况（普通滚动内容 / fixed / sticky）在"每次按当前 rect 重算"这一套下
+ *   表现一致，不需要分类讨论。
+ *
+ * ★ 徽章放在元素左上角的**外侧**（往上顶一个徽章高度）；元素贴着视口顶边时
+ *   上方没有空间，改为压在框内侧 —— 否则编号会被裁在可视区外，等于没有。
+ */
+function placeNumBadge(el: Element, badge: HTMLElement): void {
+  const r = el.getBoundingClientRect();
+  const h = badge.offsetHeight || 14;
+  // 顶到画布外就压回框内，宁可盖住一像素也不让编号消失
+  const top = r.top >= h + 2 ? r.top - h - 1 : r.top + 1;
+  badge.style.left = `${r.left}px`;
+  badge.style.top = `${top}px`;
+}
+
+function addNumBadge(el: Element, num: number, state: string): HTMLElement {
+  const owner = el.ownerDocument;
+  const badge = owner.createElement("span");
+  badge.setAttribute("data-tv-locnum", state);
+  badge.textContent = String(num);
+  (owner.body ?? owner.documentElement).appendChild(badge);
+  placeNumBadge(el, badge);
+  // 记下来：滚动/缩放时要重算，否则 fixed 徽章会脱离元素
+  tracked.set(badge, el);
+  return badge;
+}
+
+/**
+ * 徽章 → 它标注的元素。滚动时按这份表重算位置。
+ *
+ * ★ 用 WeakMap 而不是每帧重新 `querySelectorAll` 配对：配对要按"第几个
+ *   `data-tv-loc`"和"第几个徽章"对号，一旦某个元素被页面自己的脚本改了就
+ *   会错位 —— 而错位的编号比没有编号更糟（它会指错元素）。
+ */
+const tracked = new WeakMap<HTMLElement, Element>();
+
+/** 每个文档只挂一份滚动/缩放监听（`markLocators` 会被反复调用，不能每次都加）。 */
+const repositioned = new WeakSet<Document>();
+
+function ensureReposition(doc: Document): void {
+  if (repositioned.has(doc)) return;
+  repositioned.add(doc);
+  const win = doc.defaultView;
+  if (!win) return;
+  let raf = 0;
+  const bump = () => {
+    win.cancelAnimationFrame(raf);
+    raf = win.requestAnimationFrame(() => {
+      for (const badge of Array.from(doc.querySelectorAll<HTMLElement>("[data-tv-locnum]"))) {
+        const el = tracked.get(badge);
+        // 元素被页面脚本移出文档了：徽章留着就是孤魂，直接删
+        if (!el || !el.isConnected) {
+          badge.remove();
+          continue;
+        }
+        placeNumBadge(el, badge);
+      }
+    });
+  };
+  // capture 阶段：页面内部的滚动容器（不只 window）也要收到
+  win.addEventListener("scroll", bump, { capture: true, passive: true });
+  win.addEventListener("resize", bump, { passive: true });
 }
 
 function ensureStyle(doc: Document): void {
@@ -367,13 +475,12 @@ export function markLocators(
   marks: LocatorMark[],
   activeId?: string | null,
 ): LocatorMarkResult {
-  if (!doc) return { marked: 0, missing: [], boxes: [] };
+  if (!doc) return { marked: 0, missing: [] };
 
   clearMarks(doc);
 
   let marked = 0;
   const missing: LocatorMiss[] = [];
-  const boxes: LocatorMarkBox[] = [];
 
   for (const mark of marks) {
     const parsed = parsePlaywrightSelector(mark.selector);
@@ -399,20 +506,20 @@ export function markLocators(
     const owner = apply.ownerDocument;
     ensureStyle(owner);
     apply.setAttribute("data-tv-loc", "1");
-    if (activeId && mark.id === activeId) apply.setAttribute("data-tv-loc-active", "1");
+    const isActive = Boolean(activeId && mark.id === activeId);
+    if (isActive) apply.setAttribute("data-tv-loc-active", "1");
     if (mark.disabled) apply.setAttribute("data-tv-loc-off", "1");
 
-    const r = apply.getBoundingClientRect();
-    boxes.push({
-      id: mark.id,
-      selector: mark.selector,
-      rect: { x: r.left, y: r.top, w: r.width, h: r.height },
-      frame: owner,
-    });
+    // 编号：和右侧列表同一个数字，靠它把"框"和"行"对上（连线已被去掉）
+    if (mark.num !== undefined) {
+      ensureReposition(owner);
+      addNumBadge(apply, mark.num, isActive ? "active" : mark.disabled ? "off" : "on");
+    }
+
     marked += 1;
   }
 
-  return { marked, missing, boxes };
+  return { marked, missing };
 }
 
 /**

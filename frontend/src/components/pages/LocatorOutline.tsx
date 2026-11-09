@@ -46,6 +46,15 @@ export function LocatorOutline({
     ? locators
     : locators.filter((l) => l.id === activeId);
 
+  /**
+   * 编号 = 这一条在**完整列表**里的位置（1 起）。
+   *
+   * ★ 必须按 `locators`（全部）编号，不能按 `wanted`（当前要描的这一批）：
+   *   只描一条时 `wanted` 只有一个元素，按它编号会永远是 1，和右侧列表对不上。
+   *   编号的意义正是"框上的 7 = 列表里的第 7 行"。
+   */
+  const numOf = new Map(locators.map((l, i) => [l.id, i + 1]));
+
   // 依赖用字符串签名而不是数组本身：`locators`/`wanted` 每次渲染都是新数组，
   // 直接进依赖会每帧重标（几百个属性写），那是白白烧 CPU。
   const sig =
@@ -65,6 +74,7 @@ export function LocatorOutline({
           id: l.id,
           selector: l.selector,
           disabled: !l.enabled,
+          num: numOf.get(l.id),
         })),
         activeId ?? null,
       );

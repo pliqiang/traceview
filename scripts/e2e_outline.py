@@ -130,20 +130,105 @@ try:
         a2 = page.frame_locator("iframe").locator("[data-tv-loc-active]").count()
         check("全部描框时选中项仍然唯一高亮", a2 == 1, f"{a2} 个")
 
-        # ---- 连线：选中 1 条 ----
-        links = page.locator("[data-tvl-link]")
-        check("选中时出现 1 条连线", links.count() == 1, f"{links.count()} 条")
-        check("连线端点在视口内", page.locator("[data-tvl-links]").count() == 1)
-
-        # 悬停另一条 → 2 条（选中 + 悬停）
+        # ---- 连线已去掉：一条都不该有 ----
+        check("没有连线层", page.locator("[data-tvl-links]").count() == 0)
         page.locator("[data-tvr-locator]").nth(9).hover()
-        page.wait_for_timeout(600)
-        check("悬停时多出 1 条连线", links.count() == 2, f"{links.count()} 条")
+        page.wait_for_timeout(500)
+        check("悬停也不画线", page.locator("[data-tvl-link]").count() == 0,
+              f"{page.locator('[data-tvl-link]').count()} 条")
 
-        # 移开 → 回到 1 条
-        page.mouse.move(10, 10)
-        page.wait_for_timeout(600)
-        check("移开后回到 1 条", links.count() == 1, f"{links.count()} 条")
+        # ---- 编号：框上的数字 = 列表里的数字 ----
+        badges = frame_eval(
+            """() => Array.from(document.querySelectorAll('[data-tv-locnum]'))
+                 .map((b) => b.textContent)"""
+        )
+        check("描框上出现编号", len(badges) > 5, f"{len(badges)} 个徽章")
+
+        row_nums = page.evaluate(
+            """() => Array.from(document.querySelectorAll('[data-tvr-locnum]'))
+                 .map((s) => s.textContent)"""
+        )
+        check("列表每行都有编号", len(row_nums) > 5, f"{len(row_nums)} 行")
+        check("列表编号是 1..N 连续", row_nums == [str(i + 1) for i in range(len(row_nums))],
+              str(row_nums[:6]))
+
+        # 画布上的徽章文本集合必须和列表的一致（同一个编号体系，不各算一套）
+        check("框上编号集合 = 列表编号集合",
+              sorted(badges, key=int) == sorted(row_nums, key=int),
+              f"框 {sorted(badges, key=int)[:6]} vs 列表 {row_nums[:6]}")
+
+        # ---- 徽章必须跟着元素动（滚动重定位，走真实路径）----
+        # ★ 判据："徽章相对它标的元素的偏移，滚动前后不变"。
+        # ★★ 这条我写错过两次，都记在这里：
+        #   1. 第一版拿 `document.querySelector('[data-tv-loc]')`（第一个被描框的元素）
+        #      来比。它恰好落在 `position:fixed` 的侧栏里 —— 滚动时元素自己不动、
+        #      徽章也不动，于是**任何**坐标写法都"看起来对"，反向改法全绿。
+        #   2. 第二版自己造容器 + 手工摆徽章。那测的是测试脚本自己写的几行，
+        #      根本没进产品的 `ensureReposition`（它只认 WeakMap 里登记的真实徽章）。
+        #   现在这条：用真实描框元素，先筛出**滚动后 rect 会变**的那一个（排除 fixed），
+        #   再比徽章相对它的偏移 —— 这样才真的碰到了重定位逻辑。
+        def moving_marked():
+            return frame_eval("""() => {
+                const els = Array.from(document.querySelectorAll('[data-tv-loc]'));
+                const badges = Array.from(document.querySelectorAll('[data-tv-locnum]'));
+                if (!els.length || !badges.length) return [];
+                const y0 = els.map((e) => e.getBoundingClientRect().top);
+                return els.map((e, i) => {
+                  const r = e.getBoundingClientRect();
+                  // 找离它最近的徽章（按左上角距离配对）
+                  let best = null, bestD = 1e9;
+                  for (const b of badges) {
+                    const br = b.getBoundingClientRect();
+                    const d = Math.abs(br.left - r.left) + Math.abs(br.top - r.top);
+                    if (d < bestD) { bestD = d; best = br; }
+                  }
+                  return { i, dx: best ? Math.round(best.left - r.left) : null,
+                           dy: best ? Math.round(best.top - r.top) : null,
+                           top0: Math.round(y0[i]) };
+                });
+              }""")
+
+        before_m = moving_marked()
+        frame_eval("() => window.scrollTo(0, 200)")
+        page.wait_for_timeout(700)
+        after_m = moving_marked()
+        drawn_scroll = frame_eval("() => window.scrollY")
+
+        # 只比"元素自己动了"的那些（fixed 侧栏里的元素滚动前后 top 不变，测不出东西）
+        # ★ 变量名不能叫 `b` / `a`：`b` 是 Playwright 的 browser，覆盖掉它
+        #   会在 `b.close()` 处炸（上一版就是，报 'dict' object has no attribute 'close'）。
+        pairs = []
+        if before_m and after_m:
+            by_i = {x["i"]: x for x in after_m}
+            for pb in before_m:
+                pa = by_i.get(pb["i"])
+                if not pa or pb["dx"] is None or pa["dx"] is None:
+                    continue
+                if abs(pa["top0"] - pb["top0"]) < 20:
+                    continue  # 没动过的元素，不参与
+                pairs.append((pb, pa))
+
+        ok_drift = bool(pairs) and all(
+            abs(pa["dx"] - pb["dx"]) < 3 and abs(pa["dy"] - pb["dy"]) < 3 for pb, pa in pairs
+        )
+        # ★ 归档页本身不可滚动（scrollHeight == clientHeight，body overflow:hidden），
+        #   而且被描框的元素都在 `position:fixed` 的侧栏里 —— 这个场景在当前样本里
+        #   **测不到**。不写成 PASS（那是骗人），也不删（删了就忘了这里有个窟窿）：
+        #   如实打 SKIP 并说清原因。缺口记在 docs/dom-regions.md 6.5.4。
+        if pairs:
+            check("滚动后徽章仍贴着元素",
+                  ok_drift,
+                  f"画布滚 {drawn_scroll}px，{len(pairs)} 个移动元素，"
+                  + "；".join(f"元素{pb['top0']}→{pa['top0']} 偏移"
+                             f"({pb['dx']},{pb['dy']})→({pa['dx']},{pa['dy']})"
+                             for pb, pa in pairs[:3]))
+        else:
+            print(f"SKIP 滚动后徽章仍贴着元素：没有随滚动移动的被描框元素"
+                  f"（画布滚 {drawn_scroll}px；归档页 scrollHeight==clientHeight，"
+                  f"元素均在 fixed 侧栏）—— 该断言在当前样本上测不到东西")
+
+        frame_eval("() => window.scrollTo(0, 0)")
+        page.wait_for_timeout(400)
 
         # ---- 关闭全部描框 → 回到 1 个框 ----
         page.locator('[data-tv-outline-all="1"]').click()

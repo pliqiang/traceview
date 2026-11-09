@@ -28,7 +28,6 @@ export function LocatorListPanel({
   onSelect,
   onCollect,
   onClose,
-  onHover,
   outlineAll,
   onToggleOutlineAll,
   outlineNote,
@@ -45,8 +44,6 @@ export function LocatorListPanel({
   onCollect?: () => void;
   /** 关闭这个面板（由容器提供；不传就不显示 ×）。 */
   onClose?: () => void;
-  /** 悬停某一行（画布连线要跟着这个走）；离开任一行为 null。 */
-  onHover?: (id: string | null) => void;
   /** 是否给这块的**全部**定位描框；不传就不显示这个开关。 */
   outlineAll?: boolean;
   onToggleOutlineAll?: () => void;
@@ -143,7 +140,7 @@ export function LocatorListPanel({
         ) : locators.length === 0 ? (
           <p className="px-2 py-3 text-2xs leading-relaxed text-faint-foreground">{emptyHint}</p>
         ) : (
-          locators.map((loc) => {
+          locators.map((loc, i) => {
             const active = loc.id === activeId;
             return (
               <button
@@ -155,26 +152,62 @@ export function LocatorListPanel({
                 type="button"
                 data-tvr-locator={loc.id}
                 onClick={() => onSelect(loc)}
-                onMouseEnter={() => onHover?.(loc.id)}
-                onMouseLeave={() => onHover?.(null)}
                 title={loc.selector}
                 className={
                   panelRowClass(active, "mb-0.5 items-start") + (loc.enabled ? "" : " opacity-50")
                 }
               >
-                <span className="mono mt-0.5 shrink-0 rounded bg-accent px-1 text-[10px] text-muted-foreground">
-                  {loc.tag || "?"}
+                {/*
+                  ★ 序号：和画布上描框里的编号**同一个数字**。
+                    连线去掉之后，这是"框 ↔ 行"唯一的对应关系，所以它必须在
+                    两处都出现、且永远是同一个值 —— 都取自这里的 `i + 1`
+                    （`LocatorOutline` 用同一份列表算编号），不各算一套。
+                    停用项仍然标号（框还在，只是虚线），数字变淡。
+                  ★ 固定宽度 + 等宽数字 + 居中：这个面板只有 236~260px 宽，
+                    序号到两位数时若按内容撑开，会**把右边整列文字往右推**——
+                    滚到第 10 行时上面的行和下面的行左边缘就对不齐了。
+                */}
+                <span
+                  data-tvr-locnum={loc.id}
+                  className={
+                    "mono mt-0.5 flex h-4 w-5 shrink-0 items-center justify-center " +
+                    "rounded-sm text-[10px] font-semibold tabular-nums " +
+                    (active
+                      ? "bg-primary text-primary-foreground"
+                      : loc.enabled
+                        ? "bg-accent text-muted-foreground"
+                        : "bg-accent/50 text-faint-foreground")
+                  }
+                >
+                  {i + 1}
                 </span>
+                {/*
+                  其余内容占第二列：**永远两行** —— 第一行 tag + 名字/文本，
+                  第二行 selector。
+
+                  ★ 第二行**无条件显示**，行高才恒定。试过"没命名就不重复显示
+                    selector"，结果行高在 26px 和 42px 之间交替（实测前 12 行正好
+                    26/42/26/42…），列表滚起来每行都在跳，视线跟不上 ——
+                    而列表的价值就是"能一条条扫下去"。
+                  ★ 但也不能因此把 selector 摆两遍（第一行退化成 selector、第二行
+                    再来一遍）：那看起来像 bug。没名字也没文本时第一行放「未命名」，
+                    selector 仍然只在第二行出现一次。
+                */}
                 <span className="min-w-0 flex-1">
-                  <span
-                    className={
-                      "block truncate " +
-                      (loc.name ? "text-foreground" : "italic text-faint-foreground")
-                    }
-                  >
-                    {loc.name || loc.text || loc.selector}
+                  <span className="flex items-baseline gap-1">
+                    <span className="mono shrink-0 rounded bg-accent px-1 text-[10px] leading-4 text-muted-foreground">
+                      {loc.tag || "?"}
+                    </span>
+                    <span
+                      className={
+                        "min-w-0 flex-1 truncate leading-4 " +
+                        (loc.name ? "text-foreground" : "italic text-faint-foreground")
+                      }
+                    >
+                      {loc.name || loc.text || "未命名"}
+                    </span>
                   </span>
-                  <span className="mono block truncate text-[10px] text-faint-foreground">
+                  <span className="mono block truncate text-[10px] leading-4 text-faint-foreground">
                     {loc.selector}
                   </span>
                 </span>
