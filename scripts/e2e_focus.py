@@ -6,6 +6,8 @@ import urllib.parse
 
 from playwright.sync_api import sync_playwright
 
+
+from _collect_helpers import collect_and_save  # noqa: E402
 API = "http://127.0.0.1:9411/api"
 WEB = "http://127.0.0.1:5273"
 SIG = "#page-left|left_rail"
@@ -86,11 +88,11 @@ try:
         frame.evaluate("() => document.getElementById('tv-scroll-probe').remove()")
         page.wait_for_timeout(200)
 
-        # --- 2) 采集 ---
-        page.locator('button:has-text("采集")').first.click()
-        page.wait_for_timeout(2500)
+        # --- 2) 采集 → 填名字 → 保存 ---
+        # ★ 采集本身**不落盘**，必须填名字并点「保存」才会出现定位行。
+        saved = collect_and_save(page, name="focus", limit=10)
         n = page.locator("[data-tvr-locator]").count()
-        check("采集出定位", n > 5, f"{n} 条")
+        check("采集+保存后出定位", n > 5, f"{n} 条（填名 {saved} 条）")
 
         # --- 3) 点画布元素 → 选中定位行 ---
         # ★ 先关掉详情面板：它会浮在画布上方，挡住点击（实测点到 textarea 上）。

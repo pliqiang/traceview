@@ -217,8 +217,7 @@ def test_manifest_lists_tools_with_schema():
     assert names == [
         "list_steps", "get_view", "get_step_context", "get_screenshot",
         "list_network_requests", "get_network_request", "trace_upload",
-        "list_pages", "get_page", "get_region_elements",
-        "annotate_element", "get_region_screenshot",
+        "list_pages", "get_page", "annotate_element", "get_region_screenshot",
     ]
     for tool in d["tools"]:
         schema = tool["inputSchema"]

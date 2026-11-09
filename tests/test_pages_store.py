@@ -192,10 +192,17 @@ def test_regions_view_reports_missing_box_instead_of_guessing(data_root):
         locators=[],
     )
     have = services_pages.regions_view(page_key, "aaaa1111")
-    assert have[0]["box"] == {"x": 1, "y": 2, "w": 3, "h": 4}
+    # 存储里那一份原样（HTTP 面要它来核对框对不对，所以不在这里裁）
+    assert have[0]["range"]["x"] == 1
+    assert have[0]["range"]["w"] == 3
+    assert have[0]["range"]["viewport"] == {"w": 1000, "h": 800}
+
+    # MCP 面才裁剪
+    assert services_pages.brief_range(have[0]["range"]) == {"x": 1, "y": 2, "w": 3, "h": 4}
+    assert services_pages.brief_range(None) is None
 
     missing = services_pages.regions_view(page_key, "cccc3333")
-    assert missing[0]["box"] is None
+    assert missing[0]["range"] is None
     assert missing[0]["why"] == "not_annotated_in_archive"
     assert missing[0]["archives"] == ["aaaa1111"]
 

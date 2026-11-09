@@ -183,27 +183,20 @@ def url_of(meta: dict) -> str:
     return str(meta.get("path_pattern") or "/")
 
 
-def regions_view(
-    page_key: str,
-    archive_key: str,
-    *,
-    locators: list[dict] | None = None,
-) -> list[dict]:
+def regions_view(page_key: str, archive_key: str) -> list[dict]:
     """把 URL 级块投影成"以某份归档为视角"的样子。
 
-    ★ 视角是必须的：块的几何按归档分记，所以"这一块长什么样"这个问题
-      离开具体快照就没有答案。没有该归档的几何 → ``box: null`` +
+    ★ 视角是必须的：块的几何按归档分记，所以"这一块在哪、多大"这个问题
+      离开具体快照就没有答案。没有该归档的几何 → ``range: null`` +
       ``why``，**不补一个框**（补出来的框会被下游当成真实位置）。
+
+    ``range`` 是存储里 ``boxes[archive_key]`` 的原样
+    （``{x, y, w, h, viewport, scroll, observed_at}``）。**这里不裁剪**：
+    HTTP 这一面对的是"要核对框对不对"的人与前端，视野口和滚动才能算清
+    "200×1031 是相对哪一屏"。给 AI 看的精简版在 MCP 层做（``_get_page``），
+    两处用途不同，不在数据源头一刀切。
     """
     data = services_regions.read_regions(page_key)
-    by_region: dict[str, int] = {}
-    for loc in locators if locators is not None else services_locators.read_locators(
-        page_key
-    )["locators"]:
-        by_region[str(loc.get("region_id") or "")] = (
-            by_region.get(str(loc.get("region_id") or ""), 0) + 1
-        )
-
     out: list[dict] = []
     for region in data.get("regions") or []:
         boxes = region.get("boxes") or {}
@@ -214,21 +207,17 @@ def regions_view(
             "kind": region.get("kind") or "block",
             "signature": region.get("signature") or "",
             "sel": region.get("sel") or "",
-            "elements": by_region.get(str(region.get("id") or ""), 0),
             "archives": sorted(boxes),  # 哪些快照有这一块的几何
-            "box": None,
+            "range": box,
         }
         if box is not None:
-            item["box"] = {k: box.get(k) for k in ("x", "y", "w", "h")}
-            item["viewport"] = box.get("viewport")
-            item["scroll"] = box.get("scroll")
             item["shot"] = shot_url(page_key, str(region.get("id")), archive_key)
         else:
             item["why"] = "not_annotated_in_archive"
         members = region.get("members")
         if members:
             # ★ 成员框按快照取：成员的真身是 ``{sel, tag, boxes{archive→box}}``。
-            #   本快照没记过成员的框 → ``box: null``，**不拿区域框冒充**
+            #   本快照没记过成员的框 → ``None``，**不拿区域框冒充**
             #   （区域框是成员的*并集*，当成成员框会让"这块里第 1 个元素
             #   占满整块"这种假事实流到下游）。
             rendered: list[dict] = []
@@ -241,17 +230,25 @@ def regions_view(
                     {
                         "sel": m.get("sel") or "",
                         "tag": m.get("tag") or "",
-                        "box": (
-                            {k: stored.get(k) for k in ("x", "y", "w", "h")}
-                            if stored
-                            else None
-                        ),
+                        "range": stored,
                     }
                 )
             item["members"] = [m for m in rendered if m["sel"]]
-            item["members_box_available"] = any_box
+            item["members_range_available"] = any_box
         out.append(item)
     return out
+
+
+def brief_range(rng: dict | None) -> dict | None:
+    """范围的精简表述：只留 ``x/y/w/h``。
+
+    MCP 用。``viewport`` / ``scroll`` / ``observed_at`` 是**还原像素与核对截图**
+    用的内部字段：AI 问"这块在哪、多大"时它们不是答案，只是多花的 token
+    （每块 4 行）。要它们的话走 HTTP 的 ``/api/pages/{pk}``。
+    """
+    if not rng:
+        return None
+    return {k: rng.get(k) for k in ("x", "y", "w", "h")}
 
 
 def shot_url(page_key: str, region_id: str, archive_key: str) -> str:
@@ -351,8 +348,30 @@ def migrate(manifests: list[dict], *, dry_run: bool = False) -> dict:
                     "boxes": {},
                 }
                 if region.get("members"):
+                    # ★ 成员的框要**按归档分记**地带过来，不能丢。
+                    #   旧格式里成员是 ``{sel, tag, box}`` —— 那个 box 就是当时
+                    #   这一屏量出来的真值。丢掉它等于把"这块里每个元素占多大"
+                    #   这条事实扔掉，而它没有第二处来源（只能靠重渲染再量一次）。
                     hit["members"] = [
-                        {"sel": str(m.get("sel") or ""), "tag": str(m.get("tag") or "")}
+                        {
+                            "sel": str(m.get("sel") or ""),
+                            "tag": str(m.get("tag") or ""),
+                            "boxes": (
+                                {
+                                    archive_key: {
+                                        **{
+                                            k: int(m["box"].get(k) or 0)
+                                            for k in ("x", "y", "w", "h")
+                                        },
+                                        "observed_at": str(
+                                            (legacy_regions or {}).get("saved_at") or _now()
+                                        ),
+                                    }
+                                }
+                                if isinstance(m.get("box"), dict)
+                                else {}
+                            ),
+                        }
                         for m in region["members"]
                         if m.get("sel")
                     ]

@@ -133,7 +133,10 @@ def test_get_page_gives_four_things(client, page):
     assert out["dom"]["source"] == "frozen_view"
     assert out["dom"]["total_elements"] == 2
     region = out["regions"][0]
-    assert region["box"] == {"x": 0, "y": 0, "w": 200, "h": 800}
+    # 名称 + 范围。★ MCP 面只给 x/y/w/h：viewport/scroll/observed_at 是
+    #   还原像素与核对截图用的内部字段，AI 判断"这块在哪多大"用不上。
+    assert region["name"] == "左侧导航栏"
+    assert region["range"] == {"x": 0, "y": 0, "w": 200, "h": 800}
     assert region["shot"].startswith(f"/api/pages/{PAGE_KEY}/regions/r-left/shot")
     assert "example.com" not in json.dumps(out)
 
@@ -157,24 +160,27 @@ def test_get_page_unknown_page_is_readable_error(client):
 # ---------------------------------------------------------------------------
 
 
-def test_region_elements_never_expose_selector(client, page):
+def test_annotate_list_gives_ids_and_range_without_selector(client, page):
+    """list 动作：拿到 element_id 与范围，**不给 selector**。"""
     _call(
         "annotate_element",
         {"action": "add", "page_key": PAGE_KEY, "region_id": "r-left",
-         "selector": "#left a", "tag": "a", "text": "首页",
-         "archive_key": page},
+         "selector": "#left a", "tag": "a", "text": "首页", "archive_key": page},
     )
     out = _call(
-        "get_region_elements",
-        {"page_key": PAGE_KEY, "region_id": "r-left", "archive_key": page},
+        "annotate_element",
+        {"action": "list", "page_key": PAGE_KEY, "region_id": "r-left",
+         "archive_key": page},
     )
     assert out["region"]["name"] == "左侧导航栏"
+    assert out["region"]["range"] == {"x": 0, "y": 0, "w": 200, "h": 800}
     assert out["total"] == 1
     assert out["unnamed"] == 1
-    # 断言的是**字段**，不是整段文本：提示文案里提到 selector 是正常的
-    assert all("selector" not in element for element in out["elements"])
-    assert "selector" not in out["region"]
-    assert "selector" not in out.get("members", [{}])[0] if out.get("members") else True
+    element = out["elements"][0]
+    assert element["id"]
+    assert element["range"] == {"x": 0, "y": 0, "w": 0, "h": 0} or element["range"] is None
+    # 只读输出里没有 selector
+    assert "selector" not in element
 
 
 # ---------------------------------------------------------------------------
@@ -192,7 +198,7 @@ def test_annotate_add_update_delete_roundtrip(client, page):
     assert added["written_to"] == {"page_key": PAGE_KEY, "region_id": "r-left"}
 
     elements = _call(
-        "get_region_elements", {"page_key": PAGE_KEY, "region_id": "r-left"}
+        "annotate_element", {"action": "list", "page_key": PAGE_KEY, "region_id": "r-left"}
     )
     element_id = elements["elements"][0]["id"]
 
@@ -209,7 +215,9 @@ def test_annotate_add_update_delete_roundtrip(client, page):
         {"action": "delete", "page_key": PAGE_KEY, "element_id": element_id},
     )
     assert deleted["deleted"] == element_id
-    left = _call("get_region_elements", {"page_key": PAGE_KEY, "region_id": "r-left"})
+    left = _call(
+        "annotate_element", {"action": "list", "page_key": PAGE_KEY, "region_id": "r-left"}
+    )
     assert left["total"] == 0
 
 

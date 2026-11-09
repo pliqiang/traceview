@@ -198,21 +198,35 @@ def _regions_as_archive_view(page_key: str, archive_key: str) -> dict:
 
     regions: list[dict] = []
     for region in view:
-        if region.get("box") is None:
+        box = region.get("range")
+        if box is None:
             # 旧契约没有"这块在这份快照没标注过"的表达，只能不列出。
             # 这是适配层的固有损失：页面上"块数比实际少"就是它导致的。
             continue
-        viewport = region.get("viewport") or viewport
+        viewport = box.get("viewport") or viewport
         item = {
             "id": region["id"],
             "name": region["name"],
             "kind": region["kind"],
             "signature": region["signature"],
             "sel": region["sel"],
-            "box": region["box"],
+            # 旧契约是扁平的 box（只有 x/y/w/h）
+            "box": {k: box.get(k) for k in ("x", "y", "w", "h")},
         }
         if region.get("members"):
-            item["members"] = region["members"]
+            # 旧契约的成员带 box；成员没有独立几何时用区域框（旧版就是这么存的）
+            item["members"] = [
+                {
+                    "sel": m.get("sel") or "",
+                    "tag": m.get("tag") or "",
+                    "box": (
+                        {k: m["range"].get(k) for k in ("x", "y", "w", "h")}
+                        if m.get("range")
+                        else item["box"]
+                    ),
+                }
+                for m in region["members"]
+            ]
         regions.append(item)
 
     return {

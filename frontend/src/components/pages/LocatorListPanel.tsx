@@ -25,8 +25,12 @@ export function LocatorListPanel({
   loading,
   collcting,
   canCollect,
+  pending,
+  saving,
   onSelect,
   onCollect,
+  onPendingName,
+  onSave,
   onClose,
   outlineAll,
   onToggleOutlineAll,
@@ -40,8 +44,17 @@ export function LocatorListPanel({
   collcting?: boolean;
   /** 当前需要有"可采集的区域"才显示采集按钮。 */
   canCollect?: boolean;
+  /**
+   * 采集草稿（**没落盘，只在内存里**）。只有填了名字的会被提交。
+   */
+  pending?: { selector: string; tag: string; name: string }[];
+  saving?: boolean;
   onSelect: (locator: ArchiveLocator) => void;
   onCollect?: () => void;
+  /** 给草稿第 i 条起名（只有起了名的才会被保存）。 */
+  onPendingName?: (index: number, name: string) => void;
+  /** 提交草稿里**填了名字**的那部分。 */
+  onSave?: () => void;
   /** 关闭这个面板（由容器提供；不传就不显示 ×）。 */
   onClose?: () => void;
   /** 是否给这块的**全部**定位描框；不传就不显示这个开关。 */
@@ -56,6 +69,10 @@ export function LocatorListPanel({
   emptyHint?: string;
 }) {
   const refs = useRef<Map<string, HTMLButtonElement>>(new Map());
+
+  /** 草稿里**填了名字**的条数 —— 只有这些会被保存。 */
+  const draft = pending ?? [];
+  const namedCount = draft.filter((p) => p.name.trim()).length;
 
   useEffect(() => {
     if (!activeId) return;
@@ -109,6 +126,19 @@ export function LocatorListPanel({
               采集
             </button>
           ) : null}
+          {onSave && namedCount > 0 ? (
+            <button
+              type="button"
+              data-tv-collect-save="1"
+              disabled={saving}
+              onClick={onSave}
+              className="flex items-center gap-0.5 rounded bg-primary/15 px-1.5 py-0.5 text-2xs font-medium text-primary transition-colors hover:bg-primary/25 disabled:opacity-50"
+              title={`保存这 ${namedCount} 条填了名字的标注（没填名字的丢弃）`}
+            >
+              {saving ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
+              保存 {namedCount}
+            </button>
+          ) : null}
           {onClose ? (
             <button
               type="button"
@@ -133,6 +163,42 @@ export function LocatorListPanel({
         </div>
       ) : null}
       <div className="p-1">
+        {/*
+          ★ 采集草稿区：**采集不落盘**。
+
+            点「采集」只是把这一屏的能量到的元素放进内存（`pending`），
+            它们没有 id、不编号、不参与选中 —— 因为还没写进 `locators.json`。
+
+            ★ 只有**填了名字的**才会被保存（「保存」按钮只提交这些）。
+              理由：没名字的条目等于"我点过一次采集按钮"，它既不表达判断、
+              也不带意图。真实数据已经吃过这个亏 —— 75 条标注 name 全空，
+              没人知道当初为什么要它们。所以默认不写入，写就要有理由。
+        */}
+        {draft.length > 0 ? (
+          <div
+            data-tv-collect-pending={draft.length}
+            className="mb-1 rounded border border-dashed border-primary/40 bg-primary/5 p-1"
+          >
+            <div className="mb-1 px-1 text-[10px] leading-snug text-primary">
+              采集到 {draft.length} 个元素（<span className="font-semibold">还没保存</span>）。
+              填了名字的才会写入；其余点「保存」即丢弃。
+            </div>
+            {draft.map((item, i) => (
+              <div key={item.selector} className="mb-0.5 flex items-center gap-1 px-1">
+                <span className="mono shrink-0 rounded bg-accent px-1 text-[10px] leading-4 text-muted-foreground">
+                  {item.tag || "?"}
+                </span>
+                <input
+                  data-tv-collect-name={i}
+                  value={item.name}
+                  onChange={(e) => onPendingName?.(i, e.target.value)}
+                  placeholder="起个名字才会保存"
+                  className="min-w-0 flex-1 rounded border border-border bg-card px-1 py-0.5 text-[10px] leading-4 text-foreground placeholder:italic placeholder:text-faint-foreground focus:border-primary focus:outline-none"
+                />
+              </div>
+            ))}
+          </div>
+        ) : null}
         {loading ? (
           <div className="flex items-center justify-center py-6">
             <Loader2 className="h-3.5 w-3.5 animate-spin text-faint-foreground" />

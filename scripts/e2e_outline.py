@@ -11,6 +11,7 @@ import urllib.request
 import urllib.parse
 
 from playwright.sync_api import sync_playwright
+from _collect_helpers import collect_and_save  # noqa: E402
 
 API = "http://127.0.0.1:9411/api"
 WEB = "http://127.0.0.1:5273"
@@ -65,9 +66,9 @@ try:
         page.wait_for_selector('[data-tv-float="1"]', timeout=30000)
         page.wait_for_timeout(1500)
 
-        # 采集
-        page.locator('button:has-text("采集")').first.click()
-        page.wait_for_timeout(2500)
+        # 采集（不落盘 → 必须填名字并保存）
+        collect_and_save(page, name="outline", limit=12)
+        page.wait_for_timeout(500)
         n_rows = page.locator("[data-tvr-locator]").count()
         check("采集出了定位条目", n_rows > 5, f"{n_rows} 条")
 

@@ -10,6 +10,8 @@ import urllib.parse
 
 from playwright.sync_api import sync_playwright
 
+
+from _collect_helpers import collect_and_save  # noqa: E402
 API = "http://127.0.0.1:9411/api"
 WEB = "http://127.0.0.1:5273"
 SIG = "#page-left|left_rail"
@@ -65,7 +67,8 @@ try:
         pin = page.locator("[data-tv-pin]").first
         check("浮动面板上有图钉", pin.count() == 1 and pin.get_attribute("data-tv-pin") == "0")
 
-        page.locator('button:has-text("采集")').first.click()
+        # ★ 采集不落盘：要填名字并保存才出现定位行
+        collect_and_save(page, name="panels", limit=10)
         page.wait_for_timeout(2500)
         check("采集出定位", page.locator("[data-tvr-locator]").count() > 3)
 

@@ -57,6 +57,7 @@ import {
   regionKind,
   regionSignature,
   stableSelector,
+  type CollectCandidate,
   type RegionTarget,
 } from "@/lib/regions";
 import { navigate, useRoute } from "@/lib/router";
@@ -185,6 +186,15 @@ export function Pages() {
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   /** 采集结果的一句话反馈（成功/失败都说出来，不静默）。 */
   const [collectNote, setCollectNote] = useState<string | null>(null);
+  /**
+   * 采集草稿：**没保存就只在内存里**。切换块/离开页面即丢弃。
+   *
+   * ★ 只有**填了名字的**会被保存。没名字的条目等于"我点过一次采集按钮"，
+   *   既不表达判断也不带意图 —— 真实数据里 75 条 name 全空的标注就是这么来的。
+   */
+  const [collected, setCollected] = useState<
+    (CollectCandidate & { name: string })[]
+  >([]);
   /**
    * 单块视图的三列各自是否展开。
    *
@@ -405,6 +415,8 @@ export function Pages() {
   // 换区域时清空选中：上一条定位属于上一块，留着会让右边详情看起来"错位"
   useEffect(() => {
     setActiveLocatorId(null);
+    // 采集草稿也属于"上一块"：带过去保存会写进错误的块
+    setCollected([]);
   }, [focused?.id]);
 
   /**
@@ -456,7 +468,18 @@ export function Pages() {
     [focused, regionLocators, locPos, locDocked],
   );
 
-  /** 采集当前区域里的元素：几何在 iframe 里现算，父窗口不知道坐标。 */
+  /**
+   * 采集当前区域里的元素：几何在 iframe 里现算，父窗口不知道坐标。
+   *
+   * ★ **采集不落盘**。点一下"采集"就写进 `locators.json` 的话，会留下
+   * 几十条 `name/desc/note` 全空的条目 —— 它们既不是人挑的判断，也不带
+   * 任何意图，只是"我点过一次按钮"。真实数据已经吃过这个亏：75 条标注
+   * 全是空名字，没人知道当初为什么要它们。
+   *
+   * 所以：采集只把结果放进 `collected`（一次性草稿），列表面板显示它们，
+   * 人改名/加备注/删掉之后按「保存」，这时才真正提交。没保存就切换块或
+   * 离开页面 = 丢弃，符合"草稿"的语义。
+   */
   const handleCollect = () => {
     if (!focused || !selected) return;
     const doc = iframeRef.current?.contentDocument;
@@ -467,15 +490,65 @@ export function Pages() {
       window.setTimeout(() => setCollectNote(null), 2600);
       return;
     }
+    // 与已存的合并：已存的那条以已存为准（保留人填的字段），只补新来的
+    const known = new Set(regionLocators.map((l) => l.selector));
+    const fresh = items.filter((i) => !known.has(i.selector)).length;
+    setCollected(items.map((i) => ({ ...i, name: "" })));
+    setCollectNote(`采集到 ${items.length} 个元素（新增 ${fresh} 个）· 填名字并保存才写入`);
+    window.setTimeout(() => setCollectNote(null), 4000);
+  };
+
+  /** 给草稿第 i 条起名。**只有起了名的才会被保存。** */
+  const nameCollected = (index: number, name: string) => {
+    setCollected((prev) => prev.map((c, i) => (i === index ? { ...c, name } : c)));
+  };
+
+  /**
+   * 提交草稿里**填了名字**的那部分。
+   *
+   * ★ 没名字的直接丢弃，不写盘：不这么做就会留下一堆空条目，
+   *   而那正是"采集自动落盘"造成的脏数据。要留下就必须说清它是什么。
+   */
+  const saveCollected = () => {
+    if (!focused || !selected) return;
+    const named = collected.filter((c) => c.name.trim());
+    if (named.length === 0) {
+      setCollectNote("没有填名字的条目，什么也没保存");
+      window.setTimeout(() => setCollectNote(null), 3000);
+      return;
+    }
     collect.mutate(
-      { key: selected.manifest.archive_key, regionId: focused.id, items },
       {
-        onSuccess: (data) => {
-          setCollectNote(`新增 ${data.added} 条，更新 ${data.updated} 条，共 ${data.total} 条`);
-          window.setTimeout(() => setCollectNote(null), 2600);
+        key: selected.manifest.archive_key,
+        regionId: focused.id,
+        items: named.map(({ name, ...rest }) => ({ ...rest, text: rest.text, name })),
+      },
+      {
+        onSuccess: async (data) => {
+          // 名字要逐条 PATCH：collect 只补事实（selector/tag/text/几何），
+          // 人填的字段按设计**不被采集覆盖**，所以名字必须在写完之后单独改。
+          const bySelector = new Map(named.map((n) => [n.selector, n.name.trim()]));
+          const written = (data.locators ?? []).filter((l) =>
+            bySelector.has(l.selector),
+          );
+          for (const loc of written) {
+            const name = bySelector.get(loc.selector);
+            if (name && name !== loc.name) {
+              await patchLocator.mutateAsync({
+                key: selected.manifest.archive_key,
+                id: loc.id,
+                body: { name },
+              });
+            }
+          }
+          setCollected([]);
+          setCollectNote(
+            `已保存 ${named.length} 条（丢弃未命名 ${collected.length - named.length} 条）`,
+          );
+          window.setTimeout(() => setCollectNote(null), 3500);
         },
         onError: (e) => {
-          setCollectNote(`采集失败：${(e as Error).message}`);
+          setCollectNote(`保存失败：${(e as Error).message}`);
           window.setTimeout(() => setCollectNote(null), 4000);
         },
       },
@@ -1199,8 +1272,12 @@ export function Pages() {
                       loading={locatorsQuery.isLoading}
                       collcting={collect.isPending}
                       canCollect
+                      pending={collected}
+                      saving={collect.isPending || patchLocator.isPending}
                       onSelect={selectLocator}
                       onCollect={handleCollect}
+                      onPendingName={nameCollected}
+                      onSave={saveCollected}
                       outlineAll={outlineAll}
                       onToggleOutlineAll={toggleOutlineAll}
                       outlineNote={outlineNote}
@@ -1228,8 +1305,12 @@ export function Pages() {
                       loading={locatorsQuery.isLoading}
                       collcting={collect.isPending}
                       canCollect
+                      pending={collected}
+                      saving={collect.isPending || patchLocator.isPending}
                       onSelect={selectLocator}
                       onCollect={handleCollect}
+                      onPendingName={nameCollected}
+                      onSave={saveCollected}
                       outlineAll={outlineAll}
                       onToggleOutlineAll={toggleOutlineAll}
                       outlineNote={outlineNote}

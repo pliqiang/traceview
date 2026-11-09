@@ -123,10 +123,7 @@ def test_read_token_lists_only_read_tools(client, read_token):
     result = _rpc(client, read_token, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     names = [t["name"] for t in result["result"]["tools"]]
     # 只读档 = "看清楚"的最小集合：步骤 / 视图 / 页面目录 / 页面画像 / 切块元素
-    assert names == [
-        "list_steps", "get_view",
-        "list_pages", "get_page", "get_region_elements",
-    ]
+    assert names == ["list_steps", "get_view", "list_pages", "get_page"]
 
 
 def test_full_token_lists_all_tools(client, full_token):
@@ -136,10 +133,10 @@ def test_full_token_lists_all_tools(client, full_token):
     assert set(names) == {
         "list_steps", "get_view", "get_step_context", "get_screenshot",
         "list_network_requests", "get_network_request", "trace_upload",
-        "list_pages", "get_page", "get_region_elements",
+        "list_pages", "get_page",
         "annotate_element", "get_region_screenshot",
     }
-    assert len(names) == 12
+    assert len(names) == 11
 
 
 # ---------------------------------------------------------------------------
@@ -261,7 +258,7 @@ def test_tier_change_takes_effect_without_restart(client, read_token):
         client, read_token, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"}
     )["result"]["tools"]]
     assert "list_steps" not in after
-    assert after == ["get_view", "list_pages", "get_page", "get_region_elements"]
+    assert after == ["get_view", "list_pages", "get_page"]
 
 
 # ---------------------------------------------------------------------------

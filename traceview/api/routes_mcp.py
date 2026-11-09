@@ -510,53 +510,44 @@ def _get_page(args: dict) -> dict:
     include_dom = _enum(args, "include_dom", ("none", "outline", "elements"), "outline")
     limit = _opt_int(args, "elements_limit", 60)
 
-    from traceview.api import routes_pages
+    from traceview.api import routes_pages, services_pages
 
     # 直接复用 HTTP 端点的实现：两处判据只能有一份
-    return routes_pages.get_page(
+    body = routes_pages.get_page(
         page_key,
         archive_key=archive_key,
         include_dom=include_dom,
         elements_limit=max(0, min(limit, 400)),
     )
 
-
-# ---------------------------------------------------------------------------
-# 工具 10：get_region_elements（切块里的元素：名称 + 范围）
-# ---------------------------------------------------------------------------
-
-
-def _get_region_elements(args: dict) -> dict:
-    page_key = _opt_str(args, "page_key")
-    region_id = _opt_str(args, "region_id")
-    if not page_key:
-        raise _bad("page_key", "string（必填，取自 list_pages）")
-    if not region_id:
-        raise _bad("region_id", "string（必填，取自 get_page 的 regions[].id）")
-    archive_key = _opt_str(args, "archive_key")
-
-    from traceview.api import routes_pages
-
-    body = routes_pages.get_region_elements(page_key, region_id, archive_key=archive_key)
-    body["next"] = (
-        "要改名字/备注或删除，用 annotate_element（action=update|delete）；"
-        "要操作页面上的这些元素，需要 element_id 对应的 selector（本工具刻意不返回）"
-    )
+    # ★ 只在这一层裁剪 range：AI 问"这块在哪、多大"，答案是 x/y/w/h。
+    #   viewport / scroll / observed_at 是**还原像素与核对截图**用的内部字段，
+    #   每块多占 4 行、对判断没有增量。HTTP 面保留完整那份（人要核对框对不对）。
+    #   两个面用途不同，所以不加参数开关，各给各的。
+    for region in body.get("regions") or []:
+        region["range"] = services_pages.brief_range(region.get("range"))
+        for member in region.get("members") or []:
+            member["range"] = services_pages.brief_range(member.get("range"))
     return body
 
 
 # ---------------------------------------------------------------------------
-# 工具 11：annotate_element（增 / 改 / 删标注）
+# 工具 10：annotate_element（增 / 改 / 删标注）
 # ---------------------------------------------------------------------------
 
 
 def _annotate_element(args: dict) -> dict:
-    """在切块上增/改/删元素标注。
+    """在切块上增/改/删/看元素标注。
 
     ★ 这是**写**操作：会改变归档旁边的页面级数据，所以归「全部工具」档，
       并进调用台账（``mcp_calls``，``actor="mcp"``）。
+
+    ★ 为什么多一个 ``list`` 动作：切块的**名称 + 范围**在 ``get_page`` 的
+      ``regions[]`` 里就够了（那是"这块在哪、多大"），但"这块里有哪些元素、
+      各自 id 是什么"是改/删的前提。为它单开一个只读工具会让工具面变宽，
+      而它和增改删是同一件事的四个动作 —— 合在一个工具里，参数表也只教一次。
     """
-    action = _enum(args, "action", ("add", "update", "delete"), "add")
+    action = _enum(args, "action", ("list", "add", "update", "delete"), "add")
     page_key = _opt_str(args, "page_key")
     if not page_key:
         raise _bad("page_key", "string（必填，取自 list_pages）")
@@ -567,6 +558,9 @@ def _annotate_element(args: dict) -> dict:
     from traceview.api import services_pages
 
     services_pages.read_meta(page_key)
+
+    if action == "list":
+        return _list_elements(page_key, args)
 
     if action == "add":
         region_id = _opt_str(args, "region_id")
@@ -596,12 +590,16 @@ def _annotate_element(args: dict) -> dict:
             "written_to": {"page_key": page_key, "region_id": region_id},
         }
 
+    # update / delete：两者都要 element_id
     locator_id = _opt_str(args, "element_id")
     if not locator_id:
-        raise _bad("element_id", "string（必填，取自 get_region_elements 的 elements[].id）")
+        raise _bad(
+            "element_id",
+            "string（必填，取自 action=list 的 elements[].id，或 action=add 的返回）",
+        )
 
     if action == "update":
-        patch = {}
+        patch: dict = {}
         for key in ("name", "desc", "note"):
             value = args.get(key)
             if isinstance(value, str):
@@ -628,6 +626,7 @@ def _annotate_element(args: dict) -> dict:
 
 
 def _element_brief(loc: dict | None) -> dict:
+    """一条标注的最小表述（不含 selector：它不是只读输出的内容）。"""
     if not loc:
         return {}
     return {
@@ -637,8 +636,92 @@ def _element_brief(loc: dict | None) -> dict:
     }
 
 
+def _list_elements(page_key: str, args: dict) -> dict:
+    """列出某块（或整页）的元素标注：**名称 + 范围 + id**。
+
+    ``range`` 就是存储里 ``local_box`` 的原样；``observed_in`` 说明这份几何来自
+    哪一屏 —— 别的快照里位置未知，标 ``why`` 而不是给旧坐标。
+
+    刻意**不返回 selector**：这个动作是"看清楚 + 拿到 id"，能不能点页面是
+    另一回事（``selector`` 只在写入那一侧用得到，且不进只读输出）。
+    """
+    from traceview.api import services_locators, services_pages, services_regions
+
+    region_id = _opt_str(args, "region_id")
+    archive_key = _opt_str(args, "archive_key")
+
+    regions = services_regions.read_regions(page_key)
+    if region_id:
+        region = next(
+            (r for r in regions.get("regions") or [] if str(r.get("id")) == region_id),
+            None,
+        )
+        if region is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": "not_found", "detail": f"区域 {region_id} 不存在"},
+            )
+    else:
+        region = None
+
+    locators = services_locators.read_locators(page_key)["locators"]
+    if region_id:
+        locators = [
+            l for l in locators if str(l.get("region_id") or "") == region_id
+        ]
+
+    elements: list[dict] = []
+    unnamed = 0
+    for loc in locators:
+        name = str(loc.get("name") or "")
+        if not name:
+            unnamed += 1
+        item: dict = {
+            "id": loc.get("id"),
+            "name": name,
+            "tag": loc.get("tag") or "",
+            "region_id": loc.get("region_id") or "",
+            # 与 get_page 同一口径：只给 x/y/w/h
+            "range": services_pages.brief_range(loc.get("local_box")),
+            "observed_in": loc.get("observed_in") or "",
+        }
+        if loc.get("text"):
+            item["text"] = loc.get("text")
+        if loc.get("orphaned"):
+            item["orphaned"] = True
+        # 几何只在"看同一份快照"时才算现在的位置
+        if archive_key and item["observed_in"] and item["observed_in"] != archive_key:
+            item["why"] = "geometry_from_other_snapshot"
+        elements.append(item)
+
+    out: dict = {
+        "action": "list",
+        "page_key": page_key,
+        "archive_key": archive_key,
+        "total": len(elements),
+        "unnamed": unnamed,
+        "elements": elements,
+    }
+    if region is not None:
+        boxes = region.get("boxes") or {}
+        out["region"] = {
+            "id": region.get("id"),
+            "name": region.get("name") or "",
+            "kind": region.get("kind") or "block",
+            "range": (
+                services_pages.brief_range(boxes.get(archive_key))
+                if archive_key
+                else None
+            ),
+        }
+        if archive_key and archive_key not in boxes:
+            out["region"]["why"] = "not_annotated_in_archive"
+            out["region"]["annotated_in"] = sorted(boxes)
+    return out
+
+
 # ---------------------------------------------------------------------------
-# 工具 12：get_region_screenshot（切块截图）
+# 工具 11：get_region_screenshot（切块截图）
 # ---------------------------------------------------------------------------
 
 
@@ -928,9 +1011,9 @@ _SCHEMA_ANNOTATE = {
     "properties": {
         "action": {
             "type": "string",
-            "enum": ["add", "update", "delete"],
+            "enum": ["list", "add", "update", "delete"],
             "default": "add",
-            "description": "add 采集/新增；update 改人填字段；delete 删除",
+            "description": "list 列出现有标注（拿 element_id）；add 采集/新增；update 改人填字段；delete 删除",
         },
         "page_key": {"type": "string", "description": "页面标识，取自 list_pages"},
         "region_id": {"type": "string", "description": "add 必填：采集进哪一块"},
@@ -1082,35 +1165,23 @@ _SPECS: list[dict] = [
         "fn": _get_page,
         "description": (
             "一次拿到一个 URL 的四件事：归一化路径（**不含 host**）、DOM 信息、"
-            "该页的切块清单（每块带自己的框与截图地址）、归档清单。"
+            "该页的切块清单、归档清单。"
+            "每个切块带 name（名称）与 range（范围，即存储里 boxes[archive_key] 的原样："
+            "x/y/w/h + viewport + scroll + observed_at）以及可读取的截图地址。"
             "切块的几何按快照分记：默认以最新归档为视角，某块在那份快照没标注过时 "
-            "box=null 且 why=not_annotated_in_archive（**不会补一个框**）。"
-            "include_dom 控制 DOM 详略；要元素清单且不想花太多 token 就用 outline。"
+            "range=null 且 why=not_annotated_in_archive（**不会补一个框**）。"
+            "include_dom 控制 DOM 详略；要结构又不想花太多 token 就用 outline。"
         ),
         "inputSchema": _SCHEMA_GET_PAGE,
     },
     {
-        "name": "get_region_elements",
-        "title": "切块里的元素（名称 + 范围）",
-        "fn": _get_region_elements,
-        "description": (
-            "回答「这块区域里有什么、各自占多大地方」。返回切块自身的名称/类型/框，"
-            "以及块里的元素清单：每个元素给 id、name、tag、text、box。"
-            "name 为空表示还没命名（unnamed 会告诉你有几条），**不会拿选择器冒充名字**。"
-            "刻意**不返回 selector**：这个工具是给人/模型看结构的，"
-            "要按 id 改标注用 annotate_element。"
-            "元素的 box 只在与 archive_key 同一份快照时给出；"
-            "跨快照时标 geometry_from_other_snapshot（不拿旧坐标当当前事实）。"
-        ),
-        "inputSchema": _SCHEMA_REGION_ELEMENTS,
-    },
-    {
         "name": "annotate_element",
-        "title": "增/改/删切块里的元素标注",
+        "title": "增/改/删/看切块里的元素标注",
         "fn": _annotate_element,
         "description": (
-            "在切块上做元素的增改删。这是**写**操作，会改变归档旁边的页面级数据，"
-            "每次都记进调用台账。"
+            "切块里元素标注的四个动作，一个工具（参数表只教一次）。"
+            "action=list：列出这块（或整页，不给 region_id）的元素标注——每项给 "
+            "id、name、range（存储里 local_box 的原样）、observed_in，不给 selector。"
             "action=add：把一个 selector 采集进 region_id 这块（按 selector 去重，"
             "只补事实，不动人填的 name/desc/note，也不删本次没传的旧标注）。"
             "action=update：按 element_id 改 name/desc/note/enabled。"

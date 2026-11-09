@@ -17,15 +17,19 @@
 ```
 GET    /api/pages/tree                          左栏 URL 目录（含计数与孤儿页面）
 POST   /api/pages/migrate                       显式迁移旧的归档级区域/标注
-GET    /api/pages/{pk}                          四件事：url / DOM / 切块 / 截图地址
+GET    /api/pages/{pk}                          四件事：url / DOM / 切块（含名称+范围）/ 截图地址
 GET    /api/pages/{pk}/regions                  块（以某份归档为视角）
 PUT    /api/pages/{pk}/regions                  整体替换块集合
-GET    /api/pages/{pk}/regions/{rid}/elements   元素：名称 + 范围
 POST   /api/pages/{pk}/regions/{rid}/elements   批量增改（只补事实）
 PATCH  /api/pages/{pk}/elements/{lid}           改人填字段
 DELETE /api/pages/{pk}/elements/{lid}           删除
 GET    /api/pages/{pk}/regions/{rid}/shot       直接返回 PNG
 ```
+
+★ 没有"单独取切块元素"的端点：切块的**名称 + 范围**就在
+``GET /api/pages/{pk}`` 的 ``regions[]`` 里（``name`` + ``range``，``range`` 是
+存储里 ``boxes[archive_key]`` 的原样）。元素清单不是切块的属性，要它就走 MCP
+的 ``annotate_element``（那条路径有鉴权与台账）。
 """
 from __future__ import annotations
 
@@ -53,7 +57,6 @@ router = APIRouter(prefix="/api", tags=["pages"])
 #: 与 ``services_materialize._SAFE_NAME`` 同一判据。读端点被打得更频繁，
 #: 它必须自己能守门，不依赖写路径的内部常量。
 _SAFE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
-
 
 def _safe(value: str, what: str) -> str:
     if not _SAFE.match(value):
@@ -147,7 +150,7 @@ def get_page(
 
     chosen_key = str(chosen.get("archive_key"))
     locators = services_locators.read_locators(page_key)["locators"]
-    regions = services_pages.regions_view(page_key, chosen_key, locators=locators)
+    regions = services_pages.regions_view(page_key, chosen_key)
 
     if include_dom not in ("none", "outline", "elements"):
         raise HTTPException(
@@ -402,83 +405,6 @@ class ElementPatchBody(BaseModel):
     desc: str | None = Field(default=None, max_length=500)
     note: str | None = Field(default=None, max_length=500)
     enabled: bool | None = None
-
-
-@router.get("/pages/{page_key}/regions/{region_id}/elements")
-def get_region_elements(page_key: str, region_id: str, archive_key: str = ""):
-    """一块区域里的元素：**名称 + 元素范围**。
-
-    刻意**不返回 selector**：这个接口回答的是"这块里有什么、各自占多大地方"，
-    给人看、给模型看结构。要操作元素走 MCP 的 ``annotate_element``（它需要
-    ``element_id``），不给 selector 是为了让"拿到 selector 就能点"这条捷径
-    只存在于已明确鉴权的那一面。
-
-    ``box`` 的可用性取决于 ``observed_in`` 与 ``archive_key`` 是否同一份快照：
-    不同快照里元素位置未知，标 ``geometry_unknown`` 而不是给旧坐标。
-    """
-    _page(page_key)
-    _safe(region_id, "区域")
-    region = next(
-        (
-            r
-            for r in services_regions.read_regions(page_key).get("regions") or []
-            if str(r.get("id")) == region_id
-        ),
-        None,
-    )
-    if region is None:
-        raise NotFound(f"区域 {region_id} 不存在")
-
-    locators = [
-        l
-        for l in services_locators.read_locators(page_key)["locators"]
-        if str(l.get("region_id")) == region_id
-    ]
-
-    boxes = region.get("boxes") or {}
-    view = archive_key or (
-        max(boxes, key=lambda k: str(boxes[k].get("observed_at") or "")) if boxes else ""
-    )
-    box = boxes.get(view) if view else None
-
-    elements = []
-    unnamed = 0
-    for loc in locators:
-        name = str(loc.get("name") or "")
-        if not name:
-            unnamed += 1
-        item: dict = {"id": loc.get("id"), "name": name, "tag": loc.get("tag") or ""}
-        if loc.get("text"):
-            item["text"] = loc.get("text")
-        if loc.get("observed_in") and view and loc.get("observed_in") == view and loc.get(
-            "local_box"
-        ):
-            item["box"] = loc["local_box"]
-        elif loc.get("local_box"):
-            item["why"] = "geometry_from_other_snapshot"
-            item["observed_in"] = loc.get("observed_in") or ""
-        elements.append(item)
-
-    out = {
-        "page_key": page_key,
-        "region": {
-            "id": region.get("id"),
-            "name": region.get("name") or "",
-            "kind": region.get("kind") or "block",
-            "box": (
-                {k: box.get(k) for k in ("x", "y", "w", "h")} if box else None
-            ),
-        },
-        "archive_key": view,
-        "total": len(elements),
-        "unnamed": unnamed,
-        "elements": elements,
-    }
-    if region.get("members"):
-        out["members"] = region["members"]
-    if box is None:
-        out["region"]["why"] = "not_annotated_in_archive"
-    return out
 
 
 @router.post("/pages/{page_key}/regions/{region_id}/elements")

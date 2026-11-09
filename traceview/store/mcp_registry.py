@@ -59,8 +59,8 @@ SEED_TOOL_TIERS: dict[str, str] = {
     #   最小集合，放进只读档才有意义 —— 否则 AI 拿不到页面上下文就无从定位。
     "list_pages": "read",
     "get_page": "read",
-    "get_region_elements": "read",
-    # 写：会改页面级标注文件并进台账，与 trace_upload 同类，只给全档。
+    # 写 + 读标注：同一个工具四动作（list/add/update/delete），
+    # 因为 add 与 update 是同一件事的两半，拆开会让参数表教两遍。
     "annotate_element": "full",
     # 图：要起浏览器渲染，是"多花 CPU"的操作，与 get_screenshot 同类。
     "get_region_screenshot": "full",

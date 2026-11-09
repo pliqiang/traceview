@@ -161,9 +161,9 @@ def test_page_detail_returns_url_dom_regions_and_shots(client, page_with_two_arc
     assert body["dom"]["available"] is True
     assert body["dom"]["interactive"] >= 1
 
-    # 最新那份没有几何 → box 为 null 且给原因，不补框
+    # 最新那份没有几何 → range 为 null 且给原因，不补框
     for region in body["regions"]:
-        assert region["box"] is None
+        assert region["range"] is None
         assert region["why"] == "not_annotated_in_archive"
         assert first in region["archives"]
 
@@ -173,7 +173,12 @@ def test_page_detail_with_archive_key_gives_box_and_shot(client, page_with_two_a
     body = client.get(f"/api/pages/{key}", params={"archive_key": first}).json()
 
     left = next(r for r in body["regions"] if r["id"] == "r-left")
-    assert left["box"] == {"x": 0, "y": 0, "w": 200, "h": 800}
+    # HTTP 面给完整的存储值（含 viewport / scroll / observed_at，用来核对框）
+    assert left["range"]["x"] == 0 and left["range"]["y"] == 0
+    assert left["range"]["w"] == 200 and left["range"]["h"] == 800
+    assert left["range"]["viewport"] == {"w": 1000, "h": 800}
+    assert left["range"]["scroll"] == {"x": 0, "y": 0}
+    assert left["range"]["observed_at"]
     assert left["shot"] == (
         f"/api/pages/{key}/regions/r-left/shot?archive_key={first}"
     )
@@ -209,81 +214,8 @@ def test_archive_not_belonging_to_page_is_404(client, page_with_two_archives):
 # ---------------------------------------------------------------------------
 
 
-def test_elements_carry_name_and_box_but_never_selector(client, page_with_two_archives):
-    key, first, _ = page_with_two_archives
-    r = client.post(
-        f"/api/pages/{key}/regions/r-left/elements",
-        json={
-            "archive_key": first,
-            "items": [
-                {"selector": "#left a", "tag": "a", "text": "首页",
-                 "local_box": {"x": 4, "y": 10, "w": 100, "h": 20}},
-            ],
-        },
-    )
-    assert r.status_code == 200, r.text
-
-    body = client.get(
-        f"/api/pages/{key}/regions/r-left/elements", params={"archive_key": first}
-    ).json()
-
-    assert body["region"]["name"] == "左侧导航栏"
-    assert body["region"]["box"] == {"x": 0, "y": 0, "w": 200, "h": 800}
-    assert body["total"] == 1
-    assert body["unnamed"] == 1          # 名字为空 → 计数，不拿 selector 冒充
-
-    element = body["elements"][0]
-    assert element["name"] == ""
-    assert element["box"] == {"x": 4, "y": 10, "w": 100, "h": 20}
-    assert "selector" not in element
-    assert "selector" not in json.dumps(body)
 
 
-def test_elements_from_other_snapshot_report_unknown_geometry(client, page_with_two_archives):
-    key, first, second = page_with_two_archives
-    client.post(
-        f"/api/pages/{key}/regions/r-left/elements",
-        json={
-            "archive_key": first,
-            "items": [{"selector": "#left a", "tag": "a",
-                       "local_box": {"x": 4, "y": 10, "w": 100, "h": 20}}],
-        },
-    )
-    body = client.get(
-        f"/api/pages/{key}/regions/r-left/elements", params={"archive_key": second}
-    ).json()
-    element = body["elements"][0]
-    assert element["why"] == "geometry_from_other_snapshot"
-    assert element["observed_in"] == first
-    assert "box" not in element          # 不把旧坐标当当前事实
-
-
-def test_element_patch_and_delete(client, page_with_two_archives):
-    key, first, _ = page_with_two_archives
-    client.post(
-        f"/api/pages/{key}/regions/r-left/elements",
-        json={"archive_key": first, "items": [{"selector": "#left a", "tag": "a"}]},
-    )
-    loc_id = client.get(
-        f"/api/pages/{key}/regions/r-left/elements", params={"archive_key": first}
-    ).json()["elements"][0]["id"]
-
-    patched = client.patch(
-        f"/api/pages/{key}/elements/{loc_id}", json={"name": "首页入口"}
-    )
-    assert patched.status_code == 200
-    assert patched.json()["locators"][0]["name"] == "首页入口"
-
-    assert client.delete(f"/api/pages/{key}/elements/{loc_id}").status_code == 200
-    left = client.get(
-        f"/api/pages/{key}/regions/r-left/elements", params={"archive_key": first}
-    ).json()
-    assert left["total"] == 0
-
-
-def test_elements_for_unknown_region_is_404(client, page_with_two_archives):
-    key, _, _ = page_with_two_archives
-    assert client.get(f"/api/pages/{key}/regions/r-nope/elements").status_code == 404
 
 
 # ---------------------------------------------------------------------------
@@ -319,9 +251,13 @@ def test_save_reports_removed_regions_and_orphaned_elements(client, page_with_tw
     assert body["removed_regions"] == ["r-left"]
     assert body["orphaned_elements"] == 1
 
-    # 标注还在，只是不再属于任何块
-    remaining = client.get(f"/api/pages/{key}/regions/r-list/elements", params={"archive_key": first}).json()
-    assert remaining["total"] == 0
+    # 标注还在，只是不再属于任何块（直接读页面级真身）
+    from traceview.api import services_locators
+
+    locs = services_locators.read_locators(key)["locators"]
+    assert len(locs) == 1
+    assert locs[0]["region_id"] == ""
+    assert locs[0]["orphaned"] is True
     raw = client.get(f"/api/pages/{key}/regions").json()
     assert {r["id"] for r in raw["regions"]} == {"r-list"}
 
@@ -433,7 +369,7 @@ def test_legacy_put_writes_page_level_and_shows_up_in_page_api(client, page_with
     assert {r["id"] for r in page["regions"]} == {"r-left"}
     left = page["regions"][0]
     assert left["name"] == "改后的名字"
-    assert left["box"]["w"] == 210
+    assert left["range"]["w"] == 210
 
 
 def test_legacy_locators_endpoint_reads_page_level(client, page_with_two_archives):
