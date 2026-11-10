@@ -519,8 +519,22 @@ export function Pages() {
     return `已描框 ${marked} 条；${why.join("，")}（未描框）`;
   })();
 
-  // 换区域时清空选中：上一条定位属于上一块，留着会让右边详情看起来"错位"
+  /**
+   * 换区域时清空选中 —— 只在**块 id 真的变了**时才清。
+   *
+   * ★ 为什么不能只看 `focused?.id`：
+   *   `focused` 是 `scopedAll.find(...)` 算出来的，`regionsQuery` 每次
+   *   refetch（保存、失效重拉）都会产生**新的对象**，但 `id` 是同一个。
+   *   而初次加载时 `focused` 是 `undefined` → 有值，effect 也会跑一遍。
+   *   两者都会在"人刚点完采集"之后清空 `staged` —— 实测表现为
+   *   "再点一次采集，条数从 37 变成 73"（草稿被清过，又加了一遍）。
+   *   所以用 ref 记住上一次的块 id，只比较 id。
+   */
+  const lastFocusIdRef = useRef<string | null>(null);
   useEffect(() => {
+    const cur = focused?.id ?? null;
+    if (lastFocusIdRef.current === cur) return;
+    lastFocusIdRef.current = cur;
     setActiveLocatorId(null);
     setStagedActive(null);
     /**
@@ -631,6 +645,7 @@ export function Pages() {
         // 可读定位（标准 CSS）与身份选择器分开存，见 lib/locator.ts 的说明
         locator: it.locator,
         locator_positional: it.locator_positional,
+        locator_candidates: it.locator_candidates,
         tag: it.tag,
         text: it.text,
         local_box: it.local_box,
@@ -1592,6 +1607,8 @@ export function Pages() {
                           locators={regionLocators}
                           activeId={activeLocatorId}
                           showAll={outlineAll}
+                          staged={staged}
+                          stagedActive={stagedActive}
                           onResult={setMarkResult}
                         />
                         {/*

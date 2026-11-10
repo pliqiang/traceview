@@ -28,24 +28,46 @@ export function LocatorOutline({
   locators,
   activeId,
   showAll,
+  staged,
+  stagedActive,
   onResult,
 }: {
   iframe: React.RefObject<HTMLIFrameElement | null>;
-  /** 当前这块区域的全部定位（含已停用的）。 */
+  /** 当前这块区域的全部**已保存**定位（含已停用的）。 */
   locators: PageElement[];
   activeId?: string | null;
   /** 是否给全部定位描框；关着时只描选中那一条。 */
   showAll: boolean;
+  /**
+   * 采集出来、**还没保存**的定位。
+   *
+   * ★ 它们也要描框：采集的意义就是"看看这个元素在哪"，
+   *   不给它们描框等于采集完什么也看不见（实测把自己这个能力弄丢过 ——
+   *   采集落盘那一版它们天然在 `locators` 里，改成草稿后就不在了）。
+   * ★ 编号用 `S1`/`S2` 而不是数字：它们不在已保存列表里，
+   *   给数字会和列表里的编号撞车，人分不清"框 3"指哪条。
+   */
+  staged?: { selector: string; local_box: { x: number; y: number; w: number; h: number } }[];
+  /** 当前选中的未保存行（按 selector 指认，它还没有 id）。 */
+  stagedActive?: string | null;
   onResult?: (r: LocatorMarkResult) => void;
 }) {
   /** 回调放进 ref：`onResult` 每次渲染都是新函数，直接进依赖会无限重跑。 */
   const cbRef = useRef(onResult);
   cbRef.current = onResult;
 
+  const drafts = staged ?? [];
+
   // 要描哪些：关着时只有选中项，开着时全部（停用的带上 disabled 让框弱化）
-  const wanted = showAll
+  const savedWanted = showAll
     ? locators
     : locators.filter((l) => l.id === activeId);
+  /**
+   * 未保存行：**始终全描**（它们数量少，且刚采出来正是要看的时候）。
+   * 不做"只描选中的" —— 那会出现"采了 20 个只看见 1 个框"，
+   * 而人正需要一眼看出这批都圈了哪些。
+   */
+  const stagedWanted = drafts.filter((s) => s && s.selector);
 
   /**
    * 编号 = 这一条在**完整列表**里的位置（1 起）。
@@ -59,8 +81,11 @@ export function LocatorOutline({
   // 依赖用字符串签名而不是数组本身：`locators`/`wanted` 每次渲染都是新数组，
   // 直接进依赖会每帧重标（几百个属性写），那是白白烧 CPU。
   const sig =
-    wanted.map((l) => `${l.id}|${l.selector}|${!l.enabled}`).join(";") +
-    `#${activeId ?? ""}`;
+    savedWanted.map((l) => `${l.id}|${l.selector}|${!l.enabled}`).join(";") +
+    `#${activeId ?? ""}` +
+    `|S:` +
+    stagedWanted.map((s) => s.selector).join(";") +
+    `#${stagedActive ?? ""}`;
 
   /**
    * 擦掉 iframe 里的描框 —— 只在**这个组件真的被卸载**时做。
@@ -93,15 +118,40 @@ export function LocatorOutline({
     const apply = () => {
       const doc = iframeDocument(frame);
       if (!doc) return;
-      const result = markLocators(
-        doc,
-        wanted.map((l) => ({
+      /*
+        ★ 已保存行 + 未保存行**一起**交给 markLocators，一次画完。
+
+          分两次调用会让 `clearMarks` 把上一批擦掉（它内部先清再画），
+          结果是"后画的赢"，两批永远只剩一批。
+
+        ★ 未保存行的 selector 用 `mark.selector` 同一条路径 —— 它们
+          也是 nth 身份选择器（和已保存的同一套算法），所以描框的
+          "框 ↔ 列表行"对照规则完全一致，不需要第二套逻辑。
+
+        ★ 编号用负数区分：已保存 1..N，未保存 -1..-M，在徽章上渲染成
+          `S1`/`S2`。不这么区分的话，采一批新元素后画面上会出现两个「3」。
+      */
+      const marks = [
+        ...savedWanted.map((l) => ({
           id: l.id,
           selector: l.selector,
           disabled: !l.enabled,
           num: numOf.get(l.id),
         })),
-        activeId ?? null,
+        ...stagedWanted.map((s, i) => ({
+          id: `staged:${s.selector}`,
+          selector: s.selector,
+          disabled: false,
+          num: -(i + 1),
+          // 草稿标记：让描框层打 `data-tv-loc-draft`，样式上（虚线青色）
+          // 和测试上（只数已保存框）都能把它和已保存的区分开
+          draft: true,
+        })),
+      ];
+      const result = markLocators(
+        doc,
+        marks,
+        activeId ?? (stagedActive ? `staged:${stagedActive}` : null),
       );
       cbRef.current?.(result);
     };

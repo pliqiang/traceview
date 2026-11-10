@@ -79,7 +79,35 @@ try:
         check("采集出了定位条目", n_rows > 5, f"{n_rows} 条")
 
         def marks_in_frame():
-            return page.frame_locator("iframe").locator("[data-tv-loc]").count()
+            """
+            **已保存**定位的描框数量。
+
+            ★ 必须排除草稿（`data-tv-loc-draft`，编号 `S1`/`S2` 那些）。
+              草稿**始终全描**（采集完就该看得见它们在哪），
+              下面每一条断言问的都是"已保存定位里描了几个框"。
+              一并数进去会让"只描 1 个"变成"1 + N 个草稿框"，测的就不是
+              同一件事了。
+
+            ★ 判据是元素自己的 `data-tv-loc-draft`，不是编号。
+              编号写在**独立的徽章节点**上（`<span data-tv-locnum>`），
+              描框元素身上根本没有编号属性 —— 第一版按元素编号判断，
+              读到的永远是空串，一条草稿都排不掉，三条断言全红。
+            """
+            return page.evaluate(
+                """() => {
+                    const d = document.querySelector('iframe')?.contentDocument;
+                    if (!d) return 0;
+                    return d.querySelectorAll('[data-tv-loc]:not([data-tv-loc-draft])').length;
+                }""")
+
+        def drafts_in_frame():
+            """草稿描框数量。和 `marks_in_frame` 互为补集，一起构成全部框。"""
+            return page.evaluate(
+                """() => {
+                    const d = document.querySelector('iframe')?.contentDocument;
+                    if (!d) return 0;
+                    return d.querySelectorAll('[data-tv-loc-draft]').length;
+                }""")
 
         # ---- 关闭态：未选中时一个框都没有 ----
         check("未选中时画布上没有描框", marks_in_frame() == 0,
@@ -145,11 +173,18 @@ try:
               f"{page.locator('[data-tvl-link]').count()} 条")
 
         # ---- 编号：框上的数字 = 列表里的数字 ----
-        badges = frame_eval(
+        # ★ 草稿徽章（`S1`/`S2`…）必须剔除：它们按草稿自己的序号编，
+        #   和已保存列表的 1..N 是两个体系。混在一起比会 `int('S1')` 直接崩。
+        badges_all = frame_eval(
             """() => Array.from(document.querySelectorAll('[data-tv-locnum]'))
                  .map((b) => b.textContent)"""
-        )
+        ) or []
+        badges = [b for b in badges_all if not b.startswith("S")]
+        s_badges = [b for b in badges_all if b.startswith("S")]
         check("描框上出现编号", len(badges) > 5, f"{len(badges)} 个徽章")
+        check("草稿描框用 S 前缀编号（不与已保存撞号）",
+              len(s_badges) > 0 and s_badges == [f"S{i + 1}" for i in range(len(s_badges))],
+              f"{len(s_badges)} 个草稿徽章 {s_badges[:5]}")
 
         row_nums = page.evaluate(
             """() => Array.from(document.querySelectorAll('[data-tvr-locnum]'))

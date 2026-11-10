@@ -79,6 +79,184 @@ function isDynamicClass(token: string): boolean {
 }
 
 /**
+ * 一条定位候选 + 它的置信度。
+ *
+ * ★ 为什么要多候选而不是只给一条：
+ *   同一个元素有几种**互相独立**的表达方式，它们的失效条件不同 ——
+ *   这正是"资产不至于一变就不能用"的关键。
+ *   （注意：同一个生成器换个写法给 8 条**不算**多候选，实测那种候选
+ *   互相是同生共死的变体，跨快照零提升。必须是不同来源。）
+ */
+export interface LocatorCandidate {
+  /** 定位字符串（标准 CSS）。 */
+  locator: string;
+  /** 0–100。越高越可信。规则见 `confidenceOf`。 */
+  confidence: number;
+  /** 这条靠什么成立，直接显示给人看。 */
+  basis: LocatorBasis;
+  /** 一句话说明为什么是这个分数。 */
+  why: string;
+}
+
+export type LocatorBasis =
+  /** 测试钩子：data-testid / data-test / data-cy / data-auto —— 应用显式留下的 */
+  | "testHook"
+  /** 人工 id */
+  | "id"
+  /** 受控属性（href/src/title/alt/name/role） */
+  | "attribute"
+  /** 应用语义 class（唯一） */
+  | "class"
+  /** 祖先作用域 + 自身 class */
+  | "scoped"
+  /** 只能靠位置序号 */
+  | "positional";
+
+/**
+ * 置信度规则（0–100）。
+ *
+ * ★ 打分依据不是"看起来稳"，而是**实测**：
+ *   · `data-auto` 类测试钩子：本仓库归档里有 134 处、123 个值，
+ *     且是应用自己写死的语义值（`createFile`/`showShareMenu`）。
+ *     改版时最不容易动 —— elbe 那套人工资产库也优先用它。
+ *   · 唯一 class：实测 16/16 唯一命中，但 class 可能被重命名。
+ *   · 位置序号：只要页面结构变（增删列表项、调顺序）就错位。
+ *     实测这是我们 70/75 条的历史包袱，必须是低分。
+ */
+const BASE_SCORE: Record<LocatorBasis, number> = {
+  testHook: 95,
+  id: 90,
+  attribute: 80,
+  class: 70,
+  scoped: 60,
+  positional: 25,
+};
+
+/** 从选择器字符串反推它是靠什么成立的。 */
+export function basisOf(selector: string): LocatorBasis {
+  if (/\[\s*data-(testid|test|test-id|cy|qa|auto|automation-id)\s*[~|^$*]?=/.test(selector)) {
+    return "testHook";
+  }
+  if (/(^|[\s>+~(])\?*#[A-Za-z][\w-]*/.test(selector)) return "id";
+  // 含位置序号 → 低分，不管前面多么像有锚点
+  if (/:nth-(of-type|child)\(/.test(selector)) return "positional";
+  if (/\[\s*(href|src|title|alt|name|role|type|aria-label)\s*[~|^$*]?=/.test(selector)) {
+    return "attribute";
+  }
+  // 有空格 = 祖先作用域 + 后代
+  if (/\s/.test(selector.trim())) return "scoped";
+  return "class";
+}
+
+/** 置信度 + 一句话理由。 */
+export function confidenceOf(selector: string): { score: number; basis: LocatorBasis; why: string } {
+  const basis = basisOf(selector);
+  let score = BASE_SCORE[basis];
+  const notes: string[] = [];
+
+  // 长度惩罚：越长越可能嵌了偶然结构。实测 76 → 28 字符是明显改善。
+  if (selector.length > 60) {
+    score -= 10;
+    notes.push(`偏长（${selector.length} 字符）`);
+  }
+  // 只靠 tag 名（`img`、`div`）几乎等于没定位
+  if (/^[a-z]+$/.test(selector)) {
+    score -= 25;
+    notes.push("只有标签名");
+  }
+  // 后代深度惩罚：`a b c d` 这种每多一层就多一个断点
+  const depth = selector.split(/\s+/).length - 1;
+  if (depth > 2) {
+    score -= (depth - 2) * 5;
+    notes.push(`后代 ${depth} 层`);
+  }
+
+  const label: Record<LocatorBasis, string> = {
+    testHook: "测试钩子",
+    id: "唯一 id",
+    attribute: "受控属性",
+    class: "唯一 class",
+    scoped: "祖先作用域",
+    positional: "只能靠位置",
+  };
+  return {
+    score: Math.max(0, Math.min(100, score)),
+    basis,
+    why: notes.length ? `${label[basis]}，${notes.join("、")}` : label[basis],
+  };
+}
+
+/**
+ * 生成一个元素的多条定位候选，按置信度降序。
+ *
+ * ★ 候选必须**来源不同**才有多候选的价值：这里刻意用不同的锚点类型
+ *   各生成一条，而不是同一个锚点换写法（实测那种零提升）。
+ *   去重按**字符串不同**，同时保证每条都在当前文档里唯一命中该元素。
+ */
+export function locatorCandidates(el: Element): LocatorCandidate[] {
+  const doc = el.ownerDocument;
+  const raw: string[] = [];
+
+  // 1) 主定位：成熟库给的（它内部按 id→attribute→class→tag→位置 优先级挑）
+  try {
+    const main = locatorFor(el);
+    if (main && !main.includes(":scope")) raw.push(main);
+  } catch {
+    /* ignore */
+  }
+
+  // 2) 补充：测试钩子（库不保证优先选它，但它是我们最想要的）
+  const tag = el.tagName.toLowerCase();
+  for (const a of ["data-testid", "data-test", "data-cy", "data-auto"]) {
+    const v = el.getAttribute(a);
+    if (!v) continue;
+    raw.push(`[${a}="${v.replace(/"/g, '\\"')}"]`);
+  }
+
+  // 3) 补充：唯一 class（库可能已经用了，去重会处理）
+  for (const c of Array.from(el.classList)) {
+    if (!c || c.startsWith("tvr-") || isDynamicClass(c)) continue;
+    raw.push(`${tag}.${CSS.escape(c)}`);
+    break; // 一个就够，多了是"同一锚点换写法"
+  }
+
+  // 4) 兜底：祖先作用域（用父级唯一 class / id + 自身）
+  const parent = el.parentElement;
+  if (parent) {
+    if (parent.id) {
+      raw.push(`#${CSS.escape(parent.id)} > ${tag}`);
+    } else {
+      for (const pc of Array.from(parent.classList)) {
+        if (!pc || pc.startsWith("tvr-") || isDynamicClass(pc)) continue;
+        raw.push(`.${CSS.escape(pc)} ${tag}`);
+        break;
+      }
+    }
+  }
+
+  // 验证唯一命中 + 去重 + 打分
+  const seen = new Set<string>();
+  const out: LocatorCandidate[] = [];
+  for (const sel of raw) {
+    if (!sel || seen.has(sel)) continue;
+    seen.add(sel);
+    let ok = false;
+    try {
+      const list = doc.querySelectorAll(sel);
+      ok = list.length === 1 && list[0] === el;
+    } catch {
+      ok = false;
+    }
+    // ★ 不唯一的一律丢弃：留一条会命中多个的候选，等于留一个会说谎的定位
+    if (!ok) continue;
+    const { score, basis, why } = confidenceOf(sel);
+    out.push({ locator: sel, confidence: score, basis, why });
+  }
+  out.sort((a, b) => b.confidence - a.confidence);
+  return out;
+}
+
+/**
  * 生成一个元素的定位。
  *
  * 返回的字符串保证在当前文档里**唯一命中该元素**（库内部会验证；

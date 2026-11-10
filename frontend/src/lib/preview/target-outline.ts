@@ -286,6 +286,16 @@ export interface LocatorMark {
    * 不传就不画编号（只有框）。
    */
   num?: number;
+  /**
+   * 草稿：采集出来、**还没保存**的定位。
+   *
+   * ★ 要单独打一个属性（`data-tv-loc-draft`），不能靠"编号是 S 开头"来区分：
+   *   编号写在**独立的徽章节点**上，描框元素自己身上没有编号属性 ——
+   *   实测靠元素属性判断草稿，读到的永远是空串，一条都排不掉。
+   * ★ 顺带给出**视觉区分**（草稿用虚线青色框）：草稿和已保存混在一屏，
+   *   只靠编号前缀分，框本身长得一模一样，人扫一眼分不出哪些是还没落库的。
+   */
+  draft?: boolean;
 }
 
 export interface LocatorMiss {
@@ -337,6 +347,15 @@ const LOC_CSS =
   "outline-style:dashed !important;" +
   "outline-color:rgba(99,102,241,.45) !important;" +
   "}" +
+  // 草稿框：虚线 + 青色。已保存的是实线靛蓝 —— 混在一屏时必须一眼分得出
+  // 哪些还没落库，否则用户会以为采集完就等于存好了。
+  '[data-tv-loc-draft="1"]{' +
+  "outline:1px dashed #06b6d4 !important;" +
+  "outline-offset:-1px !important;" +
+  "}" +
+  '[data-tv-loc-draft="1"][data-tv-loc-active="1"]{' +
+  "outline:2px dashed #f97316 !important;" +
+  "}" +
   // 编号徽章本体。左右/上下由 JS 按**视口坐标**写进 inline style。
   //
   // ★ 为什么用 `fixed` + 视口坐标，而不是 `absolute` + 文档坐标（第一版就是那样，
@@ -365,7 +384,7 @@ const LOC_CSS =
 
 /** 清掉上一次的所有标记（标记可能散落在多个文档里）。 */
 function clearMarks(doc: Document): void {
-  for (const attr of ["data-tv-loc", "data-tv-loc-active", "data-tv-loc-off"]) {
+  for (const attr of ["data-tv-loc", "data-tv-loc-active", "data-tv-loc-off", "data-tv-loc-draft"]) {
     for (const el of Array.from(doc.querySelectorAll(`[${attr}]`))) {
       el.removeAttribute(attr);
     }
@@ -428,7 +447,14 @@ function addNumBadge(el: Element, num: number, state: string): HTMLElement {
   const owner = el.ownerDocument;
   const badge = owner.createElement("span");
   badge.setAttribute("data-tv-locnum", state);
-  badge.textContent = String(num);
+  /*
+    ★ 负数编号 = **未保存**的采集结果，渲染成 `S1`/`S2`。
+      不用数字区分的话，采一批新元素后画面上会出现两个「3」
+      （一个属于已保存列表，一个属于草稿），而框上的编号
+      唯一的意义就是"和列表里的第几行对上" —— 撞车就没法对上了。
+    ★ 放大 1 后取正：`S1` 比 `S0` 自然，人从 1 数起。
+  */
+  badge.textContent = num < 0 ? `S${-num}` : String(num);
   (owner.body ?? owner.documentElement).appendChild(badge);
   placeNumBadge(el, badge);
   // 记下来：滚动/缩放时要重算，否则 fixed 徽章会脱离元素
@@ -528,6 +554,7 @@ export function markLocators(
     const isActive = Boolean(activeId && mark.id === activeId);
     if (isActive) apply.setAttribute("data-tv-loc-active", "1");
     if (mark.disabled) apply.setAttribute("data-tv-loc-off", "1");
+    if (mark.draft) apply.setAttribute("data-tv-loc-draft", "1");
 
     // 编号：和右侧列表同一个数字，靠它把"框"和"行"对上（连线已被去掉）
     if (mark.num !== undefined) {

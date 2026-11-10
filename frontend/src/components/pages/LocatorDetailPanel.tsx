@@ -58,6 +58,35 @@ export function LocatorDetailPanel({
   const [desc, setDesc] = useState("");
   const [note, setNote] = useState("");
   const [enabled, setEnabled] = useState(true);
+  /**
+   * 未保存行里**选中**的那条定位候选。
+   *
+   * ★ 现在只是"选中给人看"，不做保存（保存走哪条以后再说）。
+   *   默认取置信度最高的一条 —— 列表里/画布上默认展示的就是它。
+   */
+  const [picked, setPicked] = useState<string>("");
+
+  /** 候选列表；没有候选时退回单条 locator / selector。 */
+  const cands = (() => {
+    const list = staged?.locator_candidates ?? [];
+    if (list.length > 0) return list;
+    const one = staged?.locator || staged?.selector;
+    return one ? [{ locator: one, confidence: 50, basis: "class" as const, why: "唯一可用定位" }] : [];
+  })();
+  /**
+   * 换到另一条未保存行时把选择重置成「置信度最高的那条」。
+   *
+   * ★ 依赖里只放 selector，不放进 cands —— `cands` 每次渲染都是新数组，
+   *   进依赖会让"用户点了第 2 条"立刻被重置回第 1 条。
+   */
+  useEffect(() => {
+    if (!staged) return;
+    const first = staged.locator_candidates?.[0]?.locator
+      ?? staged.locator
+      ?? staged.selector;
+    setPicked(first);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [staged?.selector]);
 
   // 换选中项时重置草稿；同一项被外部更新（比如重新采集）也跟着刷新
   useEffect(() => {
@@ -171,37 +200,89 @@ export function LocatorDetailPanel({
           {field("描述", desc, setDesc, "这个元素是干什么的", true)}
           {field("备注", note, setNote, "边界情况 / 出现条件", true)}
 
-          <div className="mb-2 rounded border border-border bg-background/40 p-1.5">
+          {/*
+            ★ 定位候选：同一个元素的几种**互相独立**的表达，按置信度排序。
+              默认选中置信度最高的那条；点别的看它在画布上描哪个元素。
+
+              这是「资产不至于一变就全废」的落点：不同候选失效条件不同，
+              一条断了还能换另一条。同一个锚点换写法不叫候选（实测零提升）。
+          */}
+          <div className="mb-2">
             <div className="mb-1 flex items-baseline gap-1 text-2xs text-faint-foreground">
               <span>定位（标准 CSS，可拿去别处用）</span>
-              {staged.locator_positional ? (
-                <span
-                  data-tv-locator-positional="1"
-                  className="rounded bg-warning/15 px-1 text-[10px] text-warning"
-                  title="这条只能靠位置序号定位：页面结构一变就失效。不建议作为长期资产。"
-                >
-                  靠位置
+              <span className="flex-1" />
+              {cands.length > 1 ? (
+                <span className="text-[10px] text-faint-foreground/70">
+                  {cands.length} 条备选
                 </span>
               ) : null}
             </div>
-            <div className="mono break-all text-[10px] leading-relaxed text-foreground/90 select-all">
-              {staged.locator || staged.selector}
+
+            <div className="space-y-1">
+              {cands.map((c, i) => {
+                const on = c.locator === picked;
+                return (
+                  <button
+                    key={c.locator}
+                    type="button"
+                    data-tv-candidate={i}
+                    data-tv-candidate-active={on ? "1" : "0"}
+                    onClick={() => setPicked(c.locator)}
+                    title={c.why}
+                    className={
+                      "block w-full rounded border px-1.5 py-1 text-left transition-colors " +
+                      (on
+                        ? "border-primary/60 bg-primary/10"
+                        : "border-border bg-background/40 hover:bg-accent/60")
+                    }
+                  >
+                    <span className="flex items-center gap-1">
+                      {/*
+                        置信度用三位数字（不是图标条）：这个面板很窄，
+                        条状图在这里只能表达 3 档，反而丢失信息。
+                        数字能直接比较"95 和 25 差多少"。
+                      */}
+                      <span
+                        data-tv-confidence={c.confidence}
+                        className={
+                          "mono shrink-0 rounded px-1 text-[10px] font-semibold tabular-nums " +
+                          (c.confidence >= 80
+                            ? "bg-primary/20 text-primary"
+                            : c.confidence >= 55
+                              ? "bg-accent text-muted-foreground"
+                              : "bg-warning/20 text-warning")
+                        }
+                      >
+                        {c.confidence}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate text-[10px] text-faint-foreground">
+                        {c.why}
+                      </span>
+                      {on ? (
+                        <Check className="h-2.5 w-2.5 shrink-0 text-primary" />
+                      ) : null}
+                    </span>
+                    <span className="mono mt-0.5 block break-all text-[10px] leading-relaxed text-foreground/90 select-all">
+                      {c.locator}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
+
             {/*
-              ★ 两个都显示，不是重复：
-                 `locator` 是给人看、能移植到 Selenium/Cypress 的标准 CSS；
-                 `selector` 是**身份**，进 signature、用于跨快照配对。
-                 两者算法不同，值也不同（实测 75/75 条都不一样）。
-                 只显示一个会让人以为另一个不存在，改 signature 时就会踩坑。
+              ★ 身份 selector 单独一节，不和候选混在一起。
+                它不是"一条更差的候选"，而是**另一种职责**：描框与框↔行对照。
+                混进候选列表会让人以为"选它就能保存"，而它保存出去别人用不了。
             */}
-            {staged.locator && staged.locator !== staged.selector ? (
-              <div
-                className="mono mt-1 break-all text-[10px] leading-relaxed text-faint-foreground select-all"
-                title="身份选择器：用于跨快照配对同一块。不是给人改的，改名/改类型它不变。"
-              >
-                身份 {staged.selector}
+            <div className="mt-1.5 rounded border border-dashed border-border px-1.5 py-1">
+              <div className="text-[10px] leading-snug text-faint-foreground/80">
+                身份 selector · 只用于描框与「框 ↔ 列表行」对照
               </div>
-            ) : null}
+              <div className="mono mt-0.5 break-all text-[10px] leading-relaxed text-muted-foreground select-all">
+                {staged.selector}
+              </div>
+            </div>
           </div>
 
           <div className="flex items-center gap-1">

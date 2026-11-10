@@ -10,13 +10,17 @@ export interface StagedLocator {
   /**
    * 可读、可移植的标准 CSS 定位（`lib/locator.ts` 生成）。
    *
-   * ★ 和 `selector` 分开：`selector` 是身份（进 signature，跨快照配对），
-   *   `locator` 是给人看、能复制到 Selenium/Cypress 用的那份。
-   *   两者由不同算法生成，值不同；只留一个会让人不知道另一个存在。
+   * ★ 和 `selector` 分开，是**两种职责**，不是同一件事的两种写法：
+   *   `selector` = 身份，用于描框与「框 ↔ 列表行」对照。它在这一屏量出来，
+   *                所以框的位置和它对得上；换一屏可能命中不到。
+   *   `locator`  = 操作，保存/导出/给别的框架用。可读、可移植。
+   *   合并会让"描框"或"保存"其中一头失效。
    */
   locator?: string;
   /** `locator` 是否只能靠位置序号 —— 是的话界面标「靠位置」。 */
   locator_positional?: boolean;
+  /** 同一元素的多条定位候选，按置信度降序；默认取第一条。 */
+  locator_candidates?: import("@/lib/locator").LocatorCandidate[];
   tag: string;
   text: string;
   /**

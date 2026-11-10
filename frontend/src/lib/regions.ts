@@ -1,5 +1,5 @@
 import type { RegionBox, RegionKind } from "@/lib/api/types";
-import { isPositional, safeLocator } from "@/lib/locator";
+import { isPositional, locatorCandidates, safeLocator } from "@/lib/locator";
 
 /**
  * 区域的 DOM 侧工具。
@@ -202,6 +202,13 @@ export function groupInRect(doc: Document, rect: RegionBox): RegionTarget | null
   const inside: Element[] = [];
 
   for (const el of Array.from(body.querySelectorAll("*"))) {
+    /*
+      ★ 跳过我们自己注入的描框/编号节点（拖框成组同样会被它们污染：
+        徽章有尺寸、落在框内，会被算成"被框住的成员"）。
+        同一个判据在 `elementsInRegion` 里也有一份 —— 两个函数都要，
+        因为它们是两条独立的采集路径。
+    */
+    if (isOurMark(el)) continue;
     const tag = el.tagName.toLowerCase();
     if (SKIP_TAGS.has(tag)) continue;
     const r = el.getBoundingClientRect();
@@ -399,6 +406,14 @@ export interface CollectCandidate {
   locator: string;
   /** `locator` 是否只能靠位置序号 —— 是的话界面上要标"不可靠"。 */
   locator_positional: boolean;
+  /**
+   * 同一元素的**多条**定位候选，按置信度降序。
+   *
+   * ★ 候选来源必须不同（测试钩子 / 唯一 class / 祖先作用域 / 受控属性），
+   *   不能是同一个锚点换写法 —— 后者实测跨快照零提升。
+   *   默认保存第一条（置信度最高），详情列可以选别的。
+   */
+  locator_candidates: import("./locator").LocatorCandidate[];
   tag: string;
   text: string;
   local_box: { x: number; y: number; w: number; h: number };
@@ -416,6 +431,32 @@ function ownText(el: Element): string {
 }
 
 /**
+ * 我们**自己注入**到页面里的节点/属性，采集时必须跳过。
+ *
+ * ★ 这是一条真实回归的修复，不是防御性代码：
+ *   未保存行也要描框之后，描框会往 iframe 里插
+ *   `[data-tv-loc]` 属性 + `<span data-tv-locnum>` 编号徽章（有尺寸、在区域内）。
+ *   采集循环遍历 `body.querySelectorAll("*")` 时会把**徽章本身**当成
+ *   "一个有文本、可见、尺寸达标的 span" 收进来。
+ *   实测：`elementsInRegion` 从 29 → 59。
+ *   后果不是多几条垃圾，而是**去重整条失效**：第二次采集时这批徽章
+ *   还不是"已存在"，于是又生成一批新 selector，列表从 29 涨到 58，
+ *   越点越多（第 3 次 87…）。
+ */
+/** 这个元素是不是我们自己画上去的（描框 / 编号 / 高亮）。 */
+function isOurMark(el: Element): boolean {
+  if (el.hasAttribute("data-tv-locnum")) return true;
+  if (el.hasAttribute("data-tv-loc")) return true;
+  if (el.hasAttribute("data-tv-target")) return true;
+  if (el.hasAttribute("data-tv-outline")) return true;
+  // `tvr-` 前缀的 class 也是我们加的
+  for (const c of Array.from(el.classList)) {
+    if (c.startsWith("tvr-")) return true;
+  }
+  return false;
+}
+
+/**
  * 采集一块区域里的元素候选（定位的原料）。
  *
  * 判据刻意保守 —— 区域里通常有几百个节点，全收下来人一眼就看不出哪条是哪条：
@@ -424,6 +465,7 @@ function ownText(el: Element): string {
  * - 尺寸 ≥ 6×6 且可见（`display:none` / 0×0 的占了 95 个零尺寸元素，实测）；
  * - 只收**有自己文本**或**本身就是可交互元素**的节点 —— 纯布局 `div` 不收，
  *   否则列表每一行会同时出现 行 / 行里的 4 个格子 / 格子里 2 个 span。
+ * - **跳过我们自己注入的描框/编号节点**（见 `isOurMark`）。
  *
  * 结果按文档顺序（≈ 视觉顺序），最多 `limit` 条。
  */
@@ -435,6 +477,18 @@ export function elementsInRegion(doc: Document, box: RegionBox, limit = 128): Co
 
   for (const el of Array.from(body.querySelectorAll("*"))) {
     if (out.length >= limit) break;
+    /*
+      ★ 跳过我们自己注入的描框/编号节点。必须放在**这里**（elementsInRegion
+        的主循环），不是别处 —— 我第一次加到了另一个函数的同名循环里，
+        代码看着"加了"，行为一点没变，白排查一轮。
+
+      为什么非加不可：描框会往 iframe 插 `<span data-tv-locnum>` 编号徽章，
+      它有尺寸、有文本、落在区域内，后面每条判据都拦不住。实测：
+        · elementsInRegion 从 29 → 58
+        · 更糟的是它让"再点采集去重"整条失效：这批徽章第二次采集时
+          才算"新元素"，于是又生成一批，列表 29 → 58 → 87 越点越多。
+    */
+    if (isOurMark(el)) continue;
     const tag = el.tagName.toLowerCase();
     if (SKIP_TAGS.has(tag)) continue;
     const r = el.getBoundingClientRect();
@@ -467,6 +521,7 @@ export function elementsInRegion(doc: Document, box: RegionBox, limit = 128): Co
       //   详见 docs/locator-strategy-review.md §7 ①。
       locator: safeLocator(el),
       locator_positional: isPositional(safeLocator(el)),
+      locator_candidates: locatorCandidates(el),
       tag,
       text: text.slice(0, 120),
       local_box: {
