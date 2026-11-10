@@ -153,8 +153,91 @@ def check_page(
     }
 
 
+def backfill_fingerprints(page_key: str, archive_key: str, *, cache=None) -> dict:
+    """给**没有指纹**的老标注补算指纹（在指定归档上）。
+
+    为什么必须有这一步
+    ==================
+
+    指纹是这一版才加的能力，已存的标注全部没有 ``fingerprint`` 字段。
+    没有补算的话，它们会在检测里永远停在 ``unsupported`` —— 也就是
+    "新功能上了，但你的历史数据一条都用不上"。实测：迁移过来的 75 条
+    标注，补算前 ``unsupported 75``，补算后同快照 ``ok 75``。
+
+    三条硬约束
+    ==========
+
+    1. **只补空的**。已有指纹的条目不碰 —— 那是当时那份快照上的观测，
+       现在补算出来的可能来自另一份快照（页面已经变了），覆盖等于篡改
+       历史判断依据。
+    2. **只算唯一命中的**。``multi`` 时挑哪个都是猜的，写进去的指纹会
+       成为"一个错误元素的权威描述"，比没有更糟。
+    3. **算不出来就留空**，并**如实回报**多少条没补上。返回体里
+       ``still_missing`` 必须能让人看出"补完了没有"。
+
+    返回明细而不是一个数字：调用方要能说出"哪几条为什么没补上"。
+    """
+    from traceview.api import services_fingerprint, services_locators
+
+    tree = cache or services_fingerprint.TreeCache()
+    data = services_locators.read_locators(page_key)
+    locators = data.get("locators") or []
+
+    filled = 0
+    already = 0
+    skipped: list[dict] = []
+    now = services_locators._now()  # noqa: SLF001 —— 同一个模块族的写盘时间戳
+
+    for loc in locators:
+        if loc.get("fingerprint"):
+            already += 1
+            continue
+        selector = str(loc.get("selector") or "").strip()
+        if not selector:
+            skipped.append({"id": loc.get("id", ""), "why": "没有 selector"})
+            continue
+
+        status, nodes = tree.resolve(archive_key, selector)
+        if status == "hit" and nodes:
+            loc["fingerprint"] = fp.fingerprint_of(nodes[0])
+            loc.setdefault("fingerprint_at", {})[archive_key] = now
+            filled += 1
+        elif status == "multi":
+            # 挑哪个都是猜的 → 宁可不写
+            skipped.append(
+                {
+                    "id": loc.get("id", ""),
+                    "why": f"匹配到 {len(nodes)} 个元素，无法确定是哪个，不写指纹",
+                }
+            )
+        elif status == "miss":
+            skipped.append({"id": loc.get("id", ""), "why": "这份快照里找不到这个元素"})
+        else:
+            skipped.append({"id": loc.get("id", ""), "why": "这份快照读不到 DOM"})
+
+    if filled:
+        data["saved_at"] = now
+        services_locators._write(  # noqa: SLF001
+            data, services_locators.layout.page_locators(page_key)
+        )
+
+    still_missing = sum(1 for loc in locators if not loc.get("fingerprint"))
+    return {
+        "archive_key": archive_key,
+        "total": len(locators),
+        "filled": filled,
+        "already_had": already,
+        "skipped": skipped,
+        # ★ 必须报"还剩几条没有"：只报 filled 会让人以为全补上了。
+        "still_missing": still_missing,
+        "written": bool(filled),
+    }
+
+
+
 __all__ = [
     "check_page",
+    "backfill_fingerprints",
     "STATUS_OK",
     "STATUS_GONE",
     "STATUS_AMBIGUOUS",

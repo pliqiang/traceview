@@ -300,3 +300,100 @@ class _FakeTree:
 
     def resolve(self, archive_key: str, selector: str):
         return self._table.get(selector, ("miss", []))
+
+
+# ---------------------------------------------------------------------------
+# 补算：老数据不能永远停在 unsupported
+# ---------------------------------------------------------------------------
+
+
+def test_backfill_fills_only_missing_and_keeps_existing(monkeypatch):
+    """★ 已有指纹的条目不碰。
+
+    那是**当时那份快照**上的观测。现在补算出来的可能来自另一份快照
+    （页面已经变了），覆盖等于篡改历史判断依据。
+    """
+    from traceview.api import services_liveness as slv
+
+    node = _node("span", {"class": "file-name"}, ["V11"])
+    keep = fp.fingerprint_of(_node("span", {"class": "other"}, ["X"]))
+    cache = _FakeTree({"#a": ("hit", [node])})
+
+    stored = [
+        {"id": "l1", "selector": "#a"},  # 没指纹 → 该补
+        {"id": "l2", "selector": "#a", "fingerprint": keep},  # 有指纹 → 不动
+    ]
+    written: dict = {}
+
+    monkeypatch.setattr(
+        "traceview.api.services_locators.read_locators",
+        lambda pk: {"locators": [dict(x) for x in stored]},
+    )
+    monkeypatch.setattr(
+        "traceview.api.services_locators._write",
+        lambda data, path: written.update(data),
+    )
+
+    result = slv.backfill_fingerprints("pk", "ark", cache=cache)
+
+    assert result["filled"] == 1
+    assert result["already_had"] == 1
+    assert result["still_missing"] == 0
+    # l2 的指纹原样保留
+    kept = next(l for l in written["locators"] if l["id"] == "l2")
+    assert kept["fingerprint"] == keep
+
+
+def test_backfill_does_not_write_when_selector_is_ambiguous(monkeypatch):
+    """命中多个时**不写**。
+
+    挑哪个都是猜的；写进去的指纹会成为"一个错误元素的权威描述"，
+    比没有更糟 —— 之后每次检测都会拿它当基准，指错也看不出来。
+    """
+    from traceview.api import services_liveness as slv
+
+    cache = _FakeTree({"#a": ("multi", [_node("div"), _node("div")])})
+    written: dict = {}
+    monkeypatch.setattr(
+        "traceview.api.services_locators.read_locators",
+        lambda pk: {"locators": [{"id": "l1", "selector": "#a"}]},
+    )
+    monkeypatch.setattr(
+        "traceview.api.services_locators._write",
+        lambda data, path: written.update(data),
+    )
+
+    result = slv.backfill_fingerprints("pk", "ark", cache=cache)
+
+    assert result["filled"] == 0
+    assert result["still_missing"] == 1
+    assert result["written"] is False
+    assert "匹配到 2 个" in result["skipped"][0]["why"]
+    assert written == {}, "一个字都不该写"
+
+
+def test_backfill_reports_still_missing_so_nobody_thinks_it_is_complete(monkeypatch):
+    """★ 只报 filled 会让人以为全补上了。
+
+    这个接口的返回体必须能回答"补完了没有"，所以 `still_missing` 是必需的。
+    """
+    from traceview.api import services_liveness as slv
+
+    cache = _FakeTree({"#a": ("hit", [_node("span")])})
+    monkeypatch.setattr(
+        "traceview.api.services_locators.read_locators",
+        lambda pk: {
+            "locators": [
+                {"id": "l1", "selector": "#a"},      # 能补
+                {"id": "l2", "selector": "#gone"},   # 找不到
+            ]
+        },
+    )
+    monkeypatch.setattr(
+        "traceview.api.services_locators._write", lambda data, path: None
+    )
+
+    result = slv.backfill_fingerprints("pk", "ark", cache=cache)
+    assert result["filled"] == 1
+    assert result["still_missing"] == 1
+

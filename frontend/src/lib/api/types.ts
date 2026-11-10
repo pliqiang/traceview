@@ -629,6 +629,58 @@ export interface CollectResult extends PageElements {
   before: number;
 }
 
+/**
+ * 一条定位在一份快照上的**检测结论**。
+ *
+ * ★ `unsupported` 必须和 `gone` 分开：前者是"我们没能力判"（读不到 DOM /
+ *   这条没存指纹），后者是"这一屏真的没有这个元素"。压平的话，一次
+ *   工具故障会显示成"页面全改版了"。
+ */
+export type LivenessStatus =
+  | "ok"
+  | "gone"
+  | "ambiguous"
+  | "mismatch"
+  | "unsupported";
+
+export interface LivenessRow {
+  id: string;
+  selector: string;
+  status: LivenessStatus;
+  /** 人能直接读的一句话：**变了什么**，不是一个相似度分数。 */
+  why: string;
+  /** `ambiguous` 时的命中个数。 */
+  hits?: number;
+  /** `mismatch` 时哪些字段不一致（`classes` / `own_text` / `ptr` …）。 */
+  fields?: string[];
+}
+
+export interface PageLiveness {
+  archive_key: string;
+  total: number;
+  /** 各状态条数。`broken` 是前三类之和，`unsupported` 单独计。 */
+  counts: Partial<Record<LivenessStatus, number>>;
+  /** 真的坏了：`gone` + `ambiguous` + `mismatch`。 */
+  broken: LivenessRow[];
+  /** 我们判不了（没存指纹 / 读不到 DOM）。**不能**算进 broken。 */
+  undetermined: LivenessRow[];
+  ok: LivenessRow[];
+}
+
+export interface BackfillResult {
+  dry_run?: boolean;
+  archive_key: string;
+  total: number;
+  filled?: number;
+  would_fill?: number;
+  already_had: number;
+  skipped?: { id: string; why: string }[];
+  would_skip?: number;
+  /** ★ 必须能看出"补完了没有"：只报 filled 会让人以为全补上了。 */
+  still_missing?: number;
+  written: boolean;
+}
+
 export interface ElementPatch {
   name?: string;
   desc?: string;

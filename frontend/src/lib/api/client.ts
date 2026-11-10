@@ -97,9 +97,29 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     let code = `http_${res.status}`;
     let detail = res.statusText;
     try {
-      const body = (await res.json()) as { error?: string; detail?: string };
+      const body = (await res.json()) as { error?: string; detail?: unknown };
       if (body.error) code = body.error;
-      if (body.detail) detail = body.detail;
+      /*
+        ★ `detail` 不一定是字符串：FastAPI 的 422 校验错误给的是
+          `[{loc:[...], msg:"..."}]`（数组）。直接塞进 `ApiError.message`
+          之后，上层 `String(e)` 会把它拍成 `[object Object]` ——
+          实测就是这么把"少了 content-type header"这个真因藏了半小时的。
+        所以这里**统一拍平成一句人能读的话**。
+      */
+      if (typeof body.detail === "string") {
+        detail = body.detail;
+      } else if (Array.isArray(body.detail)) {
+        detail = body.detail
+          .map((d) => {
+            const item = d as { loc?: unknown[]; msg?: string };
+            const where = Array.isArray(item.loc) ? item.loc.join(".") : "";
+            return where ? `${where}: ${item.msg ?? ""}` : (item.msg ?? "");
+          })
+          .filter(Boolean)
+          .join("；");
+      } else if (body.detail != null) {
+        detail = JSON.stringify(body.detail);
+      }
     } catch {
       /* 非 JSON 错误体：保留 statusText */
     }
@@ -371,6 +391,33 @@ export const api = {
    */
   pageElements: (pageKey: string) =>
     request<import("./types").PageElements>(`/api/pages/${pageKey}/elements`),
+
+  /**
+   * 这一页的已保存定位在**某份快照**上还指得准吗。
+   *
+   * `archiveKey` 空 = 用这一页最新的归档。
+   *
+   * ★ 这是 ③ 的**检测**一步：只说"哪几条坏了、坏在哪"，不改任何东西。
+   *   自动修复被刻意排除：位置类相似度在页面位移 400px 后只剩 40/75 能配对，
+   *   一个会说谎的自动修复比不修更糟 —— 它会静默把资产指向错元素。
+   */
+  pageLiveness: (pageKey: string, archiveKey = "") =>
+    request<import("./types").PageLiveness>(
+      `/api/pages/${pageKey}/liveness` +
+        (archiveKey ? `?archive_key=${encodeURIComponent(archiveKey)}` : ""),
+    ),
+
+  /** 给没有指纹的历史标注补算指纹。`dryRun` 默认 true —— 它会写盘。 */
+  pageBackfillFingerprints: (pageKey: string, archiveKey = "", dryRun = true) =>
+    request<import("./types").BackfillResult>(`/api/pages/${pageKey}/fingerprints/backfill`, {
+      method: "POST",
+      // ★ 这个 header 不能省：`request` 只是透传 init，不替我们补 content-type。
+      //   少了它 FastAPI 把 body 当表单而不是 JSON，返回 422 ——
+      //   而前端把 detail（一个对象）拍平成 `[object Object]`，
+      //   界面上只看到"补算失败"，完全看不出是少了 header。
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ archive_key: archiveKey, dry_run: dryRun }),
+    }),
 
   /**
    * 把一批元素采集进某块区域。只补事实，不删本次没传的旧标注。

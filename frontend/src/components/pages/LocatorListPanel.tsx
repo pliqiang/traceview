@@ -1,8 +1,54 @@
 import { useEffect, useRef } from "react";
-import { AlertTriangle, Loader2, Plus, SquareDashed } from "lucide-react";
+import { AlertTriangle, CircleSlash, Loader2, Plus, ShieldAlert, SquareDashed } from "lucide-react";
 
-import type { PageElement } from "@/lib/api/types";
+import type { LivenessStatus, PageElement, PageLiveness } from "@/lib/api/types";
 import { PanelShell, panelRowClass } from "@/components/ui/panel";
+
+/**
+ * 一条定位的检测结论，收成"列表里能看见的一小片"。
+ *
+ * ★ 为什么要有这个映射，而不是让组件自己判断状态：
+ *   状态文案、颜色、有没有徽章是**同一件事的三个面**，分散在两处写必然漂移
+ *   （改了一处忘了另一处，界面就会用绿色的"正常"配 `gone` 的文案）。
+ */
+const LIVENESS_VIEW: Record<
+  LivenessStatus,
+  { label: string; short: string; cls: string; badge: string }
+> = {
+  // 坏的三种：都要显眼。`mismatch` 最危险 —— 它不报错，只是指错了元素
+  gone: {
+    label: "找不到",
+    short: "找不到",
+    cls: "bg-danger/15 text-danger",
+    badge: "bg-danger/20 text-danger",
+  },
+  ambiguous: {
+    label: "指向不明",
+    short: "多个",
+    cls: "bg-warning/15 text-warning",
+    badge: "bg-warning/20 text-warning",
+  },
+  mismatch: {
+    label: "指错了元素",
+    short: "指错",
+    cls: "bg-danger/15 text-danger",
+    badge: "bg-danger/20 text-danger",
+  },
+  // 判不了：灰色。**不能**用绿色 —— 那等于用"没检查"冒充"检查通过"
+  unsupported: {
+    label: "无法判断",
+    short: "未知",
+    cls: "bg-accent text-muted-foreground",
+    badge: "bg-accent text-faint-foreground",
+  },
+  ok: {
+    label: "正常",
+    short: "正常",
+    cls: "bg-success/15 text-success",
+    badge: "bg-success/20 text-success",
+  },
+};
+
 
 /** 还没保存的定位（只在内存里，没有 id）。点它进详情列填名字，保存才落盘。 */
 export interface StagedLocator {
@@ -33,6 +79,123 @@ export interface StagedLocator {
   local_box: { x: number; y: number; w: number; h: number };
   /** 人填的名字；空串 = 还没命名（保存前必须有）。 */
   name: string;
+}
+
+/**
+ * 失效检测的汇总条。
+ *
+ * ★ 这一块存在的理由：「定位坏了」现在**没有任何地方会说**。归档是历史
+ *   快照，坏掉之后要等某个自动化脚本跑到那一步才发现，那时现场已经过去了。
+ *
+ * ★ 三条硬规矩：
+ *   1. **坏的和判不了的必须分开两句说**。混成"共 N 条有问题"，一次 DOM
+ *      读取失败会显示成"页面全改版了"。
+ *   2. 没有结论时**不说"全部正常"**，说"还没检查" —— 前者是编的。
+ *   3. 每条坏掉的都给出 `why`（变了什么），不是一个分数。
+ */
+function LivenessBar({
+  liveness,
+  loading,
+  onCheck,
+  onBackfill,
+  backfillNote,
+}: {
+  liveness: PageLiveness | null;
+  loading?: boolean;
+  onCheck?: () => void;
+  onBackfill?: () => void;
+  backfillNote?: string | null;
+}) {
+  const c = liveness?.counts ?? {};
+  const broken = liveness?.broken.length ?? 0;
+  const undetermined = liveness?.undetermined.length ?? 0;
+  const okCount = c.ok ?? 0;
+  // ★ 只有"真的坏了"才用危险色。判不了用中性色，正常用成功色。
+  const tone =
+    broken > 0
+      ? "border-danger/30 bg-danger/10 text-danger"
+      : undetermined > 0
+        ? "border-border bg-accent/40 text-muted-foreground"
+        : liveness
+          ? "border-success/30 bg-success/10 text-success"
+          : "border-border bg-accent/40 text-muted-foreground";
+
+  return (
+    <div
+      data-tv-liveness="1"
+      data-tv-liveness-broken={broken}
+      data-tv-liveness-undetermined={undetermined}
+      className={"border-b px-2 py-1 text-[10px] leading-snug " + tone}
+    >
+      <div className="flex items-start gap-1">
+        {broken > 0 ? (
+          <ShieldAlert className="mt-px h-2.5 w-2.5 shrink-0" />
+        ) : undetermined > 0 ? (
+          <CircleSlash className="mt-px h-2.5 w-2.5 shrink-0" />
+        ) : null}
+        <span className="min-w-0 flex-1" data-tv-liveness-text="1">
+          {loading ? (
+            "正在检查定位是否还有效…"
+          ) : !liveness ? (
+            "还没有检查过这批定位在这份快照上是否还有效。"
+          ) : broken > 0 ? (
+            <>
+              <span className="font-semibold">{broken}</span> 条定位在这份快照上失效
+              {c.gone ? <span className="text-faint-foreground"> · 找不到 {c.gone}</span> : null}
+              {c.mismatch ? <span className="text-faint-foreground"> · 指错 {c.mismatch}</span> : null}
+              {c.ambiguous ? <span className="text-faint-foreground"> · 多个 {c.ambiguous}</span> : null}
+            </>
+          ) : undetermined > 0 ? (
+            <>
+              <span className="font-semibold">{undetermined}</span> 条无法判断
+              <span className="text-faint-foreground">
+                （没有存指纹或读不到 DOM）· 不算"正常"，只是没检查到
+              </span>
+            </>
+          ) : (
+            <>
+              全部 <span className="font-semibold">{okCount}</span> 条都还能对上
+            </>
+          )}
+        </span>
+        {onCheck ? (
+          <button
+            type="button"
+            data-tv-liveness-check="1"
+            disabled={loading}
+            onClick={onCheck}
+            className="shrink-0 rounded px-1 text-[10px] leading-4 text-current opacity-70 hover:bg-accent hover:opacity-100 disabled:opacity-40"
+            title="在当前这份快照上重新检查一遍（不改任何数据）"
+          >
+            {loading ? <Loader2 className="h-2.5 w-2.5 animate-spin" /> : "检查"}
+          </button>
+        ) : null}
+      </div>
+
+      {/* 判不了的单独一行，且有补算入口 —— 否则这些历史数据永远停在"无法判断" */}
+      {!loading && liveness && undetermined > 0 && onBackfill ? (
+        <div className="mt-0.5 flex items-start gap-1 pl-3.5">
+          <span className="min-w-0 flex-1 text-faint-foreground">
+            这些是这一版之前存的标注，没有指纹就没法判断。
+          </span>
+          <button
+            type="button"
+            data-tv-liveness-backfill="1"
+            onClick={onBackfill}
+            className="shrink-0 rounded px-1 text-[10px] leading-4 text-primary hover:bg-accent"
+            title="按当前快照给它们补算指纹（只补空的，已有指纹不动）"
+          >
+            补算指纹
+          </button>
+        </div>
+      ) : null}
+      {backfillNote ? (
+        <div data-tv-backfill-note="1" className="mt-0.5 pl-3.5 text-faint-foreground">
+          {backfillNote}
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 /**
@@ -67,6 +230,11 @@ export function LocatorListPanel({
   outlineAll,
   onToggleOutlineAll,
   outlineNote,
+  liveness,
+  livenessLoading,
+  onCheckLiveness,
+  onBackfill,
+  backfillNote,
   orphanCount = 0,
   orphanHint,
   title = "定位",
@@ -108,6 +276,21 @@ export function LocatorListPanel({
    */
   outlineNote?: string | null;
   /**
+   * 失效检测结论（这一页的已保存定位在**当前这份快照**上还指得准吗）。
+   *
+   * ★ 只传结论、不传"怎么算的"：面板不启动检测，只显示。
+   *   检测要读一整份 DOM（实测 103 ms 建树 + 49 ms 检测 75 条），
+   *   由调用方按需触发。
+   */
+  liveness?: PageLiveness | null;
+  livenessLoading?: boolean;
+  /** 触发一次检测（按钮）。不传就不显示检测入口。 */
+  onCheckLiveness?: () => void;
+  /** 给没有指纹的历史标注补算（按钮）。不传就不显示。 */
+  onBackfill?: () => void;
+  /** 补算结果的一句话说明。**必须能说出"还剩几条没有"**。 */
+  backfillNote?: string | null;
+  /**
    * 这一页**失去容器**的标注条数（原切块被删）。
    *
    * ★ 为什么要在这里说：标注是页面级的，删掉一块并不会删掉它的标注。
@@ -123,6 +306,19 @@ export function LocatorListPanel({
   /** 未保存行：和已保存行并排显示，但排在前面（它们是刚采集、正要处理的）。 */
   const drafts = staged ?? [];
   const stagedOn = stagedActive ?? null;
+
+  /**
+   * 按 id 索引检测结论，行上直接查。
+   *
+   * ★ `unsupported` 也要放进索引（而不是只在汇总条里数一句）：一条一条
+   *   看的时候，人需要知道"这条我到底检查过没有"，而不是只有全局一个数。
+   */
+  const liveById = new Map<string, PageLiveness["ok"][number]>();
+  if (liveness) {
+    for (const row of [...liveness.ok, ...liveness.broken, ...liveness.undetermined]) {
+      if (row.id) liveById.set(row.id, row);
+    }
+  }
 
   useEffect(() => {
     if (!activeId) return;
@@ -203,6 +399,16 @@ export function LocatorListPanel({
           <AlertTriangle className="mt-px h-2.5 w-2.5 shrink-0" />
           <span className="min-w-0 flex-1">{outlineNote}</span>
         </div>
+      ) : null}
+      {/* 失效检测：结果必须**当面说出来**，不能只在工具里能查到 */}
+      {liveness || onCheckLiveness || onBackfill ? (
+        <LivenessBar
+          liveness={liveness ?? null}
+          loading={livenessLoading}
+          onCheck={onCheckLiveness}
+          onBackfill={onBackfill}
+          backfillNote={backfillNote}
+        />
       ) : null}
       {/* 失去容器的标注：不在这块里，但也没被删 —— 必须让人知道它们存在 */}
       {orphanCount > 0 ? (
@@ -307,6 +513,8 @@ export function LocatorListPanel({
         ) : (
           locators.map((loc, i) => {
             const active = loc.id === activeId;
+            const live = liveById.get(loc.id);
+            const view = live ? LIVENESS_VIEW[live.status] : null;
             return (
               <button
                 key={loc.id}
@@ -316,8 +524,20 @@ export function LocatorListPanel({
                 }}
                 type="button"
                 data-tvr-locator={loc.id}
+                /*
+                  ★ 检测结论必须挂在**行**上（有了才挂），不能只挂汇总条：
+                    人扫列表时是逐条看的，"第 37 条指错了"要能在第 37 行看到，
+                    否则得先去汇总条知道有 3 条坏了、再自己找是哪 3 条。
+                  ★ 属性名带 `data-tvr-` 前缀（我们自己的），不叫 `data-tv-liveness`
+                    —— 后者属于汇总条那个容器，两者别混。
+                */
+                data-tvr-liveness={live?.status}
                 onClick={() => onSelect(loc)}
-                title={loc.selector}
+                title={
+                  live
+                    ? `${loc.selector}\n${view?.label}：${live.why}`
+                    : loc.selector
+                }
                 className={
                   panelRowClass(active, "mb-0.5 items-start") + (loc.enabled ? "" : " opacity-50")
                 }
@@ -371,6 +591,22 @@ export function LocatorListPanel({
                     >
                       {loc.name || loc.text || "未命名"}
                     </span>
+                    {/*
+                      状态徽章：只给"不是正常"的状态。
+                      ★ `ok` 不画徽章 —— 全绿的列表里每行挂个「正常」，
+                        等于把"没问题"变成噪音，真正坏的那几条反而不显眼。
+                    */}
+                    {view && live && live.status !== "ok" ? (
+                      <span
+                        data-tvr-liveness-badge={live.status}
+                        className={
+                          "shrink-0 rounded px-1 text-[9px] font-semibold leading-4 " + view.badge
+                        }
+                        title={live.why}
+                      >
+                        {view.short}
+                      </span>
+                    ) : null}
                   </span>
                   <span className="mono block truncate text-[10px] leading-4 text-faint-foreground">
                     {loc.selector}

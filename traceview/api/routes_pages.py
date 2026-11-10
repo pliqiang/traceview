@@ -524,6 +524,64 @@ def _latest_archive_for_page(page_key: str) -> str:
     return ""
 
 
+class BackfillBody(BaseModel):
+    """补算指纹的请求。
+
+    ``dry_run`` 默认 **True**：它会写 ``locators.json``。默认就写盘的接口，
+    一次好奇的点击就会动掉别人辛苦标的判断依据。
+    """
+
+    archive_key: str = Field(default="", description="在哪份快照上补算；空=最新归档")
+    dry_run: bool = Field(default=True, description="只算不写；确认后传 false")
+    only_missing: bool = Field(default=True, description="只补没有指纹的（默认且推荐）")
+
+
+@router.post("/pages/{page_key}/fingerprints/backfill")
+def post_backfill_fingerprints(page_key: str, body: BackfillBody):
+    """给没有指纹的历史标注补算指纹。
+
+    ★ 为什么需要这个动作：指纹是这一版才有的能力，已存的标注全都没有。
+      不补的话，检测会把它们永远报成 ``unsupported`` ——
+      新功能上了，历史数据一条都用不上。
+    """
+    _page(page_key)
+    target = body.archive_key.strip() or _latest_archive_for_page(page_key)
+    if not target:
+        raise NotFound("这一页还没有任何归档，无处补算")
+    _safe(target, "归档")
+
+    if body.dry_run:
+        # 只读预演：走同一条算路，但不落盘。用 dry_run 复用 check_page 的取数，
+        # 返回"能补几何条"，让人在写盘前就能看出值不值得做。
+        from traceview.api import services_fingerprint
+
+        tree = services_fingerprint.TreeCache()
+        data = services_locators.read_locators(page_key)
+        locators = data.get("locators") or []
+        would_fill = 0
+        would_miss = 0
+        for loc in locators:
+            if loc.get("fingerprint"):
+                continue
+            selector = str(loc.get("selector") or "").strip()
+            status, nodes = tree.resolve(target, selector) if selector else ("miss", [])
+            if status == "hit" and nodes:
+                would_fill += 1
+            else:
+                would_miss += 1
+        return {
+            "dry_run": True,
+            "archive_key": target,
+            "total": len(locators),
+            "already_had": sum(1 for loc in locators if loc.get("fingerprint")),
+            "would_fill": would_fill,
+            "would_skip": would_miss,
+            "written": False,
+        }
+
+    return services_liveness.backfill_fingerprints(page_key, target)
+
+
 @router.patch("/pages/{page_key}/elements/{locator_id}")
 def patch_element(page_key: str, locator_id: str, body: ElementPatchBody):
     _page(page_key)

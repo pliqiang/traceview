@@ -28,12 +28,14 @@ import { DockedPanel, MovablePanel, type PanelPos } from "@/components/ui/panel"
 import { RegionOverlay } from "@/components/pages/RegionOverlay";
 import { RegionPopover } from "@/components/pages/RegionPopover";
 import {
+  useBackfillFingerprints,
   useCollectElements,
   useCreateArchive,
   useDeleteArchive,
   useDeleteElement,
   usePageDiff,
   usePageElements,
+  usePageLiveness,
   usePageRegions,
   usePageTree,
   usePatchElement,
@@ -452,6 +454,82 @@ export function Pages() {
   const patchLocator = usePatchElement();
   const removeLocator = useDeleteElement();
   const allLocators = locatorsQuery.data?.locators ?? [];
+
+  /**
+   * 定位失效检测。
+   *
+   * ★ **不自动跑**。它要读一整份归档 DOM（实测 103 ms 建树 + 49 ms 检测
+   *   75 条），每次切块都自动跑就是白烧 CPU；更重要的是"检测结论"是一份
+   *   需要人看的报告，自动刷新会让人看到数字自己跳，却不知道什么时候变了。
+   *   所以：点「检查」才跑，后来切快照（key 里带 archiveKey）会自然重查。
+   *
+   * ★ 用 `livenessTick` 做手动开关：`enabled` 一旦为 true，切快照仍会按新
+   *   key 重新查 —— 那是对的（换了快照就是新问题）。而"还没检查过"这个
+   *   初始状态必须能被表达出来，不能一进来就显示"全部正常"。
+   */
+  const [livenessOn, setLivenessOn] = useState(false);
+  const livenessQuery = usePageLiveness(pageKey, selectedKey, livenessOn);
+  const backfill = useBackfillFingerprints();
+  const [backfillNote, setBackfillNote] = useState<string | null>(null);
+
+  const handleCheckLiveness = () => {
+    if (!livenessOn) setLivenessOn(true);
+    else void livenessQuery.refetch();
+  };
+
+  /**
+   * 补算指纹。先 dryRun 问一句"能补几条"，确认值得做再真正写盘。
+   *
+   * ★ 为什么不直接写：它会改 `locators.json`。默认就写盘的按钮，一次好奇的
+   *   点击就会动掉别人辛苦标的判断依据。
+   * ★ 也不弹确认框：dryRun 的返回本身就带 `would_fill`，直接把它显示在
+   *   汇总条里，人看着数字再点一次，比一个"确定吗"的对话框有用。
+   *
+   * ★ dryRun 走 `api` 直连、不走 `backfill.mutateAsync`：同一个 mutation
+   *   实例连调两次 `mutateAsync`，第二次会顶掉第一次的调用上下文，而
+   *   `onSuccess` 里的 invalidate 会在两次之间触发重查 —— 实测表现是
+   *   界面上报 `ApiError: [object Object]`（错误对象被 `String()` 拍平），
+   *   而直接打接口三次全部 200。dryRun 本来就不需要 invalidate（它不写盘），
+   *   所以直连是更准确的表达。
+   */
+  const handleBackfill = async () => {
+    setBackfillNote(null);
+    try {
+      const probe = await api.pageBackfillFingerprints(pageKey, selectedKey, true);
+      const would = probe.would_fill ?? 0;
+      if (would === 0) {
+        setBackfillNote(
+          `没有可补的（已有指纹 ${probe.already_had} 条；其余 ${probe.would_skip ?? 0} 条在这份快照上找不到唯一元素）`,
+        );
+        return;
+      }
+      const done = await backfill.mutateAsync({
+        pageKey,
+        archiveKey: selectedKey,
+        dryRun: false,
+      });
+      const left = done.still_missing ?? 0;
+      setBackfillNote(
+        `补了 ${done.filled ?? 0} 条指纹` +
+          (left > 0
+            ? `；仍有 ${left} 条没有（多半是不同元素共用一个 selector，或这一屏根本找不到）`
+            : "；全部补齐"),
+      );
+      if (livenessOn) void livenessQuery.refetch();
+    } catch (e) {
+      // ★ 别用 `String(e)`：ApiError 的 message 可能是对象，拍平后只剩
+      //   `[object Object]`，等于什么都没说。把状态码也带出来。
+      const anyErr = e as { status?: number; code?: string; message?: unknown };
+      const parts = [
+        anyErr?.status ? `HTTP ${anyErr.status}` : "",
+        anyErr?.code && anyErr.code !== "http_200" ? anyErr.code : "",
+        typeof anyErr?.message === "string"
+          ? anyErr.message
+          : JSON.stringify(anyErr?.message ?? e),
+      ].filter(Boolean);
+      setBackfillNote(`补算失败：${parts.join(" · ") || "未知错误"}`);
+    }
+  };
   /** 只看当前这块的定位：区域是容器，定位属于容器。 */
   const regionLocators = useMemo(
     () => (focused ? allLocators.filter((l) => l.region_id === focused.id) : []),
@@ -1723,6 +1801,11 @@ export function Pages() {
                       outlineAll={outlineAll}
                       onToggleOutlineAll={toggleOutlineAll}
                       outlineNote={outlineNote}
+                      liveness={livenessQuery.data ?? null}
+                      livenessLoading={livenessOn && livenessQuery.isFetching}
+                      onCheckLiveness={handleCheckLiveness}
+                      onBackfill={handleBackfill}
+                      backfillNote={backfillNote}
                       onClose={() => {
                         setShowLocators(false);
                         setShowDetail(false);
@@ -1759,6 +1842,11 @@ export function Pages() {
                       outlineAll={outlineAll}
                       onToggleOutlineAll={toggleOutlineAll}
                       outlineNote={outlineNote}
+                      liveness={livenessQuery.data ?? null}
+                      livenessLoading={livenessOn && livenessQuery.isFetching}
+                      onCheckLiveness={handleCheckLiveness}
+                      onBackfill={handleBackfill}
+                      backfillNote={backfillNote}
                       onClose={() => {
                         // 详情是定位的附属：列表关了，详情留着就是孤儿
                         setShowLocators(false);
