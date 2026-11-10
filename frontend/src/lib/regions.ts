@@ -379,14 +379,180 @@ export function regionAt(
 }
 
 /**
- * 单块视图的展示缩放。
+ * 单块视图的展示缩放（**只缩不放**）。
  *
- * 和整页视图同一条规矩：**只缩不放**（>100% 是把布局按像素拉伸，字会糊）。
- * 区域比可见区大就缩，比它小就 1:1 居中。
+ * 这是"完整展示"：区域比可见区大就缩，比它小就 1:1 居中。
+ * 它也是**切换切块后的默认值** —— 与引入缩放之前的行为逐像素一致。
  */
 export function fitScale(avail: { w: number; h: number }, box: RegionBox, pad = 24): number {
   if (avail.w <= 0 || avail.h <= 0) return 1;
   return Math.min(1, (avail.w - pad) / box.w, (avail.h - pad) / box.h);
+}
+
+/**
+ * 缩放口径。
+ *
+ * ★ 切块彼此**不共用比例**。切换切块一律回到"完整展示"（`fitScale`）——
+ *   早先做成了全局记住一份，结果调过 A 块之后切到 B 块还是那个比例，
+ *   而 B 块本来装得下，被强行放大后边上全是空白。那是错的行为。
+ *
+ * ★ 只有"大到看不清"的块才需要缩放，判据是**在 100% 下超出可见区多少**：
+ *   < 1.2（超 20% 以内）算装得下，不值得动；≥ 1.2 才认为是"这一块太大，
+ *   完整展示会小到看不清"。
+ *
+ * ★ 放大目标是 `zoomTo`，取值见 `zoomToFor()` —— 推荐"铺满"而不是"填 100%"：
+ *   铺满保证至少有一轴用尽可见区（不浪费空间），且上限压在 100%
+ *   以免位图放大糊字。
+ */
+export const FOCUS = {
+  /** 100% 下超过可见区的倍数阈值。1.2 = 超过 20% 才算"大到需要缩放"。 */
+  overflowTrigger: 1.2,
+  /** 铺满时允许的最大比例（不超原始大小）。 */
+  maxZoom: 1,
+  /** 缩放下限（再小就没有可读性了）。 */
+  minZoom: 0.2,
+  /** 与 `fitScale` 同一个内边距，保证两条路径的留白一致。 */
+  pad: 24,
+} as const;
+
+/** 块在 100% 下相对可见区的大小（1.2 = 超出 20%）。 */
+export function overflowRatio(
+  avail: { w: number; h: number },
+  box: RegionBox,
+): { x: number; y: number } {
+  if (avail.w <= 0 || avail.h <= 0 || box.w <= 0 || box.h <= 0) return { x: 1, y: 1 };
+  return { x: box.w / avail.w, y: box.h / avail.h };
+}
+
+/**
+ * 这块在 100% 下是否"大到需要缩放"。
+ *
+ * 只有超出一轴 20% 以上才算；两轴都装得下（或只是略微超出）就走完整展示。
+ */
+export function shouldZoom(avail: { w: number; h: number }, box: RegionBox): boolean {
+  const r = overflowRatio(avail, box);
+  return Math.max(r.x, r.y) >= FOCUS.overflowTrigger;
+}
+
+/**
+ * 推荐比例：**铺满**可见区，但不超原始大小。
+ *
+ * 为什么是"铺满"（cover）而不是"装下"（contain）：
+ *   · 装下就是 `fitScale` —— 那正是我们嫌小的那个值，用它等于没改；
+ *   · 铺满让受限轴用尽可见区，另一个轴裁掉一部分（靠居中/平移去看），
+ *     这是"字尽量大 + 还能定位到目标"之间的折中。
+ *
+ * 实测（954×888 可见区）：
+ *   · 顶栏 1805×72：装下 52% → 铺满上限 **100%**（纵向远小于可见区，横向裁掉一半）
+ *   · 主块 1521×907：装下 61% → 铺满 **98%**（几乎就是原始大小）
+ *   · 左导航 200×1031：装下 86%，但只有 116% 的超标量 → **不触发**
+ */
+export function zoomToFor(avail: { w: number; h: number }, box: RegionBox): number {
+  if (avail.w <= 0 || avail.h <= 0 || box.w <= 0 || box.h <= 0) return 1;
+  const cover = Math.max(avail.w / box.w, avail.h / box.h);
+  return Math.max(FOCUS.minZoom, Math.min(FOCUS.maxZoom, cover));
+}
+
+/** 自动适配 / 放大之后的视角。 */
+export interface FocusView {
+  /** 页面 px → 屏幕 px。 */
+  scale: number;
+  /** 要显示的页面区域。 */
+  win: RegionBox;
+  /** 当前比例是不是"缩放后"的（而非完整展示）。状态栏用它决定说什么。 */
+  zoomed: boolean;
+}
+
+/** 把一个窗口居中到目标上，并夹进 container 之内。 */
+function centerOn(
+  container: RegionBox,
+  size: { w: number; h: number },
+  target: RegionBox | null,
+): RegionBox {
+  // ★ 只有"窗口装不下容器"的那一轴才需要平移。
+  //   装得下的轴固定取容器起点 —— 整块可见时平移只会把内容推出去。
+  const pick = (axis: "x" | "y"): number => {
+    const start = axis === "x" ? container.x : container.y;
+    const span = axis === "x" ? container.w : container.h;
+    const winSpan = axis === "x" ? size.w : size.h;
+    if (winSpan >= span) return start;
+    if (!target) return start + Math.floor((span - winSpan) / 2);
+    const tCenter = axis === "x" ? target.x + target.w / 2 : target.y + target.h / 2;
+    // 先按目标居中，再夹进容器：夹的理由是"不要露出块外面的内容"
+    const want = tCenter - winSpan / 2;
+    return Math.round(Math.max(start, Math.min(start + span - winSpan, want)));
+  };
+  // ★ 尺寸取整后再用，且下限 1：`Math.floor` 之后可能变成 0，
+  //   而 0 宽的裁剪框会让整个画布塌掉（表现为"什么都不显示"）。
+  const w = Math.max(1, Math.floor(size.w));
+  const h = Math.max(1, Math.floor(size.h));
+  return { x: pick("x"), y: pick("y"), w, h };
+}
+
+/**
+ * 单块视图的缩放与窗口。
+ *
+ * 规则（顺序即优先级）：
+ *
+ * 1. **用户手动拧过** → 用那个值（`userZoom > 0`）。手动永远最高。
+ * 2. 否则 **`zoomed` 为真**（= 已经点过定位、触发了缩放）且这块确实
+ *    「大到需要缩放」（100% 下超出可见区 20% 以上）→ 用 `zoomToFor()`
+ *    的推荐比例（铺满、不超 100%）。
+ * 3. 否则 → **完整展示**（`fitScale`），与引入缩放之前完全一致。
+ *
+ * ★ 第 2 条的开关（`zoomed`）由调用方给，因为"什么时候该放大"是一个
+ *   **交互时机**问题：切换切块时不该放大（用户要看整块），点定位时才该
+ *   （用户要看那一个元素）。把时机判断留在界面层，这里只做算术。
+ *
+ * ★ 为什么"放大"而不是"把窗口裁得更紧"：屏幕字号 = 页面 px × `scale`。
+ *   裁窗口只改"看多少"，不改字号 —— 15% 的比例下把窗口裁到 200px 宽，
+ *   字还是 1.5px 高。要看清只能提高 `scale`。
+ */
+export function focusView(
+  avail: { w: number; h: number },
+  box: RegionBox,
+  opts: {
+    /** >0 = 用户手动设定的比例；0 = 没设过，走自动。 */
+    userZoom?: number;
+    /** 是否已经触发过"点定位后放大"。 */
+    zoomed?: boolean;
+    /** 居中目标（点中的那条定位）。 */
+    target?: RegionBox | null;
+  } = {},
+): FocusView {
+  const { userZoom = 0, zoomed = false, target = null } = opts;
+  const base = fitScale(avail, box, FOCUS.pad);
+  // 退化情形：尺寸还没测到、或块自己没有几何 —— 不做任何换算，1:1 显示
+  if (avail.w <= 0 || avail.h <= 0 || box.w <= 0 || box.h <= 0) {
+    return { scale: 1, win: box, zoomed: false };
+  }
+
+  let scale = base;
+  let isZoomed = false;
+
+  if (userZoom > 0) {
+    scale = Math.max(FOCUS.minZoom, Math.min(2, userZoom));
+    isZoomed = true;
+  } else if (zoomed && shouldZoom(avail, box)) {
+    scale = zoomToFor(avail, box);
+    isZoomed = true;
+  }
+  scale = Math.max(0.05, scale);
+
+  // 窗口大小：装得下就整块可见（另一轴留白居中），装不下就按比例裁
+  const w = Math.min(box.w, avail.w / scale);
+  const h = Math.min(box.h, avail.h / scale);
+  // 目标夹进块内：拖框成员可能越界，越界的目标会把窗口推出块外
+  const clampedTarget = target
+    ? {
+        x: Math.max(box.x, Math.min(box.x + box.w - 1, target.x)),
+        y: Math.max(box.y, Math.min(box.y + box.h - 1, target.y)),
+        w: Math.max(1, Math.min(box.w, target.w)),
+        h: Math.max(1, Math.min(box.h, target.h)),
+      }
+    : null;
+
+  return { scale, win: centerOn(box, { w, h }, clampedTarget), zoomed: isZoomed };
 }
 
 /** 采集出来的一条候选元素（还没交给后端）。 */

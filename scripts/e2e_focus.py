@@ -62,7 +62,32 @@ try:
             const r = f.getBoundingClientRect();
             return { left: r.left, top: r.top, w: r.width, h: r.height }; }""")
         vw = frame.evaluate("() => window.innerWidth")
-        scale = box["w"] / vw
+
+        # ★ 坐标换算必须带上窗口偏移 `win`。
+        #
+        #   页面坐标 (x,y) 落在屏幕上的位置是 `crop.left + (x - win.x) * scale`，
+        #   不是 `crop.left + x * scale`。后者只在 `win.x === 0 && win.y === 0`
+        #   时成立 —— 单块视图引入**自动放大 + 目标居中**之后，窗口会被平移到
+        #   块的任意一段（实测左导航默认就停在 win.y=71），旧公式算出的点击位置
+        #   整个纵向偏了 71 * scale 像素，点到的是别的元素。
+        #
+        #   `scale` 也从 `data-tv-scale` 读，不再靠 `iframe 渲染宽 ÷ 视口宽` 反推：
+        #   那个商只在 `win.w === 视口宽` 时才等于 scale。
+        crop = page.evaluate("""() => {
+            const el = document.querySelector('[data-tv-crop]');
+            const r = el.getBoundingClientRect();
+            const [x, y, w, h] = (el.getAttribute('data-tv-win') || '0,0,0,0').split(',').map(Number);
+            return { left: r.left, top: r.top, winX: x, winY: y, winW: w, winH: h,
+                     scale: Number(el.getAttribute('data-tv-scale')) };
+        }""")
+        scale = crop["scale"] if crop["scale"] else box["w"] / vw
+
+        def to_screen(px: float, py: float) -> tuple[float, float]:
+            """页面坐标 → 屏幕坐标（带窗口偏移）。"""
+            return (
+                crop["left"] + (px - crop["winX"]) * scale,
+                crop["top"] + (py - crop["winY"]) * scale,
+            )
 
         # --- 1) 没有遮挡层 ---
         probe = frame.evaluate("""() => {
@@ -75,8 +100,7 @@ try:
             const r = d.getBoundingClientRect();
             return { x: r.left + r.width/2, y: r.top + r.height/2 };
         }""")
-        cx = box["left"] + probe["x"] * scale
-        cy = box["top"] + probe["y"] * scale
+        cx, cy = to_screen(probe["x"], probe["y"])
 
         stack = page.evaluate("""([x,y]) => document.elementsFromPoint(x,y).slice(0,4)
             .map(e => e.tagName + (e.getAttribute('data-tv-locpick') ? '[BLOCKER]' : ''))""",
@@ -117,6 +141,39 @@ try:
         # 先点别的元素，确认选择会变
         page.locator("[data-tvr-locator]").nth(4).click()
         page.wait_for_timeout(600)
+
+        # ★★ `pos` 必须**在点完列表之后**重算，不能用上面那个。
+        #
+        #   点一条定位会让窗口重新居中到它上面（`focusView` 的 `target`），
+        #   于是 `win` 变了 —— 而 `pos` 是**页面坐标**，本来不受窗口影响，
+        #   但下面 `to_screen()` 用的 `crop`（含 win）是旧的。
+        #   实测表现：点第 5 条之后按旧窗口换算，屏幕坐标偏了整整一个
+        #   「两次 win.y 之差」，点到了相邻的元素（期望 l1，得到 l5）。
+        win_after = page.evaluate("""() => {
+            const el = document.querySelector('[data-tv-crop]');
+            const r = el.getBoundingClientRect();
+            const [x, y, w, h] = (el.getAttribute('data-tv-win') || '0,0,0,0').split(',').map(Number);
+            return { left: r.left, top: r.top, winX: x, winY: y, winW: w, winH: h,
+                     scale: Number(el.getAttribute('data-tv-scale')) };
+        }""")
+        if pos is not None:
+            # 目标可能被移出窗口（窗口只显示块的一段）：那就先把它点回可视区
+            if not (
+                win_after["winX"] <= pos["x"] <= win_after["winX"] + win_after["winW"]
+                and win_after["winY"] <= pos["y"] <= win_after["winY"] + win_after["winH"]
+            ):
+                print("  目标不在当前窗口内，重新点第一条让它居中")
+                page.locator("[data-tvr-locator]").first.click()
+                page.wait_for_timeout(700)
+                win_after = page.evaluate("""() => {
+                    const el = document.querySelector('[data-tv-crop]');
+                    const r = el.getBoundingClientRect();
+                    const [x, y, w, h] = (el.getAttribute('data-tv-win') || '0,0,0,0').split(',').map(Number);
+                    return { left: r.left, top: r.top, winX: x, winY: y, winW: w, winH: h,
+                             scale: Number(el.getAttribute('data-tv-scale')) };
+                }""")
+        crop = win_after
+        scale = crop["scale"] if crop["scale"] else scale
         # 关掉详情面板，别挡住画布
         detail_close = page.locator('[data-tv-float="1"]').nth(1).locator("button[title='关闭这个面板']")
         if detail_close.count():
@@ -124,6 +181,7 @@ try:
             page.wait_for_timeout(400)
         floats_after = page.locator('[data-tv-float="1"]').count()
         print(f"  关闭详情后浮动面板数: {floats_after}")
+        print(f"  当前窗口 win=({crop['winX']},{crop['winY']},{crop['winW']},{crop['winH']}) scale={scale:.3f}")
 
         # ★ 变量名不能叫 `before`：那是 finally 里要恢复的页面快照，
         #   覆盖掉它 restore_page 就会收到一个 int（实测报
@@ -133,7 +191,8 @@ try:
             "() => document.querySelectorAll('[data-tv-loc]').length")
         print("  关闭详情后、点画布前，描框数:", marks_before)
         if pos:
-            page.mouse.click(box["left"] + pos["x"] * scale, box["top"] + pos["y"] * scale)
+            sx, sy = to_screen(pos["x"], pos["y"])
+            page.mouse.click(sx, sy)
             page.wait_for_timeout(900)
             msgs = page.evaluate("() => window.__pick || []")
             print("  LocatorPick 收到的消息:", msgs)
@@ -164,7 +223,10 @@ try:
             check("该元素被高亮描框", marked["active"] == 1, str(marked))
 
         # --- 4) 点在空白处：不报错、不崩 ---
-        page.mouse.click(box["left"] + 5, box["top"] + 5)
+        # ★ 坐标要跟着窗口走：`box.left + 5` 在自动放大后可能落在窗口中间，
+        #   那里未必是空白（实测会点到导航项上）。换到"页面坐标系里的 (5,5)"。
+        sx, sy = to_screen(5, 5)
+        page.mouse.click(sx, sy)
         page.wait_for_timeout(600)
         check("点空白不产生 JS 报错", not errors, "; ".join(errors[:2]))
 
@@ -184,8 +246,8 @@ try:
                      text: (el.innerText||'').trim().slice(0,10) };
         }""")
         if fired_flag:
-            page.mouse.click(box["left"] + fired_flag["x"] * scale,
-                             box["top"] + fired_flag["y"] * scale)
+            sx, sy = to_screen(fired_flag["x"], fired_flag["y"])
+            page.mouse.click(sx, sy)
             page.wait_for_timeout(600)
             page_clicked = frame.evaluate("() => window.__pageClick")
             check("页面自己的 click 监听仍然收到事件", page_clicked is True,
