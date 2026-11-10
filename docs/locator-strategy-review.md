@@ -1,0 +1,400 @@
+# 定位策略调研与结论（生成侧 / 修复侧）
+
+> 状态：**调研完成，方案未实施**。本文只记录证据与结论，不代表代码已改。
+> 目标：让 traceview 采集出来的定位**更稳定、能作为资产**，不至于页面一变就失效。
+> 立场：不凭感觉选型。所有数字都来自本仓库真实归档数据；口径局限一并写明。
+
+---
+
+## 0. 一句话结论
+
+**生成侧已经到顶了，别再投入。真正决定「资产会不会烂掉」的是修复侧。**
+
+所有「生成更好的 selector」的方案，跨快照命中都卡在 **29~31/41**。原因不是算法不够聪明，
+而是那份快照里 `.file-size` / `.file-name` 这两个 class **整个消失了** —— 任何 selector
+都指向不存在的东西。能覆盖这类变化的，是 Similo 式的「selector 断了之后用多属性相似度
+重新找」，不是生成算法。
+
+---
+
+## 1. 数据基线与口径
+
+### 1.1 真实样本
+
+| 项 | 值 |
+|---|---|
+| 归档 | `4c9bc87e153fee76`（`console.box.lenovo.com/v/micro/collaboration/:id/:id`，trace 7，seq=2 after） |
+| 标注数 | 75 条 |
+| 归档 HTML | 6,814,460 字节 |
+| 元素自身有 `#id` | **0 / 75** |
+| HTML 里 `id` 属性总数 | 1,135 个（都在祖先/别处，不在被标注元素上） |
+| `class` 属性 | 502 个，**hash 风格 0 个**（全是 `nav-item`、`file-name` 这类语义名） |
+| `data-auto` | 134 处 / 123 值 / 32 个唯一值（如 `createFile`、`showShareMenu`、`download`） |
+| `data-testid` / `data-cy` / `data-qa` | **0** |
+| `aria-label` | 2 |
+
+当前 75 条 selector 的形态：
+
+| 指标 | 值 |
+|---|---|
+| 含 `nth-of-type` | **70 / 75** |
+| 平均 nth 层数 | 3.6 |
+| 最长一条 | 144 字符，7 级串联 |
+| 平均长度 | 76 字符 |
+| 纯 `tag.class` 单段 | 5 条 |
+
+### 1.2 跨快照验证口径（所有数字都按这个口径）
+
+- 基准：`4c9bc87e153fee76`（seq=2）
+- 对照：临时物化 trace 7 的 seq=4 before（**同一 URL**），跑完即删
+- 判「元素还在」：`tag` + 自有文本在对照快照的全量元素里能找到 → **41 / 75**
+- 判「命中同一个元素」：selector 求值结果唯一，且 `tag` + 自有文本与基准一致
+- **不看几何位置**：滚动 / 翻页会让整块位移，那不是元素换了
+
+> ⚠️ 两个必须记住的局限：
+> 1. 41 条是「元素还在」的样本。**元素真的没了的那 34 条，任何算法都找不到**，与方案优劣无关。
+> 2. 这两份快照是**同一页面、相近时刻的两个操作阶段**，不是「改版前后」。数字只能说明
+>    「在真实 DOM 抖动下谁更稳」，**不能外推成跨版本重构后的存活率**。要那个数字得有
+>    改版前后的真实样本，我们现在没有。
+
+---
+
+## 2. 方案总表
+
+按「层次」重新分过类。这是本轮调研最重要的结构变化：之前几轮全在优化「生成」，
+漏掉了「修复」这一整层。
+
+| 方案 | 层次 | 不用 nth | 跨快照命中 | 耗时 | 判定 |
+|---|---|---:|---:|---:|---|
+| 现状 `stableSelector`（nth 路径） | 生成 | 5/75 | **29/41** | — | 基线 |
+| V2 `script.ts` 策略链 | 生成 | 52/75 | 27/41 | — | 状态类 + 文本不唯一，反退化 |
+| Playwright `generateSelector` | 生成 | 60/75 | 31/41 | — | `internal:text=` 私有语法，不可移植 |
+| 自研 XPath 原型（本轮） | 生成 | 44/75 | 31/41 | 139ms | 标准 XPath，纯赢但封顶 |
+| `css-selector-generator` 默认 | 生成 | 45/75 | — | 940ms | 132 字符，太长 |
+| `css-selector-generator` 配置化 | 生成 | 43/75 | **29/41** | **190ms** | 28 字符、75/75 唯一命中，**成熟可用** |
+| `css-selector-generator` 只给稳定类型 | 生成 | 21/75 | — | 60ms | 强行不用 nth 反而变长（190 字符） |
+| `@medv/finder` | 生成 | — | 27/41 | 9ms | 更短，但输出含 `.active-menu` 状态类 |
+| **多候选（8 条备选）** | 生成 | — | **29/41** | — | **零提升，见 §4.1** |
+| `xpanther` | 生成 | — | — | **20–42 s/条** | 组合穷举爆炸，不可用 |
+| **Similo 多属性相似度** | **修复** | — | **41/41\*** | — | **本轮最大发现，见 §4.2** |
+
+`*` 41/41 有口径局限，见 §5，**不能当结论数字用**。
+
+---
+
+## 3. 各方案要点与实测
+
+### 3.1 Playwright 官方 `generateSelector`
+
+源码 `packages/injected/src/selectorGenerator.ts`（Apache-2.0），`playwright codegen` 用的就是它。
+不是「逐级特化」，而是**给候选打分再排序**（`kNthScore=10000` 几乎垫底）。独立抽取包
+[`playwright-injected`](https://github.com/kolodny/playwright-injected) 可在浏览器里直接调用。
+
+实测：75/75 生成成功，45 条走文本、只 15 条 fallback 到 nth。样例：
+
+```
+旧: div:nth-of-type(1) > div:nth-of-type(1) > div:nth-of-type(1) > div:nth-of-type(1) > span:nth-of-type(1) > span:nth-of-type(1)
+新: internal:text="最近访问"i
+```
+
+**否决理由（两条都是致命的）**：
+- `internal:text=` 是 **Playwright 私有语法**，Selenium / Cypress / 纯 `querySelectorAll` 都不认，导出即废，不能作为资产。
+- 纯文本不唯一：`个人文件` 在对照快照里有 **2 个** span（导航 + 面包屑），会选错元素。
+- 45 条「文本定位」里 33 条是日期 / 版本号（`2026-07-29 19:00 | 姜添艳`、`V11`），比 nth **更脆**。
+
+它适合「AI 现场操作」，不适合「资产沉淀」。
+
+### 3.2 V2 `script.ts`
+
+10 级策略链（`id` → `tag.class` → 单属性 → 多属性组合 → 祖先+后代 → 祖先+nth → **XPath 文本** → nth）。
+比 rebuild 现在的 3 级完整得多，XPath 文本这块值得抄。
+
+实测 27/41，**比现状还低 2 条**，两个真实缺陷：
+- `//span[text()='个人文件']`：文本只在当前页唯一，换一屏出现 2 个。
+- `div.nav-item.active-menu.m-collaboration img`：把 `active-menu`（选中状态）当稳定 class，
+  对照快照里 `.active-menu` 从 1 个变成 0 个。
+
+### 3.3 `xpanther`
+
+Python 库，专门生成唯一 XPath，思路（属性组合 → 父子关系 → 索引）方向对，有 `no_digits`
+能排除带数字的属性。装上实测：
+
+```
+[0]  1.0s  → ['//a[@href="/"]']              ✅ 好
+[1]  2.6s  → [False, False]                  ❌ 找不到唯一 XPath
+[2] 22.5s  → [False, False, False]
+[4] 42.5s  → [False, False, False, False, False]
+```
+
+12 条跑 10 分钟未完，任务被中止。**否决理由**：它把属性做组合穷举再逐个全文档验证，
+6.8MB DOM 上退化为不可用；且大量元素返回 `[False, ...]` 却仍跑满退避时间。
+
+### 3.4 `css-selector-generator`（本轮新发现，推荐用于生成侧）
+
+[`fczbkk/css-selector-generator`](https://github.com/fczbkk/css-selector-generator) 提供了
+我原本打算手写的所有机制：
+
+- `selectors` 数组定义**优先级顺序**（`id` / `class` / `attribute` / `tag` / `nthchild` / `nthoftype`）
+- `blacklist` / `whitelist`（正则 / 字符串 / 函数，过滤动态类名）
+- `cssSelectorGenerator()` 返回生成器，**多候选从简到繁**
+- `maxCombinations` / `maxCandidates` / `maxResults` 防组合爆炸
+- `root` 作用域、`combineWithinSelector` / `combineBetweenSelectors`
+
+配置：
+
+```js
+const cfg = {
+  selectors: ['id', 'attribute', 'class', 'tag', 'nthoftype', 'nthchild'],
+  blacklist: [
+    /^\.(css-|sc-|jsx-|_|svelte-|data-v-)/,          // 框架生成的类名
+    /\.active-menu|\.active|\.selected|\.open|\.hover|\.focus/,  // 状态词
+    /[a-f0-9]{8,}/i,                                  // hash
+  ],
+  maxCombinations: 100,
+  maxCandidates: 100,
+};
+```
+
+实测：
+
+| 配置 | 含 nth | 平均长度 | 总耗时 | 唯一命中目标 |
+|---|---:|---:|---:|---:|
+| 默认 | 30/75 | 132 | 940ms | — |
+| 优先级+黑名单 | 32/75 | **28** | **190ms** | **75/75** |
+| 只给稳定类型 | 54/75 | 190 | 60ms | — |
+
+产物干净，全是标准 CSS：
+
+```
+[href='/']                          ← 旧: section:nth-of-type(1) > div:nth-of-type(1) > a:nth-of-type(1)
+[src='/v2/account/logo/get']
+.m-recent img
+[title='最近访问'] span
+```
+
+**判定**：成熟、配置化、零自研成本、可移植（标准 CSS）、75/75 唯一命中。跨快照 29/41
+不退化了，但也**不提升** —— 它解决的是「可读、好维护」，不是「更稳」。
+
+[`@medv/finder`](https://github.com/antonmedv/finder) 更短更快（9ms），但输出里有
+`.active-menu`、`.logo > a` 这类状态类，且跨快照 27/41，不采用。
+
+### 3.5 `Xpath-Tool` / Chrome 插件
+
+[`kk520879/Xpath-Tool`](https://github.com/kk520879/Xpath-Tool)（MIT）是 Chrome 扩展，
+6 种策略并行 + `confidence` 排序 + `StabilityEvaluator` 属性评分。
+
+**值得吸收**：多候选返回结构、`confidence` / `warnings`、`GenericListStrategy`
+（叶子节点给「一组元素」的定位而非「第 3 个」）。
+
+**实测三个不能照抄的地方**：
+- 权重表 `id=100` 最高，但我们 **0/75** 元素自身有 id —— 权重再漂亮用不上。
+- `contains(@class, "x")` 是**子串**匹配：`file-name` 命中 22 个，精确类名只有 11 个
+  （`file-name-input` 这类前缀撞车）。正确写法是
+  `contains(concat(" ", normalize-space(@class), " "), " file-name ")`。
+- `isSemanticValue` 只认英文单词表，覆盖 14/75；`file-name` / `file-size` /
+  `cursor-movement` 全被判为「非语义」，而它们恰恰是最好的锚点。
+
+### 3.6 elbe 资产库（用户提供的参考）
+
+`D:\PyProject\tools\elbe-ui-platform\business\elbe_ui_testing_web_ops`，32 个文件 / 356 个
+定位器 / 342 个唯一值：
+
+| 形态 | 数量 |
+|---|---:|
+| 纯 `#id` | 15 |
+| 纯 `.class` | 73 |
+| XPath（`//` 开头） | 210 |
+| 含逗号多候选 | 90 |
+| **含 nth** | **12（3.4%）** |
+
+XPath 里的锚点：`@class` 115、`text()` 94、`@data-auto` 45、`@title` 10。
+
+它的定位是**人读页面后写死**，带 8 行注释、验证日期、MCP 快照；稳定性来自
+「应用开发者故意留下的语义类名」，不是算法猜的。实测它首页的 16 个语义定位器
+（`.m-favorite`、`.m-recent`、`.m-collaboration`、`#box-header`…）在我们 6.8MB 归档里
+**16/16 唯一命中，零失败**。
+
+**它证明了一件事**：这个应用里语义锚点一直都在，只是我们采集时没优先用。
+但它是「已知页面的资产库」，不是「任意页面自动生成」，两者目标不同，不能直接搬。
+
+### 3.7 Similo / 学术界修复侧（本轮新发现，最关键）
+
+[Similo](https://github.com/ast-fortiss-tum/web-element-localization-using-similo-like-approaches)
+（TOSEM 2023，Java / Selenium 开源实现）**不生成 selector**。它的做法是：
+selector 命中不到时，从整页候选元素里，用多个属性的**加权相似度**找出最像目标的那个。
+
+`BySimpleSimilo.java` 的权重表：
+
+| 属性 | 相似度函数 | 权重 |
+|---|---|---:|
+| `visibleText` | Levenshtein | 2.8 |
+| `name` | Levenshtein | 2.85 |
+| `type` | equality | 2.75 |
+| `alt` | equality | 1.85 |
+| `attributes` | 交集比较 | 1.8 |
+| `neighborText` | 字符串集合 | 1.45 |
+| `location` | 距离衰减 | 1.2 |
+| `href` | equality | 0.95 |
+| `ariaLabel` | Jaccard | 0.9 |
+| `tag` | Jaccard | 0.8 |
+| `id` | Levenshtein | 0.5 |
+| `xpathId` | Levenshtein | 0.45 |
+| `dimensions` | 面积 | 0.35 |
+| `xpathChrome` | Jaccard | 0.1 |
+
+用真实数据跑简化版（取我们有的 12 个属性，LCS 代替编辑距离）：
+
+| 判据 | 结果 |
+|---|---:|
+| 旧 nth 路径 | 29/41 |
+| Similo（宽：同 tag + 文本） | 41/41 |
+| Similo（严格：+ 位置 ±250px） | 41/41 |
+| **去掉位置权重（反向验证）** | **28/41** |
+
+反向验证变红，说明那 12 条确实是靠多属性加权（尤其位置）救回的，不是恒等判据凑数。
+
+**这是唯一能覆盖「class 整个消失」的方案**，也是本轮之前所有方案都漏掉的一层。
+
+---
+
+## 4. 两个决定性发现
+
+### 4.1 多候选零提升
+
+`css-selector-generator` 给 8 条备选，跨快照仍是 **29/41，一条都没多救回**，命中全部发生在第 1 条。
+
+原因：它给出的候选都是**同一个锚点的不同写法**，同生共死：
+
+```
+.m-recent img
+.m-recent img:nth-of-type(1)
+.m-recent img:nth-child(1)
+.m-recent img:nth-of-type(1):nth-child(1)
+.m-recent .menu-icon-wrapper img
+```
+
+锚点 `.m-recent` 一断，8 条全断。elbe 那 90 条多候选之所以有效，是因为它写的是
+`a, b` 这种**不同来源**的定位，不是同一锚点的变体。
+
+> 结论：多候选要有效，候选必须来自**不同策略/不同锚点**（Xpath-Tool 的 6 策略是对的），
+> 不是同一生成器换个写法。
+
+### 4.2 生成侧的天花板是页面结构，不是算法
+
+对照快照里：
+
+```
+//div[contains(@class, "file-item")]   → 57 个   （还在）
+//div[contains(@class, "file-name")]   →  0 个   （整个消失）
+//div[contains(@class, "file-size")]   →  0 个   （整个消失）
+```
+
+41 个「元素还在」里有 12 个属于这类。它们的 `.file-name` / `.file-size` 类没了，
+**任何 CSS / XPath / nth 都指向不存在的东西**。这正是所有生成方案卡在 29~31 的原因，
+也解释了为什么优化生成规则只能拿到 +2。
+
+---
+
+## 5. 口径局限（必须如实说明）
+
+1. **41/41 不等于「精确找对同一个元素」**。判据是 `tag` + 文本 + 位置 ±250px。
+   那 12 个 `-` 元素文本完全相同、位置相近，Similo 找到的可能是隔壁那个 `-`。
+   要证明精确性，得有元素级稳定 id 或人工标注，**我们现在没有**。
+2. 反向验证只证明了「位置权重有效」，没证明「找对了具体哪一个」。
+3. 样本只是同一页面两个相近时刻的快照，不是改版前后，不能外推跨版本存活率。
+4. Similo 是全页扫描 + 阈值判断，有运行时开销；「相似度最高」不等于「一定对」，
+   应该给候选让人确认，而不是自动替换。
+5. 所有 E2E 数字都跑在临时归档上，跑完即删；两页共享数据事后核对未变
+   （`p56cb…` 5 块 / 75 条，`p5756…` 0 / 0）。
+
+---
+
+## 6. 结论方案：三层，不是一层
+
+原「定稿方案」只有生成侧。更新后：
+
+### ① 生成侧 —— 直接用成熟库，不自己写
+
+引入 `css-selector-generator`，配置 `selectors` 优先级 + `blacklist`（状态词 / hash /
+框架类名 / 长数字）。产物是**标准 CSS**，Selenium / Cypress / 浏览器 / Playwright 通用。
+
+- 价值：可读、可配置、少造轮子、75/75 唯一命中、28 字符、190ms
+- **不指望它提升跨快照命中**，不退化即达标
+- 替换掉 `frontend/src/lib/regions.ts` 的 `stableSelector`
+
+**明确不做**：
+- 不用 `contains(@class, "x")` 裸子串（用精确 token 匹配）
+- 不用文本作为主定位（33/45 是日期 / 版本，会变）
+- 不用 Playwright 私有语法
+- 不自己重写生成器（本轮实测证明成熟库已够用）
+
+### ② 存储侧 —— 存指纹，不只存 selector
+
+每条定位附带 Similo 式 artifact：`tag` / 自有文本 / `innerText` / `id` / `title` /
+`href` / `alt` / `type` / `aria-label` / `class` 集合 / `x,y,w,h` / 邻居文本。
+
+这是修复侧的输入，也是资产本身的一部分。改动点：`traceview/model.py`、
+`routes_pages.py` 的 SaveBody，以及 `locators.json` 的形状。
+
+### ③ 修复侧 + 失效检测
+
+selector 命中不到时：
+1. **明确报「这条坏了」**，不静默失败（静默失败 = 数据缺失伪装成正常）
+2. 用多属性加权相似度从整页重新定位，给**候选列表让人确认**，不自动替换
+3. 记录相似度分数与历史均值，偏离过大时告警（Similo 的 `updateOrWarn` 思路）
+
+> 我们有**跨快照历史**，可以给「这个锚点在历史快照里是否一直指向同一元素」加一层验证。
+> 这是 Playwright / V2 / Xpath-Tool / elbe 都没有的：它们只看一眼当前 DOM。
+
+### 与上一版定稿方案的差异
+
+| | 上一版 | 现在 |
+|---|---|---|
+| 生成器 | 自己写 XPath | **用 `css-selector-generator`**，省一轮实现与验证 |
+| 多候选 | 当作主要收益 | 实测零提升，**降级为可选** |
+| 核心机制 | 只做生成侧 | **加修复侧（Similo）**，这才是解决「随便用不了」的部分 |
+
+---
+
+## 7. 落地步骤与验收
+
+| 阶段 | 内容 | 改动范围 | 可独立验收 |
+|---|---|---|---|
+| ① | 生成侧替换为 `css-selector-generator` + 黑名单 | 纯前端 `regions.ts` | ✅ 跨层零改动 |
+| ② | 存储加 `artifact` 指纹字段 | `model.py` / `routes_pages.py` / `locators.json` | 需向后兼容旧数据 |
+| ③ | 失效检测 + 相似度重定位 | 前端求值 + 后端 MCP 返回 | 需要 UI 展示候选 |
+
+建议 ① 先做完并验收，确认收益再评估 ②③（要动存储契约和后端测试）。
+
+### 验收标准
+
+| 指标 | 现状 | ① 目标 |
+|---|---:|---:|
+| 含 nth 的 selector | 70/75 | ≤ 35/75 |
+| 平均长度 | 76 字符 | ≤ 40 字符 |
+| 生成耗时 | — | < 10 ms/条 |
+| 当前页唯一命中 | 75/75 | 75/75（不退） |
+| 跨快照命中 | 29/41 | ≥ 29/41（不退） |
+| 可移植性 | 标准 CSS | 标准 CSS / XPath，无私有语法 |
+
+> ⚠️ 「跨快照命中」如果只做到 29，不是失败 —— 生成侧本来就到顶了。
+> 真正该在 ③ 里看的指标是「失效后能被重定位找回的比例」，以及「失效是否被明确报出来」。
+
+---
+
+## 8. 参考
+
+- [`fczbkk/css-selector-generator`](https://github.com/fczbkk/css-selector-generator) — 可配置 CSS 生成，推荐用于 ①
+- [`antonmedv/finder`](https://github.com/antonmedv/finder) — 最短 CSS 生成，实测含状态类，不采用
+- [CSS Selector Generator Benchmark](https://fczbkk.github.io/css-selector-generator/benchmark/) — 各库速度 / 长度对比
+- [Playwright `selectorGenerator.ts`](https://github.com/microsoft/playwright/blob/main/packages/injected/src/selectorGenerator.ts) — 打分排序引擎
+- [`kolodny/playwright-injected`](https://github.com/kolodny/playwright-injected) — 上述引擎的独立抽取包
+- [`kk520879/Xpath-Tool`](https://github.com/kk520879/Xpath-Tool) — 6 策略 + confidence + 稳定性评估
+- [Similo (TOSEM 2023)](https://dl.acm.org/doi/10.1145/3571855) — 多属性相似度重定位
+- [`ast-fortiss-tum/...similo-like-approaches`](https://github.com/ast-fortiss-tum/web-element-localization-using-similo-like-approaches) — Similo 开源实现（权重表在 `BySimpleSimilo.java`）
+- [ROBULA+](https://relatedrepos.com/gh/cyluxx/robula-plus) — `//*` 逐级特化的学术基线
+- [xpanther](https://pypi.org/project/xpanther/) — XPath 组合穷举，实测性能不可用
+- [Healenium](https://healenium.io/) — 自愈型，解决「失效后修复」不解决「生成时就稳」
+- [Katalon Smart XPath](https://www.katalon.com/resources-center/blog/smart-xpath-generator) — 邻居 XPath 思路
+- 本地参考：`V2/frontend/src/lib/annotate/script.ts`（10 级策略链）
+- 本地参考：`D:\PyProject\tools\elbe-ui-platform\business\elbe_ui_testing_web_ops`（人工定位资产库）
