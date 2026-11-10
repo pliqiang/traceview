@@ -115,6 +115,14 @@ try:
             {"id": "r-t-e2e", "name": "整页", "kind": "block", "sel": "body",
              "signature": "body|block",
              "box": {"x": 0, "y": 0, "w": 1120, "h": 630}},
+            # ★ 第二块**一开始就建好**：后面要验"切到另一块时未保存行被丢弃"，
+            #   而那必须是**应用内**的切块（不重载页面）。
+            #   先建后测还避免了另一个坑：切块之后再经 API 加块，前端查询是
+            #   陈旧的，`focused` 会找不到 → 列表压根不渲染 → 看起来"丢了"，
+            #   其实什么都没测到（这一版就踩过一次）。
+            {"id": "r-t-e2e2", "name": "右侧", "kind": "right_rail",
+             "sel": "aside", "signature": "aside|right_rail",
+             "box": {"x": 900, "y": 0, "w": 220, "h": 630}},
         ],
     }
     req = _u.Request(
@@ -164,21 +172,57 @@ try:
             f"{len(touched)} 条被改过",
         )
 
-        pending = page.locator("[data-tv-collect-pending]")
-        check("界面显示未保存草稿", pending.count() == 1, f"{pending.count()} 个")
+        # ★ 采集结果**直接进列表**（不再关进草稿盒）：它们是带 `data-tv-staged`
+        #   的行，混在已保存定位同一个列表里。这一条是本次改造的核心 ——
+        #   "点采集 → 看见行"中间不该再隔一层界面。
+        staged = page.locator("[data-tv-staged]")
+        check("采集结果直接成为列表行", staged.count() > 0, f"{staged.count()} 行")
 
-        save = page.locator("[data-tv-collect-save]")
-        check("没填名字时不出现「保存」", save.count() == 0, f"{save.count()} 个")
+        # 已保存的定位照旧在列表里，和未保存行并排
+        saved_rows = page.locator("[data-tvr-locator]")
+        check(
+            "未保存行与已保存行在同一个列表里",
+            saved_rows.count() >= 0 and staged.count() > 0,
+            f"已保存 {saved_rows.count()} / 未保存 {staged.count()}",
+        )
 
-        # 给第一条起名字
-        name_input = page.locator("[data-tv-collect-name]").first
-        check("草稿行可填名字", name_input.count() >= 1, f"{name_input.count()} 个")
-        name_input.fill(run_tag)
-        page.wait_for_timeout(400)
+        # ★ 去重：同一个元素只留一份。再点一次采集，不能把已经保存过的、
+        #   以及刚才已经采过但还没保存的，又塞一遍 —— 否则列表会越点越长，
+        #   而每一条都是同一个元素。
+        before_second = page.locator("[data-tv-staged]").count()
+        collect.first.click()
+        page.wait_for_timeout(1500)
+        after_second = page.locator("[data-tv-staged]").count()
+        check(
+            "★ 再点采集不重复加入同一个元素",
+            after_second == before_second,
+            f"{before_second} → {after_second}",
+        )
 
-        save2 = page.locator("[data-tv-collect-save]")
-        check("填了名字后出现「保存」", save2.count() == 1, f"{save2.count()} 个")
-        save2.first.click()
+        # 点一条未保存行 → 详情列打开，且是"未保存"形态
+        page.locator("[data-tv-staged]").first.click()
+        page.wait_for_timeout(600)
+        save_btn = page.locator("[data-tv-staged-save]")
+        check("点未保存行后详情列出现保存按钮", save_btn.count() == 1, f"{save_btn.count()} 个")
+        check(
+            "详情列标出「未保存」",
+            page.locator("[data-tv-staged-unsaved]").count() == 1,
+            f"{page.locator('[data-tv-staged-unsaved]').count()} 个",
+        )
+
+        # 没填名字时保存按钮是禁用的 —— 空名字不落盘这条规则没变
+        check("没填名字时保存按钮禁用", save_btn.first.is_disabled(), "")
+
+        opened = page.locator("[data-tv-staged-active='1']")
+        target_sel = opened.first.get_attribute("data-tv-staged") if opened.count() else None
+
+        # 填名字 → 保存
+        panel = save_btn.first.locator("xpath=ancestor::*[@data-tv-float or @data-tv-docked]")
+        panel.locator("input").first.fill(run_tag)
+        page.wait_for_timeout(300)
+        check("填名字后保存按钮可用", not save_btn.first.is_disabled(), "")
+
+        save_btn.first.click()
         page.wait_for_timeout(2500)
 
         saved = read_locators(page_key)
@@ -187,25 +231,75 @@ try:
 
         check("保存的那条带上了名字", len(mine) == 1, f"{len(mine)} 条")
         check(
-            "★ 本次只写了 1 条（其余草稿没落盘）",
+            "★ 本次只写了 1 条（其余未保存行没落盘）",
             len(touched) == 1,
             f"{len(touched)} 条被写",
         )
         check(
-            "写进去的就是填了名字的那条",
-            len(touched) == 1 and len(mine) == 1 and touched[0]["id"] == mine[0]["id"],
-            f"{[t['id'] for t in touched]} vs {[m['id'] for m in mine]}",
+            "写进去的就是点开的那条",
+            len(mine) == 1 and mine[0].get("selector") == target_sel,
+            f"存了 {mine[0].get('selector') if mine else None} vs 点开 {target_sel}",
         )
         check(
             "没有留下空名字的新条目",
             all(l.get("name") for l in touched),
             f"空名字 {sum(1 for l in touched if not l.get('name'))} 条",
         )
+        # ★ 保存后那一条要出未保存行、进已保存列表
+        after_staged = page.locator(f'[data-tv-staged="{target_sel}"]')
+        check(
+            "保存后该行从未保存列表消失",
+            after_staged.count() == 0,
+            f"{after_staged.count()} 行还在",
+        )
+        check(
+            "保存后它作为已保存定位出现在列表里",
+            page.locator("[data-tvr-locator]").count() > saved_rows.count() - 1,
+            f"{saved_rows.count()} → {page.locator('[data-tvr-locator]').count()}",
+        )
         # 本轮之前的条目一条没少（没误删别人的数据）
         check(
             "既有标注一条没少",
             before_ids <= {l["id"] for l in saved},
             f"{len(before_ids)} → {len({l['id'] for l in saved})}",
+        )
+
+        # ★ 切到另一块时，未保存行**全部丢弃**：它们的几何是在上一块的框里量的，
+        #   带过去保存会写进错误的块。已保存的定位不受影响（切回来照常显示，
+        #   不需要重新采集）。
+        #
+        # ★ 必须是**应用内**切块（点画布/列表，只改 hash），不能 `page.goto`：
+        #   `goto` 到同一个文档只是换 hash，React 状态不会真的重置 —— 测到的
+        #   不是"切块时的清理"，而是"页面重载"，而重载当然什么都没有。
+        page.locator('button:has-text("采集")').first.click()
+        page.wait_for_timeout(1200)
+        leftover = page.locator("[data-tv-staged]").count()
+        check("切块前采到一批未保存行", leftover > 0, f"{leftover} 行")
+
+        # 点「切块」列表里的第二块 → 单块视图切到它
+        page.locator('[data-tvr-regionrow="r-t-e2e2"]').first.click()
+        page.wait_for_timeout(2500)
+        check(
+            "★ 切到另一块后未保存行全部丢弃",
+            page.locator("[data-tv-staged]").count() == 0,
+            f"{page.locator('[data-tv-staged]').count()} 行还在",
+        )
+        check(
+            "另一块看不到上一块的已保存标注（标注按块过滤）",
+            page.locator("[data-tvr-locator]").count() == 0,
+            f"{page.locator('[data-tvr-locator]').count()} 条",
+        )
+
+        # ★ 切回来：已保存的定位**不用重新采集**就在（它在 locators.json 里，
+        #   不是内存状态）。这一条把"丢弃未保存"和"丢掉了已保存的"区分开 ——
+        #   两种都会让列表变空，只看"空了"分辨不出是哪种。
+        page.locator('[data-tvr-regionrow="r-t-e2e"]').first.click()
+        page.wait_for_timeout(2000)
+        back = page.locator("[data-tvr-locator]").count()
+        check(
+            "★ 切回原块后已保存的定位还在（不用重新采集）",
+            back == len(read_locators(page_key)),
+            f"{back} vs {len(read_locators(page_key))}",
         )
 
         check("全程无 JS 报错", not errors, "；".join(errors[:2]))

@@ -4,6 +4,23 @@ import { AlertTriangle, Loader2, Plus, SquareDashed } from "lucide-react";
 import type { PageElement } from "@/lib/api/types";
 import { PanelShell, panelRowClass } from "@/components/ui/panel";
 
+/** 还没保存的定位（只在内存里，没有 id）。点它进详情列填名字，保存才落盘。 */
+export interface StagedLocator {
+  selector: string;
+  tag: string;
+  text: string;
+  /**
+   * 采集那一刻量到的局部几何（相对区域左上角）。
+   *
+   * ★ 必须带着：几何只能在 iframe 里现算，父窗口不知道坐标。丢了它，
+   *   保存时就得再量一次 —— 而那时 DOM 可能已经变了（页面重渲染过），
+   *   量到的就不是人当时看到的那个位置。这不是可选项，是事实的一部分。
+   */
+  local_box: { x: number; y: number; w: number; h: number };
+  /** 人填的名字；空串 = 还没命名（保存前必须有）。 */
+  name: string;
+}
+
 /**
  * 「定位列表」——可复用的独立模块。
  *
@@ -25,12 +42,13 @@ export function LocatorListPanel({
   loading,
   collcting,
   canCollect,
-  pending,
-  saving,
+  staged,
+  stagedActive,
+  stagesaving,
   onSelect,
   onCollect,
-  onPendingName,
-  onSave,
+  onSelectStaged,
+  onDropStaged,
   onClose,
   outlineAll,
   onToggleOutlineAll,
@@ -47,16 +65,24 @@ export function LocatorListPanel({
   /** 当前需要有"可采集的区域"才显示采集按钮。 */
   canCollect?: boolean;
   /**
-   * 采集草稿（**没落盘，只在内存里**）。只有填了名字的会被提交。
+   * 采集出来、**还没落盘**的候选（只在内存里）。
+   *
+   * ★ 它们和 `locators` 走**同一个列表**、长得一样 —— 从"点采集"到"看见"
+   *   不该隔着另一个界面：旧的草稿框把结果关进一个小盒子，人得先在小盒子里
+   *   挨个起名，才看到列表长什么样。现在直接成行，点行进详情列，在详情列
+   *   保存才写库。
    */
-  pending?: { selector: string; tag: string; name: string }[];
-  saving?: boolean;
+  staged?: StagedLocator[];
+  /** 当前选中的未保存行（按 selector 指认，它还没有 id）。 */
+  stagedActive?: string | null;
+  /** 保存进行中（未保存行上的丢弃按钮要禁用）。 */
+  stagesaving?: boolean;
   onSelect: (locator: PageElement) => void;
   onCollect?: () => void;
-  /** 给草稿第 i 条起名（只有起了名的才会被保存）。 */
-  onPendingName?: (index: number, name: string) => void;
-  /** 提交草稿里**填了名字**的那部分。 */
-  onSave?: () => void;
+  /** 选中一条未保存行 → 详情列编辑它。 */
+  onSelectStaged?: (item: StagedLocator) => void;
+  /** 丢弃这一条未保存行（不落盘）。 */
+  onDropStaged?: (item: StagedLocator) => void;
   /** 关闭这个面板（由容器提供；不传就不显示 ×）。 */
   onClose?: () => void;
   /** 是否给这块的**全部**定位描框；不传就不显示这个开关。 */
@@ -80,9 +106,9 @@ export function LocatorListPanel({
 }) {
   const refs = useRef<Map<string, HTMLButtonElement>>(new Map());
 
-  /** 草稿里**填了名字**的条数 —— 只有这些会被保存。 */
-  const draft = pending ?? [];
-  const namedCount = draft.filter((p) => p.name.trim()).length;
+  /** 未保存行：和已保存行并排显示，但排在前面（它们是刚采集、正要处理的）。 */
+  const drafts = staged ?? [];
+  const stagedOn = stagedActive ?? null;
 
   useEffect(() => {
     if (!activeId) return;
@@ -136,19 +162,11 @@ export function LocatorListPanel({
               采集
             </button>
           ) : null}
-          {onSave && namedCount > 0 ? (
-            <button
-              type="button"
-              data-tv-collect-save="1"
-              disabled={saving}
-              onClick={onSave}
-              className="flex items-center gap-0.5 rounded bg-primary/15 px-1.5 py-0.5 text-2xs font-medium text-primary transition-colors hover:bg-primary/25 disabled:opacity-50"
-              title={`保存这 ${namedCount} 条填了名字的标注（没填名字的丢弃）`}
-            >
-              {saving ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
-              保存 {namedCount}
-            </button>
-          ) : null}
+          {/*
+            ★ 这里**没有**「保存 N」按钮。保存只在详情列做 —— 一条定位的
+              名字/描述/备注是在详情列里写的，把保存放在列表标题栏会出现
+              "两个保存入口、两种语义"（一个保存整批草稿，一个保存当前这条）。
+          */}
           {onClose ? (
             <button
               type="button"
@@ -187,46 +205,90 @@ export function LocatorListPanel({
       ) : null}
       <div className="p-1">
         {/*
-          ★ 采集草稿区：**采集不落盘**。
+          ★ 未保存行（`staged`）和已保存行**走同一个列表**，不另起一个盒子。
 
-            点「采集」只是把这一屏的能量到的元素放进内存（`pending`），
-            它们没有 id、不编号、不参与选中 —— 因为还没写进 `locators.json`。
+            旧版把采集结果关进一个虚线小框，人得先在小框里挨个起名、再点
+            那个「保存 N」才看到它们变成正常的行 —— 从"点采集"到"看见"中间
+            隔了一层界面。现在采集结果直接成行（带「未保存」标记），点行进
+            详情列填名字，在详情列点保存才写库。
 
-            ★ 只有**填了名字的**才会被保存（「保存」按钮只提交这些）。
-              理由：没名字的条目等于"我点过一次采集按钮"，它既不表达判断、
-              也不带意图。真实数据已经吃过这个亏 —— 75 条标注 name 全空，
-              没人知道当初为什么要它们。所以默认不写入，写就要有理由。
+          ★ 仍然**不自动落盘**：`staged` 只是内存里的候选。这条没有变，变的
+            只是它长在哪儿 —— 没名字的条目等于"我点过一次采集按钮"，
+            真实数据里 75 条 name 全空的标注就是这么来的。
+
+          ★ 也不再有"填了名字才显示保存"：现在保存是**一条一条**的，
+            在详情列里，和编辑已有定位是同一套动作。
         */}
-        {draft.length > 0 ? (
-          <div
-            data-tv-collect-pending={draft.length}
-            className="mb-1 rounded border border-dashed border-primary/40 bg-primary/5 p-1"
-          >
-            <div className="mb-1 px-1 text-[10px] leading-snug text-primary">
-              采集到 {draft.length} 个元素（<span className="font-semibold">还没保存</span>）。
-              填了名字的才会写入；其余点「保存」即丢弃。
-            </div>
-            {draft.map((item, i) => (
-              <div key={item.selector} className="mb-0.5 flex items-center gap-1 px-1">
-                <span className="mono shrink-0 rounded bg-accent px-1 text-[10px] leading-4 text-muted-foreground">
-                  {item.tag || "?"}
+        {drafts.map((item) => {
+          const on = item.selector === stagedOn;
+          return (
+            /*
+              ★ 外壳是 div、里面两个平级 button：行主体（选中）+ 丢弃。
+                嵌成 button 套 button 语义上就错了（读屏/Tab 当成一件事），
+                且丢弃会冒泡触发一次"选中"。
+            */
+            <div
+              key={`staged:${item.selector}`}
+              data-tv-staged={item.selector}
+              data-tv-staged-active={on ? "1" : "0"}
+              className={
+                panelRowClass(on, "mb-0.5 items-start border border-dashed border-primary/50")
+              }
+            >
+              <button
+                type="button"
+                onClick={() => onSelectStaged?.(item)}
+                title={`还没保存 · 点它填名字并在详情列保存 · ${item.selector}`}
+                className="flex min-w-0 flex-1 items-start gap-1.5 text-left"
+              >
+                {/*
+                  序号位放一枚「新」而不是数字：这一条还没有 id，也不参与已保存
+                  列表的编号（画布上的描框编号取自已保存那份）。给数字会让人
+                  以为它已经是第 N 条定位。
+                */}
+                <span className="mono mt-0.5 flex h-4 w-5 shrink-0 items-center justify-center rounded-sm bg-primary/20 text-[10px] font-semibold text-primary">
+                  新
                 </span>
-                <input
-                  data-tv-collect-name={i}
-                  value={item.name}
-                  onChange={(e) => onPendingName?.(i, e.target.value)}
-                  placeholder="起个名字才会保存"
-                  className="min-w-0 flex-1 rounded border border-border bg-card px-1 py-0.5 text-[10px] leading-4 text-foreground placeholder:italic placeholder:text-faint-foreground focus:border-primary focus:outline-none"
-                />
-              </div>
-            ))}
-          </div>
-        ) : null}
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-baseline gap-1">
+                    <span className="mono shrink-0 rounded bg-accent px-1 text-[10px] leading-4 text-muted-foreground">
+                      {item.tag || "?"}
+                    </span>
+                    <span
+                      className={
+                        "min-w-0 flex-1 truncate leading-4 " +
+                        (item.name ? "text-foreground" : "italic text-faint-foreground")
+                      }
+                    >
+                      {item.name || item.text || "未命名"}
+                    </span>
+                  </span>
+                  <span className="mono block truncate text-[10px] leading-4 text-faint-foreground">
+                    {item.selector}
+                  </span>
+                </span>
+              </button>
+              {/* 丢弃：未保存的东西删掉就是删掉，没有确认、也不落盘 */}
+              {onDropStaged ? (
+                <button
+                  type="button"
+                  data-tv-staged-drop={item.selector}
+                  disabled={stagesaving}
+                  onClick={() => onDropStaged(item)}
+                  className="mt-0.5 shrink-0 rounded px-1 text-[10px] leading-4 text-faint-foreground hover:bg-accent hover:text-danger disabled:opacity-40"
+                  title="丢弃这一条（它还没写进 locators.json）"
+                >
+                  ×
+                </button>
+              ) : null}
+            </div>
+          );
+        })}
         {loading ? (
           <div className="flex items-center justify-center py-6">
             <Loader2 className="h-3.5 w-3.5 animate-spin text-faint-foreground" />
           </div>
-        ) : locators.length === 0 ? (
+        ) : locators.length === 0 && drafts.length === 0 ? (
           <p className="px-2 py-3 text-2xs leading-relaxed text-faint-foreground">{emptyHint}</p>
         ) : (
           locators.map((loc, i) => {

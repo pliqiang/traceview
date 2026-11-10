@@ -99,7 +99,14 @@ export function PanelShell({
         ) : null}
         {actions}
       </div>
-      <div className="scroll min-h-0 flex-1 overflow-auto">{children}</div>
+      {/*
+        ★ `data-tv-panel-body` 是给 E2E 用的稳定落点：标题栏与内容区是**兄弟**，
+          所以"从面板里的按钮往上找标题栏"这条路走不通（ancestor 找不到兄弟）。
+          要有"这个按钮属于哪个面板"的答案，就得有一个覆盖整块面板的标记。
+      */}
+      <div data-tv-panel-body="1" className="scroll min-h-0 flex-1 overflow-auto">
+        {children}
+      </div>
     </div>
   );
 }

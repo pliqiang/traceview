@@ -20,7 +20,7 @@ import { ArchiveCanvas } from "@/components/pages/ArchiveCanvas";
 import { LocatorDetailPanel } from "@/components/pages/LocatorDetailPanel";
 import { LocatorOutline } from "@/components/pages/LocatorOutline";
 import { LocatorPick } from "@/components/pages/LocatorPick";
-import { LocatorListPanel } from "@/components/pages/LocatorListPanel";
+import { LocatorListPanel, type StagedLocator } from "@/components/pages/LocatorListPanel";
 import { CompareView } from "@/components/pages/CompareView";
 import { PageTreePane } from "@/components/pages/PageTreePane";
 import { RegionListPanel } from "@/components/pages/RegionListPanel";
@@ -61,7 +61,6 @@ import {
   regionKind,
   regionSignature,
   stableSelector,
-  type CollectCandidate,
   type RegionTarget,
 } from "@/lib/regions";
 import { navigate, useRoute } from "@/lib/router";
@@ -214,14 +213,16 @@ export function Pages() {
   /** 采集结果的一句话反馈（成功/失败都说出来，不静默）。 */
   const [collectNote, setCollectNote] = useState<string | null>(null);
   /**
-   * 采集草稿：**没保存就只在内存里**。切换块/离开页面即丢弃。
+   * 采集出来、**还没落盘**的候选：和已保存的定位走同一个列表，只是排在前面
+   * 并标「新」。点它 → 详情列编辑 → 在详情列点保存才写库。
    *
-   * ★ 只有**填了名字的**会被保存。没名字的条目等于"我点过一次采集按钮"，
-   *   既不表达判断也不带意图 —— 真实数据里 75 条 name 全空的标注就是这么来的。
+   * ★ 只有**填了名字并保存的**才会写盘。没名字的条目等于"我点过一次采集
+   *   按钮"，既不表达判断也不带意图 —— 真实数据里 75 条 name 全空的标注
+   *   就是这么来的。所以界面不自动落盘，但不落盘 ≠ 要藏在另一个盒子里。
    */
-  const [collected, setCollected] = useState<
-    (CollectCandidate & { name: string })[]
-  >([]);
+  const [staged, setStaged] = useState<StagedLocator[]>([]);
+  /** 当前在详情列里编辑的那条未保存行（按 selector 指认，它还没有 id）。 */
+  const [stagedActive, setStagedActive] = useState<string | null>(null);
   /**
    * 单块视图的三列各自是否展开。
    *
@@ -468,6 +469,13 @@ export function Pages() {
   );
   const [activeLocatorId, setActiveLocatorId] = useState<string | null>(null);
   const activeLocator = regionLocators.find((l) => l.id === activeLocatorId) ?? null;
+  /**
+   * 详情列正在编辑的那条未保存行。
+   *
+   * ★ 和 `activeLocator` **互斥**：详情面板只有一个，两样都对上会出现
+   *   "上面的字段是这条、按钮保存的是另一条"。两个 setter 都成对清对方。
+   */
+  const stagedItem = staged.find((s) => s.selector === stagedActive) ?? null;
 
   /**
    * 描框：`outlineAll` 控制"这块的全部定位都描"还是"只描选中的那条"。
@@ -514,8 +522,20 @@ export function Pages() {
   // 换区域时清空选中：上一条定位属于上一块，留着会让右边详情看起来"错位"
   useEffect(() => {
     setActiveLocatorId(null);
-    // 采集草稿也属于"上一块"：带过去保存会写进错误的块
-    setCollected([]);
+    setStagedActive(null);
+    /**
+     * ★ 采集出来但没保存的条目**全部丢弃**：它们属于上一块，带过去保存会写进
+     *   错误的块（几何是在上一块的框里量的，`region_id` 却是新的）。
+     *   已保存的定位不受影响 —— 它们在 `locators.json` 里，按块过滤后照常显示，
+     *   所以切回来时不需要"重新采集"。
+     */
+    setStaged((prev) => {
+      if (prev.length > 0) {
+        setCollectNote(`丢下 ${prev.length} 条未保存的采集结果（它们属于上一块）`);
+        window.setTimeout(() => setCollectNote(null), 3500);
+      }
+      return [];
+    });
   }, [focused?.id]);
 
   /**
@@ -570,14 +590,16 @@ export function Pages() {
   /**
    * 采集当前区域里的元素：几何在 iframe 里现算，父窗口不知道坐标。
    *
-   * ★ **采集不落盘**。点一下"采集"就写进 `locators.json` 的话，会留下
-   * 几十条 `name/desc/note` 全空的条目 —— 它们既不是人挑的判断，也不带
-   * 任何意图，只是"我点过一次按钮"。真实数据已经吃过这个亏：75 条标注
-   * 全是空名字，没人知道当初为什么要它们。
+   * ★ 结果**直接进列表**（`staged`），不再关进一个草稿盒子。但**仍然不落盘**：
+   *   点一下"采集"就写 `locators.json` 会留下几十条 `name/desc/note` 全空的
+   *   条目 —— 它们只是"我点过一次按钮"。真实数据里 75 条 name 全空的标注就是
+   *   这么来的。所以：进列表、标「新」、点它进详情列、在详情列保存才写库。
    *
-   * 所以：采集只把结果放进 `collected`（一次性草稿），列表面板显示它们，
-   * 人改名/加备注/删掉之后按「保存」，这时才真正提交。没保存就切换块或
-   * 离开页面 = 丢弃，符合"草稿"的语义。
+   * ★ **同一个元素只留一份**：已经保存过的（`regionLocators` 里有同 selector）
+   *   直接丢弃 —— 它们已经在列表里了，再出现一次是重复；本次采集内部也按
+   *   selector 去重（`elementsInRegion` 已按 selector 去过，这里再兜一层是因为
+   *   面板的 key 就是 selector，重复会让 React 报 key 冲突）。
+   *   既有的那一份**以已保存的为准**：人填过名字/描述，采集是补事实不是覆盖。
    */
   const handleCollect = () => {
     if (!focused || !focusedBox || !selected) return;
@@ -589,30 +611,69 @@ export function Pages() {
       window.setTimeout(() => setCollectNote(null), 2600);
       return;
     }
-    // 与已存的合并：已存的那条以已存为准（保留人填的字段），只补新来的
     const known = new Set(regionLocators.map((l) => l.selector));
-    const fresh = items.filter((i) => !known.has(i.selector)).length;
-    setCollected(items.map((i) => ({ ...i, name: "" })));
-    setCollectNote(`采集到 ${items.length} 个元素（新增 ${fresh} 个）· 填名字并保存才写入`);
-    window.setTimeout(() => setCollectNote(null), 4000);
+    const alreadyStaged = new Set(staged.map((s) => s.selector));
+    const fresh: StagedLocator[] = [];
+    let dupSaved = 0;
+    let dupStaged = 0;
+    for (const it of items) {
+      if (known.has(it.selector)) {
+        dupSaved += 1;
+        continue;
+      }
+      if (alreadyStaged.has(it.selector)) {
+        dupStaged += 1;
+        continue;
+      }
+      alreadyStaged.add(it.selector);
+      fresh.push({
+        selector: it.selector,
+        tag: it.tag,
+        text: it.text,
+        local_box: it.local_box,
+        name: "",
+      });
+    }
+    if (fresh.length === 0) {
+      // ★ 全被丢掉时要说清为什么，否则"点了采集什么都没发生"最难查。
+      setCollectNote(
+        `没有新元素：${items.length} 个都在列表里了（已保存 ${dupSaved} 个` +
+          (dupStaged ? `、本次已采 ${dupStaged} 个` : "") +
+          "）",
+      );
+      window.setTimeout(() => setCollectNote(null), 4000);
+      return;
+    }
+    setStaged((prev) => [...prev, ...fresh]);
+    setCollectNote(
+      `采集到 ${fresh.length} 个新元素（跳过已存在的 ${dupSaved + dupStaged} 个）· ` +
+        "点一条填名字，在详情列保存才写入",
+    );
+    window.setTimeout(() => setCollectNote(null), 4500);
   };
 
-  /** 给草稿第 i 条起名。**只有起了名的才会被保存。** */
-  const nameCollected = (index: number, name: string) => {
-    setCollected((prev) => prev.map((c, i) => (i === index ? { ...c, name } : c)));
+  /** 点一条未保存行：选中它并让详情列编辑它。 */
+  const selectStaged = (item: StagedLocator) => {
+    setStagedActive(item.selector);
+    setActiveLocatorId(null);
+    openDetailOnce();
+    setShowDetail(true);
   };
 
   /**
-   * 提交草稿里**填了名字**的那部分。
+   * 保存一条未保存行 —— **这是采集结果落盘的唯一入口**。
    *
-   * ★ 没名字的直接丢弃，不写盘：不这么做就会留下一堆空条目，
-   *   而那正是"采集自动落盘"造成的脏数据。要留下就必须说清它是什么。
+   * 顺序上必须"先 collect 再 PATCH"：collect 只补事实（selector/tag/text/几何），
+   * 人填的字段按设计不被采集覆盖，所以名字得在写完之后单独改。反过来做的话
+   * PATCH 找不到那条（它还没有 id）。
    */
-  const saveCollected = () => {
-    if (!focused || !selected) return;
-    const named = collected.filter((c) => c.name.trim());
-    if (named.length === 0) {
-      setCollectNote("没有填名字的条目，什么也没保存");
+  const saveStaged = (v: { name: string; desc: string; note: string }) => {
+    if (!focused || !selected || !stagedActive) return;
+    const item = staged.find((s) => s.selector === stagedActive);
+    if (!item) return;
+    const name = v.name.trim();
+    if (!name) {
+      setCollectNote("没填名字，什么也没保存");
       window.setTimeout(() => setCollectNote(null), 3000);
       return;
     }
@@ -620,33 +681,45 @@ export function Pages() {
       {
         pageKey,
         regionId: focused.id,
-        items: named.map(({ name, ...rest }) => ({ ...rest, text: rest.text, name })),
+        // 只提交这一条：这是"一条一条保存"，不是"整批提交"
+        items: [
+          {
+            selector: item.selector,
+            tag: item.tag,
+            text: item.text,
+            local_box: item.local_box,
+          },
+        ],
         // 这批几何是哪一屏量出来的：决定 `observed_in`，也决定 `page_box` 能不能算
         archiveKey: selected.manifest.archive_key,
       },
       {
         onSuccess: async (data) => {
-          // 名字要逐条 PATCH：collect 只补事实（selector/tag/text/几何），
-          // 人填的字段按设计**不被采集覆盖**，所以名字必须在写完之后单独改。
-          const bySelector = new Map(named.map((n) => [n.selector, n.name.trim()]));
-          const written = (data.locators ?? []).filter((l) =>
-            bySelector.has(l.selector),
-          );
-          for (const loc of written) {
-            const name = bySelector.get(loc.selector);
-            if (name && name !== loc.name) {
-              await patchLocator.mutateAsync({
-                pageKey,
-                id: loc.id,
-                body: { name },
-              });
-            }
+          const written = (data.locators ?? []).find((l) => l.selector === item.selector);
+          if (written) {
+            await patchLocator.mutateAsync({
+              pageKey,
+              id: written.id,
+              body: { name, ...(v.desc ? { desc: v.desc } : {}), ...(v.note ? { note: v.note } : {}) },
+            });
           }
-          setCollected([]);
-          setCollectNote(
-            `已保存 ${named.length} 条（丢弃未命名 ${collected.length - named.length} 条）`,
-          );
-          window.setTimeout(() => setCollectNote(null), 3500);
+          setStaged((prev) => prev.filter((s) => s.selector !== item.selector));
+          setStagedActive(null);
+          /**
+           * ★ 保存后**清空选中并收起详情列**，不自动选中刚写进去的那条。
+           *
+           * 试过自动选中（"人接着改描述不用再点一遍"），代价是：
+           *   · 画布立刻给那条描框，而"没选中时不该有框"是明确的既有语义；
+           *   · 详情面板是一块 `fixed z-40` 的浮动窗，盖住画布中段 ——
+           *     点完采集再点画布就点不动了（这条弯路走过一次）。
+           * 保存这个动作的语义是"这条入库了"，不是"开始编辑它"。
+           * 想继续改就回列表点那一条，那才是"开始编辑"。
+           */
+          setActiveLocatorId(null);
+          setShowDetail(false);
+          placedDetailRef.current = false;
+          setCollectNote(`已保存「${name}」`);
+          window.setTimeout(() => setCollectNote(null), 3000);
         },
         onError: (e) => {
           setCollectNote(`保存失败：${(e as Error).message}`);
@@ -659,6 +732,17 @@ export function Pages() {
   /** 选中一条定位：详情跟着打开，且只在第一次自动摆位置。 */
   const selectLocator = (l: { id: string }) => {
     setActiveLocatorId(l.id);
+    setStagedActive(null);
+    openDetailOnce();
+  };
+
+  /**
+   * 详情面板的首次定位：只在 `placedDetailRef` 为假时算一次。
+   *
+   * ★ 已保存行与未保存行走同一条路径 —— 详情面板对两者是同一个面板，
+   *   位置逻辑没必要写两遍（写两遍必然有一处漏改）。
+   */
+  function openDetailOnce() {
     if (!placedDetailRef.current) {
       // 右侧已被固定列占掉多少（详情不能被摆到列底下）
       const avoid = locDocked ? LOC_DOCK_W : 0;
@@ -677,6 +761,12 @@ export function Pages() {
       placedDetailRef.current = true;
     }
     setShowDetail(true);
+  }
+
+  /** 丢掉一条未保存行（不落盘，无所谓删除确认）。 */
+  const dropStaged = (selector: string) => {
+    setStaged((prev) => prev.filter((s) => s.selector !== selector));
+    if (stagedActive === selector) setStagedActive(null);
   };
 
   const saveLocator = (v: { name: string; desc: string; note: string; enabled: boolean }) => {
@@ -1603,12 +1693,13 @@ export function Pages() {
                       loading={locatorsQuery.isLoading}
                       collcting={collect.isPending}
                       canCollect
-                      pending={collected}
-                      saving={collect.isPending || patchLocator.isPending}
+                      staged={staged}
+                      stagedActive={stagedActive}
+                      stagesaving={collect.isPending || patchLocator.isPending}
                       onSelect={selectLocator}
                       onCollect={handleCollect}
-                      onPendingName={nameCollected}
-                      onSave={saveCollected}
+                      onSelectStaged={selectStaged}
+                      onDropStaged={(it) => dropStaged(it.selector)}
                       outlineAll={outlineAll}
                       onToggleOutlineAll={toggleOutlineAll}
                       outlineNote={outlineNote}
@@ -1638,12 +1729,13 @@ export function Pages() {
                       loading={locatorsQuery.isLoading}
                       collcting={collect.isPending}
                       canCollect
-                      pending={collected}
-                      saving={collect.isPending || patchLocator.isPending}
+                      staged={staged}
+                      stagedActive={stagedActive}
+                      stagesaving={collect.isPending || patchLocator.isPending}
                       onSelect={selectLocator}
                       onCollect={handleCollect}
-                      onPendingName={nameCollected}
-                      onSave={saveCollected}
+                      onSelectStaged={selectStaged}
+                      onDropStaged={(it) => dropStaged(it.selector)}
                       outlineAll={outlineAll}
                       onToggleOutlineAll={toggleOutlineAll}
                       outlineNote={outlineNote}
@@ -1665,11 +1757,13 @@ export function Pages() {
                   <DockedPanel width={DET_W} side="right" onToggleDock={toggleDetailDock}>
                     <LocatorDetailPanel
                       locator={activeLocator}
+                      staged={stagedItem}
                       region={focused}
-                      saving={patchLocator.isPending}
+                      saving={patchLocator.isPending || collect.isPending}
                       onClose={() => setShowDetail(false)}
                       onSave={saveLocator}
                       onDelete={deleteLocatorById}
+                      onSaveStaged={saveStaged}
                     />
                   </DockedPanel>
                 ) : !cmpKey && focused && showDetail ? (
@@ -1683,11 +1777,13 @@ export function Pages() {
                   >
                     <LocatorDetailPanel
                       locator={activeLocator}
+                      staged={stagedItem}
                       region={focused}
-                      saving={patchLocator.isPending}
+                      saving={patchLocator.isPending || collect.isPending}
                       onClose={() => setShowDetail(false)}
                       onSave={saveLocator}
                       onDelete={deleteLocatorById}
+                      onSaveStaged={saveStaged}
                     />
                   </MovablePanel>
                 ) : null}

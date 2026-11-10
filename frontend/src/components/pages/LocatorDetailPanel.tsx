@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Check, Eye, EyeOff, Loader2, Trash2, X } from "lucide-react";
 
 import type { PageElement, RegionKind, ScopedRegion } from "@/lib/api/types";
+import type { StagedLocator } from "@/components/pages/LocatorListPanel";
 import { GrowTextarea } from "@/components/ui/grow-textarea";
 import { PanelShell } from "@/components/ui/panel";
 import { REGION_COLOR, REGION_LABEL } from "@/lib/regions";
@@ -23,19 +24,33 @@ import { REGION_COLOR, REGION_LABEL } from "@/lib/regions";
  */
 export function LocatorDetailPanel({
   locator,
+  staged,
   region,
   readOnly,
   saving,
   onSave,
   onDelete,
+  onSaveStaged,
   onClose,
 }: {
   locator: PageElement | null;
+  /**
+   * 一条**还没保存**的采集结果（没有 id）。
+   *
+   * ★ 和 `locator` 共用这个面板，不是另开一个：未保存的定位和已保存的
+   *   定位要填的是同样的三个字段（名称/描述/备注）。另写一个面板的结果必然
+   *   是"两处长得像、细节全不一样"，而人分不出"我现在在哪一种里"。
+   *   区别只有两处：没有历史字段，按钮是「保存」而不是「保存/删除」，
+   *   并且保存的是**这一条**。
+   */
+  staged?: StagedLocator | null;
   region?: ScopedRegion | null;
   readOnly?: boolean;
   saving?: boolean;
   onSave: (v: { name: string; desc: string; note: string; enabled: boolean }) => void;
   onDelete?: (id: string) => void;
+  /** 保存未保存行（写库由调用方做）。 */
+  onSaveStaged?: (v: { name: string; desc: string; note: string }) => void;
   /** 关闭这个面板（浮动形态下由容器提供）。 */
   onClose?: () => void;
 }) {
@@ -52,41 +67,21 @@ export function LocatorDetailPanel({
     setEnabled(locator?.enabled ?? true);
   }, [locator?.id, locator?.name, locator?.desc, locator?.note, locator?.enabled]);
 
-  if (!locator) {
-    return (
-      <PanelShell
-        title="详情"
-        actions={
-          onClose ? (
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded px-1 text-xs leading-none text-faint-foreground hover:bg-accent hover:text-foreground"
-              title="关闭这个面板"
-            >
-              <X className="h-3 w-3" />
-            </button>
-          ) : null
-        }
-      >
-        <div className="grid place-items-center px-4 py-8">
-          <p className="max-w-[28ch] text-center text-2xs leading-relaxed text-faint-foreground">
-            在左侧定位列表里选一条，看它的名称、selector 与区域位置
-          </p>
-        </div>
-      </PanelShell>
-    );
-  }
+  // 换到另一条未保存行时也重置（它的 name 从空串开始）
+  useEffect(() => {
+    if (!staged) return;
+    setName(staged.name ?? "");
+    setDesc("");
+    setNote("");
+  }, [staged?.selector, staged?.name]);
 
-  const dirty =
-    name !== locator.name ||
-    desc !== locator.desc ||
-    note !== locator.note ||
-    enabled !== locator.enabled;
-  const color = region
-    ? REGION_COLOR[region.kind as RegionKind] ?? REGION_COLOR.block
-    : REGION_COLOR.block;
-
+  /**
+   * 两种编辑对象共用的字段渲染。
+   *
+   * ★ 必须放在**两个分支之前**：下面的 `field(...)` 调用点在未保存分支里，
+   *   而这个 helper 原先定义在已保存分支之后，于是那三个调用报
+   *   "used before its declaration"。两处各写一份则必然有一处漏改。
+   */
   const field = (
     label: string,
     value: string,
@@ -114,6 +109,117 @@ export function LocatorDetailPanel({
       )}
     </label>
   );
+
+  /** 一条未保存行时：面板编辑它，保存 = 写库（由调用方做）。 */
+  const isStaged = !locator && !!staged;
+  const closeBtn = onClose ? (
+    <button
+      type="button"
+      onClick={onClose}
+      className="rounded px-1 text-xs leading-none text-faint-foreground hover:bg-accent hover:text-foreground"
+      title="关闭这个面板"
+    >
+      <X className="h-3 w-3" />
+    </button>
+  ) : null;
+
+  if (!locator && !staged) {
+    return (
+      <PanelShell title="详情" actions={closeBtn}>
+        <div className="grid place-items-center px-4 py-8">
+          <p className="max-w-[28ch] text-center text-2xs leading-relaxed text-faint-foreground">
+            在左侧定位列表里选一条，看它的名称、selector 与区域位置
+          </p>
+        </div>
+      </PanelShell>
+    );
+  }
+
+  /**
+   * 未保存行：同一个表单、同样的三个字段，只有两处不同 ——
+   * 标题旁标「未保存」，按钮是**这一条的**「保存」而不是「保存/删除」，
+   * 且必须填名字才能存（没名字的采集结果不表达任何判断，存下来就是空条目）。
+   */
+  if (isStaged && staged) {
+    return (
+      <PanelShell
+        title="详情"
+        actions={
+          <span className="flex shrink-0 items-center gap-0.5" onPointerDown={(e) => e.stopPropagation()}>
+            <span
+              data-tv-staged-unsaved="1"
+              className="rounded bg-primary/15 px-1 text-[10px] font-medium text-primary"
+              title="这条还没写进 locators.json：在本面板点「保存」才落盘"
+            >
+              未保存
+            </span>
+            {closeBtn}
+          </span>
+        }
+      >
+        <div className="p-2">
+          <div className="mb-2 flex items-center gap-1.5">
+            <span className="mono shrink-0 rounded-sm bg-accent px-1 text-[10px] font-semibold text-muted-foreground">
+              {staged.tag || "?"}
+            </span>
+            <span className="min-w-0 flex-1 truncate text-2xs text-faint-foreground">
+              {staged.text || "（这个元素没有自己的文本）"}
+            </span>
+          </div>
+
+          {field("名称", name, setName, "必须填名字才能保存", false)}
+          {field("描述", desc, setDesc, "这个元素是干什么的", true)}
+          {field("备注", note, setNote, "边界情况 / 出现条件", true)}
+
+          <div className="mb-2 rounded border border-border bg-background/40 p-1.5">
+            <div className="mb-1 text-2xs text-faint-foreground">定位（selector）</div>
+            <div className="mono break-all text-[10px] leading-relaxed text-foreground/90 select-all">
+              {staged.selector}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              data-tv-staged-save="1"
+              disabled={!name.trim() || saving}
+              onClick={() =>
+                onSaveStaged?.({ name: name.trim(), desc: desc.trim(), note: note.trim() })
+              }
+              className="flex items-center gap-1 rounded bg-primary px-2 py-1 text-2xs text-primary-foreground hover:opacity-90 disabled:opacity-40"
+              title={
+                name.trim()
+                  ? "把这一条写进 locators.json"
+                  : "先填名字 —— 没名字的采集结果存下来只是空条目"
+              }
+            >
+              {saving ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Check className="h-3 w-3" />
+              )}
+              {saving ? "保存中…" : "保存"}
+            </button>
+            <span className="flex-1" />
+            <span className="text-2xs text-faint-foreground">
+              {name.trim() ? "未保存" : "需要填名字"}
+            </span>
+          </div>
+        </div>
+      </PanelShell>
+    );
+  }
+
+  if (!locator) return null;
+
+  const dirty =
+    name !== locator.name ||
+    desc !== locator.desc ||
+    note !== locator.note ||
+    enabled !== locator.enabled;
+  const color = region
+    ? REGION_COLOR[region.kind as RegionKind] ?? REGION_COLOR.block
+    : REGION_COLOR.block;
 
   return (
     <PanelShell
