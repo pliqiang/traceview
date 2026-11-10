@@ -25,3 +25,7 @@ _ext_probe*/
 # 编辑器/系统噪声
 .DS_Store
 Thumbs.db
+
+_m.txt
+_probe_*.png
+scripts/_probe_*.png
