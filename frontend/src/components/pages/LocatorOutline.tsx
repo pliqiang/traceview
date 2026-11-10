@@ -5,7 +5,10 @@ import {
   clearLocatorMarks,
   iframeDocument,
   markLocators,
+  markProbes,
+  probeCandidates,
   type LocatorMarkResult,
+  type ProbeResult,
 } from "@/lib/preview/target-outline";
 
 /**
@@ -30,6 +33,8 @@ export function LocatorOutline({
   showAll,
   staged,
   stagedActive,
+  probe,
+  onProbe,
   onResult,
 }: {
   iframe: React.RefObject<HTMLIFrameElement | null>;
@@ -50,11 +55,36 @@ export function LocatorOutline({
   staged?: { selector: string; local_box: { x: number; y: number; w: number; h: number } }[];
   /** 当前选中的未保存行（按 selector 指认，它还没有 id）。 */
   stagedActive?: string | null;
+  /**
+   * 要在画布上**验一遍**的那批候选定位。
+   *
+   * ★ 和 `staged` 是两件事：`staged` 决定"画哪些框"（身份 selector，用来对上
+   *   列表行），这里决定"这几条候选到底指着谁"（标准 CSS，人点的那一条）。
+   *   两者用不同的选择器求值，是刻意的 —— 身份 selector 在这一屏量出来，
+   *   所以能可靠地定位；候选要能拿去别处用，所以必须是标准 CSS。
+   */
+  probe?: {
+    identity: string;
+    candidates: string[];
+    /**
+     * 重验计数器。递增 = "再验一次"。
+     *
+     * ★ 必须有它：页面 DOM 自己变了（归档页允许脚本运行）时，
+     *   `identity`/`candidates` 都不会变，没有这个值就永远不会重验，
+     *   界面会一直挂着上一次的结论 —— 实测踩到过，那是个会说谎的指标。
+     */
+    nonce?: number;
+  } | null;
+  /** 探针结果回执。`identity` 一起带回来，父窗口据此丢掉过期结果。 */
+  onProbe?: (r: { identity: string; results: ProbeResult[] }) => void;
   onResult?: (r: LocatorMarkResult) => void;
 }) {
   /** 回调放进 ref：`onResult` 每次渲染都是新函数，直接进依赖会无限重跑。 */
   const cbRef = useRef(onResult);
   cbRef.current = onResult;
+  /** 探针回调同上 —— 理由一模一样，写两遍会有一处漏。 */
+  const probeCbRef = useRef(onProbe);
+  probeCbRef.current = onProbe;
 
   const drafts = staged ?? [];
 
@@ -85,7 +115,13 @@ export function LocatorOutline({
     `#${activeId ?? ""}` +
     `|S:` +
     stagedWanted.map((s) => s.selector).join(";") +
-    `#${stagedActive ?? ""}`;
+    `#${stagedActive ?? ""}` +
+    // 探针也要进签名：换了候选、或点了同一候选要求重验，都得重新求值一次，
+    // 否则框会停在上一条的结论上（`nonce` 就是"重验一次"的信号）
+    `|P:` +
+    (probe
+      ? `${probe.identity}<${probe.candidates.join("<")}@${probe.nonce ?? 0}`
+      : "");
 
   /**
    * 擦掉 iframe 里的描框 —— 只在**这个组件真的被卸载**时做。
@@ -154,6 +190,25 @@ export function LocatorOutline({
         activeId ?? (stagedActive ? `staged:${stagedActive}` : null),
       );
       cbRef.current?.(result);
+
+      /*
+        ★ 探针必须在 `markLocators` **之后**画。
+
+          `markLocators` 内部第一步就是 `clearMarks`（把上一轮的框和徽章全清掉）。
+          先画探针、后调 `markLocators`，等于刚画完就被擦 —— 表现为"点了候选
+          什么也没出现"，而且不报错。
+
+        ★ 探针只在有候选时跑，且一次只验**当前这一条**的候选集：
+          列表里 75 条全验是 9.8ms（实测），但那个结论没人看 ——
+          人一次只点一条。按需验，界面才有"这里到底对不对"的答案。
+      */
+      if (probe && probe.candidates.length > 0) {
+        const probeResults = probeCandidates(doc, probe.identity, probe.candidates);
+        markProbes(doc, probe.identity, probeResults);
+        probeCbRef.current?.({ identity: probe.identity, results: probeResults });
+      } else {
+        probeCbRef.current?.({ identity: probe?.identity ?? "", results: [] });
+      }
     };
 
     apply();

@@ -380,17 +380,68 @@ const LOC_CSS =
   "}" +
   '[data-tv-locnum="off"]{' +
   "background:rgba(99,102,241,.45);" +
-  "}";
+  "}" +
+  /*
+    ★ 探针框：三种可见状态各一种颜色，**不是**装饰。
 
-/** 清掉上一次的所有标记（标记可能散落在多个文档里）。 */
+      绿 = 这条候选在这里唯一命中「就是它」；红 = 唯一命中但**是别的元素**；
+      橙 = 命中多个、指不准。三者在界面上必须一眼分得开 —— 它们的处置完全
+      不同（绿可用，红是错的，橙要人自己判断）。
+
+      用 `outline` 而不是 `box-shadow`：与描框同一套机制、同样的跨文档行为，
+      且能盖在靛蓝描框上（`outline` 后面画的在上层）。
+  */
+  '[data-tv-loc-probe="ok"]{' +
+  "outline:2px solid #22c55e !important;" +
+  "outline-offset:-2px !important;" +
+  "}" +
+  '[data-tv-loc-probe="wrong"]{' +
+  "outline:2px solid #ef4444 !important;" +
+  "outline-offset:-2px !important;" +
+  "}" +
+  '[data-tv-loc-probe="ambiguous"]{' +
+  "outline:2px dashed #f59e0b !important;" +
+  "outline-offset:-2px !important;" +
+  "}" +
+  // 探针徽章：和编号徽章同一套视口定位（`placeNumBadge`），靠右上角放
+  '[data-tv-loc-probebadge]{' +
+  "position:fixed;" +
+  "min-width:14px;height:14px;padding:0 3px;box-sizing:border-box;" +
+  "display:flex;align-items:center;justify-content:center;" +
+  "font:600 10px/1 ui-monospace,SFMono-Regular,Menlo,monospace;" +
+  "color:#fff;background:#22c55e;" +
+  "border-radius:2px;" +
+  "box-shadow:0 1px 2px rgba(0,0,0,.35);" +
+  "pointer-events:none;" +
+  "z-index:2147483647;" +
+  "}" +
+  '[data-tv-loc-probebadge="wrong"]{background:#ef4444;}' +
+  '[data-tv-loc-probebadge="ambiguous"]{background:#f59e0b;}';
+
+/**
+ * 清掉上一次的所有标记（标记可能散落在多个文档里）。
+ *
+ * ★ 探针属性也在这里清。它和 `data-tv-loc` 是两套独立的框，但**生命周期一致**：
+ *   换一条定位、关掉描框、退出切块视图，探针框跟着一起消失。
+ *   不一起清的话，红/绿框会留在上一个元素的头上，而列表已经指向新的一条了 ——
+ *   那正是"一个会说谎的框"。
+ */
 function clearMarks(doc: Document): void {
-  for (const attr of ["data-tv-loc", "data-tv-loc-active", "data-tv-loc-off", "data-tv-loc-draft"]) {
+  for (const attr of [
+    "data-tv-loc",
+    "data-tv-loc-active",
+    "data-tv-loc-off",
+    "data-tv-loc-draft",
+    "data-tv-loc-probe",
+  ]) {
     for (const el of Array.from(doc.querySelectorAll(`[${attr}]`))) {
       el.removeAttribute(attr);
     }
   }
-  // 编号徽章是独立节点，直接删掉（它们是注入的，不是页面自己的内容）
-  for (const el of Array.from(doc.querySelectorAll("[data-tv-locnum]"))) {
+  // 编号徽章 / 探针徽章是独立节点，直接删掉（它们是注入的，不是页面自己的内容）
+  for (const el of Array.from(
+    doc.querySelectorAll("[data-tv-locnum], [data-tv-loc-probebadge]"),
+  )) {
     el.remove();
   }
   // 递归进子帧：跨帧标记清了上一帧才干净
@@ -471,6 +522,156 @@ function addNumBadge(el: Element, num: number, state: string): HTMLElement {
  */
 const tracked = new WeakMap<HTMLElement, Element>();
 
+/**
+ * 探针徽章的位置：右上角，和编号徽章（左上角）**分开**。
+ *
+ * 两个徽章压在同一个角上会互相遮住 —— 而它们表达的是两件不同的事
+ * （"这是第几条" vs "这条候选指得对不对"）。挪到右上角，一眼能同时看到。
+ */
+function placeProbeBadge(el: Element, badge: HTMLElement): void {
+  const r = el.getBoundingClientRect();
+  const w = badge.offsetWidth || 14;
+  badge.style.left = `${r.right - w}px`;
+  badge.style.top = `${r.top + 1}px`;
+}
+
+/** 探针结果：候选在这份文档里到底指到了哪儿。 */
+export type ProbeState = "ok" | "wrong" | "ambiguous" | "none";
+
+export interface ProbeResult {
+  /** 被验的那条候选（标准 CSS）。 */
+  locator: string;
+  state: ProbeState;
+  /** 命中了几个元素。`0` 与 `>1` 的处理完全不同，界面要说出来。 */
+  count: number;
+}
+
+/** 探针徽章上的符号：四种状态一眼分得开。 */
+const PROBE_GLYPH: Record<ProbeState, string> = {
+  ok: "✓",
+  wrong: "✗",
+  ambiguous: "≠",
+  none: "–",
+};
+
+/**
+ * 验一遍：这几条候选**是不是都指着同一个元素**。
+ *
+ * ★ 为什么需要它 —— 这是一个会失败的指标，而生成侧那句"已经验过"不会失败。
+ *   `locatorCandidates` 在**采集那一刻**验过 `length === 1 && list[0] === el`，
+ *   随后就被丢掉了。归档页允许脚本运行（`sandbox="allow-same-origin allow-scripts"`），
+ *   DOM 可能在采集之后变过；人点这条候选时，它可能已经不指那个元素了。
+ *   把采集时的结论一直显示着，等于给一个恒为真的勾 —— 那比不显示更糟。
+ *
+ * ★ 求值用**标准 CSS**（`querySelectorAll`）而不是身份 selector 那条 XPath/CSS
+ *   双路径：候选本来就是标准 CSS（`lib/locator.ts` 的产物，要能拿去 Selenium /
+ *   Cypress 用），用同一把尺子验才有意义。
+ *
+ * ★ 目标的解析走 `queryUniqueInDocumentTree`（身份 selector）：它在这一屏量出来，
+ *   所以能可靠地找到"人当时点的是哪个元素"，再用它当基准去比候选。
+ *   基准找不到时**全部报 `none`**，不猜。
+ *
+ * 开销实测（6.8 MB 归档、3 条候选）：0.30 ms。它不是性能问题。
+ */
+export function probeCandidates(
+  doc: Document | null,
+  identitySelector: string | null | undefined,
+  candidates: string[],
+): ProbeResult[] {
+  if (!candidates.length) return [];
+  const miss = (): ProbeResult[] =>
+    candidates.map((locator) => ({ locator, state: "none" as const, count: 0 }));
+
+  if (!doc) return miss();
+  const parsed = parsePlaywrightSelector(identitySelector);
+  if (!parsed) return miss();
+
+  const target = queryUniqueInDocumentTree(doc, parsed);
+  // 身份 selector 自己都不唯一/找不到 → 没有基准可比，全部报 none
+  if (target === "none" || target === "ambiguous") return miss();
+
+  const targetEl = target as Element;
+  const owner = targetEl.ownerDocument;
+
+  const out: ProbeResult[] = [];
+  for (const locator of candidates) {
+    let found: Element[] = [];
+    try {
+      found = Array.from(owner.querySelectorAll(locator));
+    } catch {
+      // 非法 CSS：既不是"找到了"也不是"没有"，但对外只能如实说"指不准"
+      out.push({ locator, state: "none", count: 0 });
+      continue;
+    }
+    if (found.length === 0) {
+      out.push({ locator, state: "none", count: 0 });
+    } else if (found.length > 1) {
+      out.push({ locator, state: "ambiguous", count: found.length });
+    } else {
+      // ★ 只有一个命中时**必须比它是不是同一个元素**。只数个数会把
+      //   "唯一命中了别人"报成 ok —— 那正是最危险的一种错。
+      out.push({ locator, state: found[0] === targetEl ? "ok" : "wrong", count: 1 });
+    }
+  }
+  return out;
+}
+
+/**
+ * 探针状态的好坏排序：`ok` 最好，`none` 最差。
+ *
+ * ★ 同一个元素可能被多条候选同时命中，它们会往**同一个元素**上写属性、
+ *   画徽章。逐条画的结果是两个 `✓` 叠在同一个角上（实测），看起来像
+ *   "这里有两个结论"。所以只画**最好的那一条**的结论 ——
+ *   这正是"有几条能用"的正确表达：至少有一条能用。
+ *   具体每条的状态在详情列里逐条列着，画布上不需要重复。
+ */
+const PROBE_RANK: Record<ProbeState, number> = {
+  ok: 3,
+  ambiguous: 2,
+  wrong: 1,
+  none: 0,
+};
+
+/**
+ * 把探针结果画到画布上。
+ *
+ * ★ `none` **不画框**：找不到元素时没有任何东西可以指，画一个空框或
+ *   随便找个接近的元素框上，都是在编。只报不画。
+ * ★ 与 `markLocators` 分开调用，且必须**在它之后**：`markLocators` 内部会
+ *   `clearMarks`，先画探针会被它一起擦掉。
+ */
+export function markProbes(
+  doc: Document | null,
+  identitySelector: string | null | undefined,
+  results: ProbeResult[],
+): Element | null {
+  if (!doc || !results.length) return null;
+  const parsed = parsePlaywrightSelector(identitySelector);
+  if (!parsed) return null;
+  const hit = queryUniqueInDocumentTree(doc, parsed);
+  if (hit === "none" || hit === "ambiguous") return null;
+  const targetEl = hit as Element;
+  const owner = targetEl.ownerDocument;
+
+  // 取最好的一条：至少有一条能用就是"能用"，这个语义由画布上的一个徽章表达
+  const best = results.reduce<ProbeResult | null>(
+    (acc, r) => (acc === null || PROBE_RANK[r.state] > PROBE_RANK[acc.state] ? r : acc),
+    null,
+  );
+  if (!best || best.state === "none") return null;
+
+  ensureStyle(owner);
+  targetEl.setAttribute("data-tv-loc-probe", best.state);
+  const badge = owner.createElement("span");
+  badge.setAttribute("data-tv-loc-probebadge", best.state);
+  badge.textContent = best.state === "ambiguous" ? `≠${best.count}` : PROBE_GLYPH[best.state];
+  (owner.body ?? owner.documentElement).appendChild(badge);
+  placeProbeBadge(targetEl, badge);
+  tracked.set(badge, targetEl);
+  ensureReposition(owner);
+  return targetEl;
+}
+
 /** 每个文档只挂一份滚动/缩放监听（`markLocators` 会被反复调用，不能每次都加）。 */
 const repositioned = new WeakSet<Document>();
 
@@ -483,7 +684,9 @@ function ensureReposition(doc: Document): void {
   const bump = () => {
     win.cancelAnimationFrame(raf);
     raf = win.requestAnimationFrame(() => {
-      for (const badge of Array.from(doc.querySelectorAll<HTMLElement>("[data-tv-locnum]"))) {
+      for (const badge of Array.from(
+        doc.querySelectorAll<HTMLElement>("[data-tv-locnum], [data-tv-loc-probebadge]"),
+      )) {
         const el = tracked.get(badge);
         // 元素被页面脚本移出文档了：徽章留着就是孤魂，直接删
         if (!el || !el.isConnected) {

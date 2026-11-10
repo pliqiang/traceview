@@ -3,9 +3,43 @@ import { Check, Eye, EyeOff, Loader2, Trash2, X } from "lucide-react";
 
 import type { PageElement, RegionKind, ScopedRegion } from "@/lib/api/types";
 import type { StagedLocator } from "@/components/pages/LocatorListPanel";
+import type { ProbeResult } from "@/lib/preview/target-outline";
 import { GrowTextarea } from "@/components/ui/grow-textarea";
 import { PanelShell } from "@/components/ui/panel";
 import { REGION_COLOR, REGION_LABEL } from "@/lib/regions";
+
+/**
+ * 探针结论 → 界面上的一句话 + 配色。
+ *
+ * ★ 四种状态必须**文字不同**，不能只靠颜色：`ok` 和 `wrong` 都是"唯一命中"，
+ *   差别只在命中的是不是同一个元素 —— 只给绿色和红色两个色块，色弱用户
+ *   和打印出来都分不出这是"能用"还是"指错了"。
+ */
+const PROBE_LABEL: Record<
+  ProbeResult["state"],
+  { text: string; hint: string; cls: string }
+> = {
+  ok: {
+    text: "唯一命中",
+    hint: "在这份快照里，这条定位只命中一个元素，而且就是采集时量的那个",
+    cls: "bg-success/20 text-success",
+  },
+  wrong: {
+    text: "指错了",
+    hint: "这条定位只命中一个元素，但它是**另一个**元素 —— 拿它跑自动化会点到别处",
+    cls: "bg-danger/20 text-danger",
+  },
+  ambiguous: {
+    text: "命中多个",
+    hint: "这条定位在当前页面命中多个元素，指不准是哪一个，不能直接当资产用",
+    cls: "bg-warning/20 text-warning",
+  },
+  none: {
+    text: "找不到",
+    hint: "这条定位在当前页面一个也找不到 —— 页面结构已经变了",
+    cls: "bg-accent text-muted-foreground",
+  },
+};
 
 /**
  * 「定位详情」——可复用的独立模块。
@@ -31,6 +65,9 @@ export function LocatorDetailPanel({
   onSave,
   onDelete,
   onSaveStaged,
+  activeCandidate,
+  onPickCandidate,
+  probeResults,
   onClose,
 }: {
   locator: PageElement | null;
@@ -51,6 +88,22 @@ export function LocatorDetailPanel({
   onDelete?: (id: string) => void;
   /** 保存未保存行（写库由调用方做）。 */
   onSaveStaged?: (v: { name: string; desc: string; note: string }) => void;
+  /**
+   * 选中的候选（空串 = 第一条）。
+   *
+   * ★ 选中会**真的去画布上验一遍**（见 `probeResults`），不只是换个高亮：
+   *   换高亮等于什么都没验，而人点它就是想确认"这条到底指哪儿"。
+   */
+  activeCandidate?: string;
+  onPickCandidate?: (locator: string) => void;
+  /**
+   * 探针结论，按 `locator` 查。`null` = 还没验完（不显示任何结论）。
+   *
+   * ★ 没验完时**必须什么都不显示**，不能先给一个"看起来对"的状态：
+   *   探针是异步的（等 iframe load），先画个绿勾再改成红叉，
+   *   比一直等到有答案更糟。
+   */
+  probeResults?: ProbeResult[] | null;
   /** 关闭这个面板（浮动形态下由容器提供）。 */
   onClose?: () => void;
 }) {
@@ -58,14 +111,6 @@ export function LocatorDetailPanel({
   const [desc, setDesc] = useState("");
   const [note, setNote] = useState("");
   const [enabled, setEnabled] = useState(true);
-  /**
-   * 未保存行里**选中**的那条定位候选。
-   *
-   * ★ 现在只是"选中给人看"，不做保存（保存走哪条以后再说）。
-   *   默认取置信度最高的一条 —— 列表里/画布上默认展示的就是它。
-   */
-  const [picked, setPicked] = useState<string>("");
-
   /** 候选列表；没有候选时退回单条 locator / selector。 */
   const cands = (() => {
     const list = staged?.locator_candidates ?? [];
@@ -73,20 +118,19 @@ export function LocatorDetailPanel({
     const one = staged?.locator || staged?.selector;
     return one ? [{ locator: one, confidence: 50, basis: "class" as const, why: "唯一可用定位" }] : [];
   })();
+
   /**
-   * 换到另一条未保存行时把选择重置成「置信度最高的那条」。
+   * 当前选中的候选。
    *
-   * ★ 依赖里只放 selector，不放进 cands —— `cands` 每次渲染都是新数组，
-   *   进依赖会让"用户点了第 2 条"立刻被重置回第 1 条。
+   * ★ 受控优先：调用方给了 `activeCandidate` 就听它的 —— 它要拿这个值去
+   *   画布上验，并由它统一决定重验时机。没给时退回"置信度第一条"，
+   *   让这个面板单独放进别处也能用（它是可复用模块）。
    */
-  useEffect(() => {
-    if (!staged) return;
-    const first = staged.locator_candidates?.[0]?.locator
-      ?? staged.locator
-      ?? staged.selector;
-    setPicked(first);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [staged?.selector]);
+  const picked = activeCandidate || (cands[0]?.locator ?? "");
+
+  /** 探针结论查找表。`null` = 还没验，界面不显示任何结论。 */
+  const probeOf = (locator: string): ProbeResult | null =>
+    probeResults?.find((r) => r.locator === locator) ?? null;
 
   // 换选中项时重置草稿；同一项被外部更新（比如重新采集）也跟着刷新
   useEffect(() => {
@@ -202,10 +246,13 @@ export function LocatorDetailPanel({
 
           {/*
             ★ 定位候选：同一个元素的几种**互相独立**的表达，按置信度排序。
-              默认选中置信度最高的那条；点别的看它在画布上描哪个元素。
+              默认选中置信度最高的那条。
 
-              这是「资产不至于一变就全废」的落点：不同候选失效条件不同，
-              一条断了还能换另一条。同一个锚点换写法不叫候选（实测零提升）。
+              ★ 点一条会在画布上**真的验一遍**（绿 = 唯一命中就是它，
+                红 = 唯一命中但是别人，橙 = 命中多个，灰 = 找不到）。
+                这不是装饰：候选在采集那一刻算出来，人在之后才点，
+                归档页允许脚本运行，DOM 可能已经变过 —— 所以这个结论**会失败**。
+                一个恒为真的勾比没有更糟。
           */}
           <div className="mb-2">
             <div className="mb-1 flex items-baseline gap-1 text-2xs text-faint-foreground">
@@ -221,14 +268,16 @@ export function LocatorDetailPanel({
             <div className="space-y-1">
               {cands.map((c, i) => {
                 const on = c.locator === picked;
+                const pr = probeOf(c.locator);
                 return (
                   <button
                     key={c.locator}
                     type="button"
                     data-tv-candidate={i}
                     data-tv-candidate-active={on ? "1" : "0"}
-                    onClick={() => setPicked(c.locator)}
-                    title={c.why}
+                    data-tv-candidate-probe={pr?.state ?? ""}
+                    onClick={() => onPickCandidate?.(c.locator)}
+                    title={pr ? PROBE_LABEL[pr.state].hint : c.why}
                     className={
                       "block w-full rounded border px-1.5 py-1 text-left transition-colors " +
                       (on
@@ -258,6 +307,22 @@ export function LocatorDetailPanel({
                       <span className="min-w-0 flex-1 truncate text-[10px] text-faint-foreground">
                         {c.why}
                       </span>
+                      {/*
+                        探针结论：**没有结论时什么都不显示**。
+                        先给一个看起来对的状态、之后再改成错的，比一直等着更糟。
+                      */}
+                      {pr ? (
+                        <span
+                          data-tv-probe={pr.state}
+                          className={
+                            "shrink-0 rounded px-1 text-[10px] font-medium " +
+                            PROBE_LABEL[pr.state].cls
+                          }
+                          title={PROBE_LABEL[pr.state].hint}
+                        >
+                          {PROBE_LABEL[pr.state].text}
+                        </span>
+                      ) : null}
                       {on ? (
                         <Check className="h-2.5 w-2.5 shrink-0 text-primary" />
                       ) : null}
@@ -271,9 +336,28 @@ export function LocatorDetailPanel({
             </div>
 
             {/*
+              ★ 一条都没验出来 / 全部失败时，必须有一句话解释。
+                「候选列表下面空空如也」和「验过了、都没问题」在界面上
+                长得一样，而它们是完全相反的结论。
+            */}
+            {probeResults && probeResults.length > 0
+              && probeResults.every((r) => r.state !== "ok") ? (
+              <p
+                data-tv-probe-allbad="1"
+                className="mt-1 rounded bg-danger/10 px-1.5 py-1 text-[10px] leading-snug text-danger"
+              >
+                这几条候选**没有一条**在当前页面唯一命中这个元素 ——
+                直接拿去做自动化会指错地方。这个元素需要重新采集。
+              </p>
+            ) : null}
+
+            {/*
               ★ 身份 selector 单独一节，不和候选混在一起。
                 它不是"一条更差的候选"，而是**另一种职责**：描框与框↔行对照。
                 混进候选列表会让人以为"选它就能保存"，而它保存出去别人用不了。
+
+                ★ 也说清探针的基准是谁：候选是拿这条找出来的元素去比的。
+                不说的话，人无法判断"绿勾"到底是"和什么比出来的绿勾"。
             */}
             <div className="mt-1.5 rounded border border-dashed border-border px-1.5 py-1">
               <div className="text-[10px] leading-snug text-faint-foreground/80">
@@ -395,7 +479,31 @@ export function LocatorDetailPanel({
         {field("备注", note, setNote, "边界情况 / 出现条件", true)}
 
         <div className="mb-2 rounded border border-border bg-background/40 p-1.5">
-          <div className="mb-1 text-2xs text-faint-foreground">定位（selector）</div>
+          <div className="mb-1 flex items-baseline gap-1 text-2xs text-faint-foreground">
+            <span>定位（selector）</span>
+            <span className="flex-1" />
+            {/*
+              已保存行也验：它们才是**资产**，更需要知道还指不指得准。
+              但 `locators.json` 里没有存候选（只有 selector 一条），
+              所以这里验的就是它自己 —— 样本少一条，结论同样会失败。
+            */}
+            {(() => {
+              const pr = probeOf(locator.selector);
+              if (!pr) return null;
+              return (
+                <span
+                  data-tv-probe={pr.state}
+                  className={
+                    "shrink-0 rounded px-1 text-[10px] font-medium " +
+                    PROBE_LABEL[pr.state].cls
+                  }
+                  title={PROBE_LABEL[pr.state].hint}
+                >
+                  {PROBE_LABEL[pr.state].text}
+                </span>
+              );
+            })()}
+          </div>
           <div className="mono break-all text-[10px] leading-relaxed text-foreground/90 select-all">
             {locator.selector}
           </div>

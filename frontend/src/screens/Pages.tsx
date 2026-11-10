@@ -51,7 +51,7 @@ import type {
 } from "@/lib/api/types";
 import { useFlag } from "@/lib/use-flag";
 import { readNum, writeNum } from "@/lib/memory";
-import type { LocatorMarkResult } from "@/lib/preview/target-outline";
+import type { LocatorMarkResult, ProbeResult } from "@/lib/preview/target-outline";
 import { num } from "@/lib/format";
 import {
   boxOf,
@@ -225,6 +225,32 @@ export function Pages() {
   const [staged, setStaged] = useState<StagedLocator[]>([]);
   /** 当前在详情列里编辑的那条未保存行（按 selector 指认，它还没有 id）。 */
   const [stagedActive, setStagedActive] = useState<string | null>(null);
+  /**
+   * 详情列里**选中**的那条定位候选（标准 CSS）。
+   *
+   * ★ 空串 = 用候选列表里第一条（置信度最高）。
+   *   存"用户选的那一条"而不是存下标：重新采集会换一整批候选，
+   *   下标会静默指向另一条；字符串不匹配就退回第一条，不会指错。
+   */
+  const [activeCandidate, setActiveCandidate] = useState("");
+  /**
+   * 探针回执：当前这条定位的候选在画布上到底指着谁。
+   *
+   * ★ 带上 `identity` 一起存：异步回调可能在**换了对象之后**才回来
+   *   （iframe load 事件、切块），不带身份就无法判断"这是不是我那一条的结果"，
+   *   于是旧结论会挂到新选择上 —— 那正是"会说谎的指标"。
+   */
+  const [probeState, setProbeState] = useState<{
+    identity: string;
+    results: ProbeResult[];
+  } | null>(null);
+  /**
+   * 探针的**重验计数器**。
+   *
+   * ★ 递增它就等于"请重新验一次"。存在的理由见 `pickCandidate`：
+   *   页面 DOM 自己变了的时候，没有任何依赖会变，只能靠人点一下来触发。
+   */
+  const [probeNonce, setProbeNonce] = useState(0);
   /**
    * 单块视图的三列各自是否展开。
    *
@@ -556,6 +582,45 @@ export function Pages() {
   const stagedItem = staged.find((s) => s.selector === stagedActive) ?? null;
 
   /**
+   * 要送去画布验一遍的那批候选：**当前详情列正在看的那一条**的候选。
+   *
+   * ★ 只给一条的候选集，不给全部 75 条。人一次只看一条，
+   *   全验是 9.8ms 买一个没人看的结论。
+   * ★ 已保存行也验（`activeLocator`）：它们才是"资产"，更需要知道还指不指得准。
+   *   但已保存行没存候选（`locators.json` 里只有 selector），所以只能验
+   *   它自己那一条 —— 仍然是"会失败的指标"，只是样本少一条。
+   */
+  const probeInput = useMemo(() => {
+    if (stagedItem) {
+      const cands =
+        stagedItem.locator_candidates?.map((c) => c.locator) ??
+        (stagedItem.locator ? [stagedItem.locator] : []);
+      const uniq = Array.from(new Set(cands.filter(Boolean)));
+      if (!uniq.length) return null;
+      return { identity: stagedItem.selector, candidates: uniq, nonce: probeNonce };
+    }
+    if (activeLocator) {
+      return { identity: activeLocator.selector, candidates: [activeLocator.selector], nonce: probeNonce };
+    }
+    return null;
+  }, [stagedItem, activeLocator, probeNonce]);
+
+  /**
+   * 点一条候选 → 换选中，并**重新验一次**。
+   *
+   * ★ 为什么要 bump 一个 nonce：探针的结论可能因为两个原因过期 ——
+   *   ①换了候选；②**页面 DOM 自己变了**（归档页允许脚本运行）。
+   *   第一种靠 `candidates` 数组变化就能感知，第二种**没有任何依赖会变**，
+   *   于是会一直显示上一次的结论。实测就是这么踩到的：把目标元素的 `href`
+   *   删掉、再点候选，界面照样显示两个「唯一命中」——一个会说谎的指标。
+   *   点一次就重验一次，是这里唯一可靠的时机。
+   */
+  const pickCandidate = useCallback((locator: string) => {
+    setActiveCandidate(locator);
+    setProbeNonce((n) => n + 1);
+  }, []);
+
+  /**
    * 描框：`outlineAll` 控制"这块的全部定位都描"还是"只描选中的那条"。
    * `markResult` 是描框的**回执**：标上几条、哪几条没标上。
    *
@@ -566,6 +631,29 @@ export function Pages() {
    */
   const [outlineAll, , toggleOutlineAll] = useFlag("pages-outline-all", false);
   const [markResult, setMarkResult] = useState<LocatorMarkResult | null>(null);
+
+  /**
+   * 换一条定位时把「选中的候选」清回默认（= 置信度第一条）。
+   *
+   * ★ 依赖用 `stagedActive`/`activeLocatorId` 而不是 `stagedItem`：
+   *   后者每次 `staged` 变化都是新对象，会导致"刚点第 2 条候选就被重置"。
+   */
+  useEffect(() => {
+    setActiveCandidate("");
+  }, [stagedActive, activeLocatorId]);
+
+  /**
+   * 探针回执 → 只保留**当前这条**的结果。
+   *
+   * ★ 判据是 `identity` 相等：异步回调（iframe load、切块重算）可能在换了
+   *   对象之后才回来。不校验就会把上一条的结论显示在这一条上 ——
+   *   而"这条候选指得准"这种结论错了，人会拿它去写自动化脚本。
+   */
+  const probeResults = useMemo(() => {
+    if (!probeInput || !probeState) return null;
+    if (probeState.identity !== probeInput.identity) return null;
+    return probeState.results;
+  }, [probeState, probeInput]);
 
   /**
    * ★ 不要用 effect 去"重置" `markResult`。
@@ -1687,6 +1775,8 @@ export function Pages() {
                           showAll={outlineAll}
                           staged={staged}
                           stagedActive={stagedActive}
+                          probe={probeInput}
+                          onProbe={setProbeState}
                           onResult={setMarkResult}
                         />
                         {/*
@@ -1872,6 +1962,9 @@ export function Pages() {
                       onSave={saveLocator}
                       onDelete={deleteLocatorById}
                       onSaveStaged={saveStaged}
+                      activeCandidate={activeCandidate}
+                      onPickCandidate={pickCandidate}
+                      probeResults={probeResults}
                     />
                   </DockedPanel>
                 ) : !cmpKey && focused && showDetail ? (
@@ -1892,6 +1985,9 @@ export function Pages() {
                       onSave={saveLocator}
                       onDelete={deleteLocatorById}
                       onSaveStaged={saveStaged}
+                      activeCandidate={activeCandidate}
+                      onPickCandidate={pickCandidate}
+                      probeResults={probeResults}
                     />
                   </MovablePanel>
                 ) : null}
