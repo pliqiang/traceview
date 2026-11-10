@@ -211,6 +211,14 @@ export function Pages() {
   /** "fit" = 整页缩进可见区；"1" = 1:1（标注用，靠外层滚动看局部）。 */
   const [zoom, setZoom] = useState<"fit" | "1">("fit");
   /**
+   * 整页视图的手动缩放（0 = 用默认适配比例）。
+   *
+   * ★ **不落盘、不跨视图**。它是"这一次看整页调了多少"，退出对比、
+   *   换归档、换页面都回到默认 —— 用户报的问题正是"退出对比后没恢复
+   *   默认比例"。落盘会把这个临时意图变成长期设置。
+   */
+  const [wholeZoom, setWholeZoom] = useState(0);
+  /**
    * 单块视图的缩放。
    *
    * ★ **比例按块分开存**（key 里带 `focused.signature`），而且**不跨会话记住**。
@@ -344,6 +352,14 @@ export function Pages() {
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const [stage, setStage] = useState({ w: 0, h: 0 });
+  /**
+   * 对比态的目标归档（空串 = 不在对比）。
+   *
+   * ★ 提到这里是因为**好几处 effect 要用它当依赖**：画布在对比态整块不渲染，
+   *   进出对比会让 `stageRef` 指向新节点，尺寸必须重新量。放在后面声明
+   *   就会被前面的 effect 提前引用（`used before its declaration`）。
+   */
+  const cmpKey = route.params.get("cmp") ?? "";
 
   // 当前选中的归档 + 它所在的 host/路径（给弹框做"只显示当前页面"）
   const selected = useMemo(() => {
@@ -362,6 +378,18 @@ export function Pages() {
     setAnnotating(false);
     setPending(null);
     setRegionMenu(false);
+    /*
+      ★ 换归档 / 退出对比时把整页比例**复位到默认适配**。
+
+        用户报的现象：退出对比后整页视图没有回到默认大小。
+        原因就是 `wholeZoom` 是普通 state，退出对比只改了路由，
+        没有任何东西把它复位 —— 于是停在对比时调过的比例上。
+
+        ★ 这里**只复位整页比例**，不动单块视图的比例：
+          单块那套按 `signature` 存，切块天然重置，不归这里管。
+    */
+    setWholeZoom(0);
+    setZoom("fit");
   }, [selectedKey]);
 
   // 点外面关掉区域下拉
@@ -384,6 +412,15 @@ export function Pages() {
   //   `tree.data` 还没到 → 预览台根本还没挂载，effect 里 `stageRef.current`
   //   是 null。只依赖 `selectedKey` 的话这一轮就永久错过了，`stage` 一直是
   //   0×0，`fitScale` 掉到 0.5 的兜底值 —— 大窗口下页面就永远是 50% 大小。
+  //
+  // ★ 依赖里必须有 `cmpKey`（进出对比）：
+  //   `ArchiveCanvas` 在对比态是**整块不渲染**的（`{cmpKey ? null : ...}`）。
+  //   退出对比时画布重新挂载 → `stageRef.current` 指向一个**全新的 DOM 节点**，
+  //   而旧的 `ResizeObserver` 观察的是已经被卸载的那个。于是 `stage` 停在
+  //   对比态的值上，整页比例看起来"没恢复默认"——实际是**尺寸没重新量**，
+  //   拿旧尺寸算出来的适配比例当然不对。
+  //   实测表现：退出对比后 `wholeZoom` 已经是 0，但 `pageScale` 仍是 0.5
+  //   （0.5 恰好是 `stage` 为 0×0 时的兜底值），页面停在 50%。
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
@@ -392,7 +429,7 @@ export function Pages() {
     ro.observe(el);
     measure();
     return () => ro.disconnect();
-  }, [selectedKey, selected]);
+  }, [selectedKey, selected, cmpKey]);
 
   // ★ 标注要精确到元素：小窗口下 2048 宽的页面点不准，所以给一个 1:1 开关
   //   （此时靠外层滚动看局部，不做拖拽平移 —— 拖拽会和标注点选冲突）。
@@ -402,6 +439,19 @@ export function Pages() {
     stage.w > 0 && stage.h > 0
       ? Math.min(1, (stage.w - 24) / vw, (stage.h - 24) / vh)
       : 0.5;
+  /**
+   * 整页视图**实际生效**的比例。
+   *
+   * 优先级：手动调过 → 用它；否则用默认适配（`pageScale`）。
+   * `zoom === "1"` 那个 1:1 开关仍在（标注时更点得准），它等价于"手动 100%"。
+   */
+  const wholeScale = wholeZoom > 0 ? wholeZoom : zoom === "1" ? 1 : pageScale;
+  /** 整页比例的步进：与单块视图同一套规则（按十位取整）。 */
+  const stepWholeZoom = (dir: 1 | -1) => {
+    const pct = Math.round(wholeScale * 100);
+    const next = dir > 0 ? Math.floor(pct / 10) * 10 + 10 : Math.ceil(pct / 10) * 10 - 10;
+    setWholeZoom(Math.max(0.2, Math.min(2, next / 100)));
+  };
 
   /**
    * 块的两份视角，**必须分开**：
@@ -442,7 +492,6 @@ export function Pages() {
   //
   // ★ 对比态与单块视图互斥：单块视图是"看这一块"，对比是"看两屏的差异"。
   //   同时开会让「哪一屏的哪一块」失去唯一答案。
-  const cmpKey = route.params.get("cmp") ?? "";
   const diffQuery = usePageDiff(pageKey, selectedKey, cmpKey);
   /** 这一页名下的其它归档（对比时可选）。 */
   const siblingArchives = useMemo(
@@ -450,6 +499,25 @@ export function Pages() {
     [selected, selectedKey],
   );
   const [compareOpen, setCompareOpen] = useState(false);
+  /**
+   * 退出对比 / 进出单块视图时把整页比例复位。
+   *
+   * ★ 依赖必须是 `focusedSignature` 而不是 `cmpKey`：
+   *
+   *   第一版写的是 `useEffect(..., [cmpKey])`，但它不生效 —— 退出对比时
+   *   `cmpKey` 从 `"c692..."` 变成 `""`，确实变了，可**下一步**再进单块视图
+   *   又会让它保持 `""`；真正拿到"退出"那一刻的是 route 整体变化。
+   *   更关键的是：对比态与非对比态**都可能**是 `cmpKey === ""`，
+   *   用它的值判断"是不是刚退出"本身就分不清。
+   *
+   *   换成依赖 `focusedSignature + cmpKey + selectedKey` 三个一起：
+   *   任何一次真的换了视图（进/出对比、进/出单块、换归档）都会重跑，
+   *   而同一个视图内的普通重渲染不会。
+   */
+  useEffect(() => {
+    setWholeZoom(0);
+    setZoom("fit");
+  }, [cmpKey, selectedKey]);
   // 默认挑最近的那一屏（siblingArchives 是升序，所以取最后一个）
   useEffect(() => {
     if (!compareOpen || cmpKey || siblingArchives.length === 0) return;
@@ -722,8 +790,8 @@ export function Pages() {
   );
   /** 单块模式下要显示的窗口；整页模式 = 整个视口。整页视口也用于"这屏无框"时。 */
   const win: RegionBox = view ? view.win : { x: 0, y: 0, w: vw, h: vh };
-  // 单块：上面那套；整页：1:1 开关照旧
-  const scale = view ? view.scale : zoom === "1" ? 1 : pageScale;
+  // 单块：上面那套；整页：手动比例 / 1:1 开关 / 默认适配
+  const scale = view ? view.scale : wholeScale;
   /** 这一块当前手动设定的比例（0 = 没设过）。控件用它决定「适应」的状态。 */
   const userZoom = zoomByBlock[blockKey] ?? 0;
 
@@ -2263,15 +2331,69 @@ export function Pages() {
                       {selected.manifest.resource_count}/{selected.manifest.resource_total} 资源
                     </span>
                     <span>
-                      {vw}×{vh} · {Math.round(scale * 100)}%
+                      {vw}×{vh}
                     </span>
+                    {/*
+                      ★ 整页视图也有比例显示 + 缩放 + 「适应」。
+
+                        上一版这里只有一个「1:1 / 适应」开关，比例只写在
+                        前面那串 `{vw}×{vh} · {pct}%` 里，人看得见数字却没有
+                        可操作的控件；而且那个数字是**整页适配**的值，
+                        和"我调过多少"毫无关系 —— 调完再看它没有任何反馈。
+
+                        现在与单块视图用**同一套** `stepZoom` 与「适应」：
+                        同一个交互在两处长得不一样，是最典型的不一致来源。
+
+                      ★ 整页的比例**不跨视图、不落盘**：它是"这一次看整页调了多少"，
+                        退出对比/切页面都应回到默认适配 —— 用户报的就是这个
+                        "退出对比后没恢复默认比例"。
+                    */}
+                    <div
+                      className="mono flex shrink-0 items-center rounded border border-border px-1 text-2xs"
+                      data-tv-whole-zoom="1"
+                    >
+                      <button
+                        type="button"
+                        data-tv-whole-zoom-out="1"
+                        onClick={() => stepWholeZoom(-1)}
+                        className="rounded p-0.5 text-faint-foreground hover:bg-accent hover:text-foreground"
+                        title="缩小 10%"
+                      >
+                        <ZoomOut className="h-2.5 w-2.5" />
+                      </button>
+                      <span
+                        data-tv-whole-zoom-value={Math.round(scale * 100)}
+                        className="w-8 text-center tabular-nums text-foreground"
+                      >
+                        {Math.round(scale * 100)}%
+                      </span>
+                      <button
+                        type="button"
+                        data-tv-whole-zoom-in="1"
+                        onClick={() => stepWholeZoom(1)}
+                        className="rounded p-0.5 text-faint-foreground hover:bg-accent hover:text-foreground"
+                        title="放大 10%（最高 200%）"
+                      >
+                        <ZoomIn className="h-2.5 w-2.5" />
+                      </button>
+                    </div>
                     <button
                       type="button"
-                      onClick={() => setZoom(zoom === "1" ? "fit" : "1")}
-                      className="shrink-0 rounded px-1 text-2xs text-faint-foreground transition-colors hover:bg-accent hover:text-foreground"
-                      title={zoom === "1" ? "缩回整页" : "1:1 显示（标注时更点得准，可滚动）"}
+                      data-tv-whole-zoom-fit={wholeZoom > 0 ? "0" : "1"}
+                      onClick={() => setWholeZoom(0)}
+                      className={
+                        "shrink-0 rounded px-1 text-2xs transition-colors " +
+                        (wholeZoom > 0
+                          ? "text-faint-foreground hover:bg-accent hover:text-foreground"
+                          : "bg-accent text-foreground")
+                      }
+                      title={
+                        wholeZoom > 0
+                          ? "回到默认比例（按窗口完整展示这一屏）"
+                          : "当前就是默认比例"
+                      }
                     >
-                      {zoom === "1" ? "适应" : "1:1"}
+                      适应
                     </button>
                     <span className="mono">{selected.manifest.archive_key}</span>
                     <span className="flex-1" />

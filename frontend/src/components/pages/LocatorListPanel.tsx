@@ -328,7 +328,17 @@ export function LocatorListPanel({
   return (
     <PanelShell
       title={title}
-      count={locators.length}
+      /*
+        ★ 计数必须**含未保存行**。
+
+          上一版是 `count={locators.length}`，只数已保存的。实测后果：
+          在一个没有已保存定位的块上点「采集」，标题显示「定位 0」，
+          而下面明明列着 7 条「新」行 —— 那个 0 是**看得见的谎**，
+          用户的第一反应是"采集坏了 / 是不是有一批异常数据"。
+
+          列表里显示什么，标题就该数什么。未保存行也是这一列的行。
+      */
+      count={locators.length + (staged?.length ?? 0)}
       actions={
         <span className="flex shrink-0 items-center gap-0.5" onPointerDown={(e) => e.stopPropagation()}>
           {onToggleOutlineAll ? (
