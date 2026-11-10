@@ -48,6 +48,7 @@ from starlette.status import HTTP_304_NOT_MODIFIED
 
 from traceview.api import (
     services_diff,
+    services_liveness,
     services_locators,
     services_materialize,
     services_pages,
@@ -474,6 +475,53 @@ def get_page_elements(page_key: str):
     """
     _page(page_key)
     return services_locators.read_locators(page_key)
+
+
+@router.get("/pages/{page_key}/liveness")
+def get_page_liveness(page_key: str, archive_key: str = ""):
+    """这一页的已保存定位在**某份快照**上还指得准吗。
+
+    ``archive_key`` 不给就用这一页最新的归档。这是 ③（修复）的**检测**一步：
+    只说"哪几条坏了、坏在哪"，**不自动改**任何东西。
+
+    ★ 为什么不做成自动修复：实测（75 条标注 / 426 候选池）位置类相似度
+      在页面位移 400px 后只剩 40/75 能配对，而 class 权重几乎无区分力
+      （69/75 个目标的 class 集合完全相同）。一个会说谎的自动修复
+      比不修更糟 —— 它会静默把资产指向错元素，还回报"已修复"。
+    """
+    _page(page_key)
+    data = services_locators.read_locators(page_key)
+    locators = data.get("locators") or []
+    if not locators:
+        return {
+            "archive_key": archive_key,
+            "total": 0,
+            "counts": {},
+            "broken": [],
+            "undetermined": [],
+            "ok": [],
+        }
+
+    target = archive_key.strip()
+    if not target:
+        # 没指定就挑这一页最新的归档：检测要跑在"现在长什么样"的那一屏上
+        target = _latest_archive_for_page(page_key)
+    _safe(target, "归档") if target else None
+    if not target:
+        raise NotFound("这一页还没有任何归档，无法检测")
+
+    return services_liveness.check_page(locators, target)
+
+
+def _latest_archive_for_page(page_key: str) -> str:
+    """这一页最新的归档 key（按 manifest 的 created_at）。没有就返回空串。"""
+    try:
+        for archive in services_materialize.list_archives():
+            if archive.get("page_key") == page_key:
+                return str(archive.get("archive_key") or "")
+    except Exception:  # noqa: BLE001
+        return ""
+    return ""
 
 
 @router.patch("/pages/{page_key}/elements/{locator_id}")

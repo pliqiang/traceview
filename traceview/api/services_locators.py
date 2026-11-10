@@ -165,6 +165,44 @@ def _short(selector: str) -> str:
     return hashlib.sha1(selector.encode("utf-8")).hexdigest()[:6]
 
 
+def _fingerprint_cache():
+    """一次采集共用一份 DOM 树。延迟导入：指纹是增值能力，
+    它自身导入失败不该让整个标注模块不可用。"""
+    try:
+        from traceview.api import services_fingerprint
+
+        return services_fingerprint.TreeCache()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _compute_fingerprint(cache, archive_key: str, selector: str) -> dict | None:
+    """算一条指纹。任何失败都返回 ``None``（= 不写），不抛。
+
+    ★ 指纹拿不到的后果是"这条定位少了自证能力"，而不是"这次采集失败"。
+      把增值信息做成硬依赖，会让一个归档目录读不出来就导致整个采集 500。
+    """
+    if cache is None or not archive_key:
+        return None
+    try:
+        from traceview.api import services_fingerprint
+
+        return services_fingerprint.build(archive_key, selector, cache=cache)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _fingerprint_weaker(prev: dict | None, new: dict | None) -> bool:
+    try:
+        from traceview.view import fingerprint as fp
+
+        return fp.is_weaker(prev, new)
+    except Exception:  # noqa: BLE001
+        # 判不了就当作"不更弱"：宁可让新指纹进来（它有观测时间戳），
+        # 也不要因为一个判断函数出错就永久冻结指纹。
+        return False
+
+
 def _region_of(page_key: str, region_id: str) -> dict:
     regions = services_regions.read_regions(page_key)
     hit = next((r for r in regions.get("regions", []) if r.get("id") == region_id), None)
@@ -206,8 +244,21 @@ def collect(
     before = len(by_sel)
     added = 0
 
+    # 指纹：服务端按 selector 在**这份快照的 DOM** 上算（见 services_fingerprint）。
+    # ★ 一次采集共用一个 TreeCache：75 条各建一遍树要 5 秒，共用一份只要 0.1 秒。
+    # ★ 算不出来（归档没 DOM / selector 求不了）就**不写**指纹字段，
+    #   而不是写一个空指纹 —— 空指纹会在比对时报"所有字段都变了"，
+    #   那是在把"没测到"说成"变了"。
+    fp_cache = _fingerprint_cache()
+    now_iso = _now()
+
     for item in items:
         hit = by_sel.get(item["selector"])
+        fp = (
+            _compute_fingerprint(fp_cache, observed_in, item["selector"])
+            if observed_in
+            else None
+        )
         if hit is None:
             if len(by_sel) >= MAX_LOCATORS:
                 raise _bad(f"标注过多（{MAX_LOCATORS}），先删掉一些再采集")
@@ -228,6 +279,7 @@ def collect(
                 "actor": actor if actor in ACTORS else "human",
                 "created_at": _now(),
                 "updated_at": _now(),
+                **({"fingerprint": fp} if fp else {}),
             }
             added += 1
             continue
@@ -241,6 +293,13 @@ def collect(
         hit["page_box"] = _to_page_box(hit["local_box"], region_box)
         if observed_in:
             hit["observed_in"] = observed_in
+        # 指纹：只有**不更弱**时才覆盖。
+        # ★ 采到一半异步没渲染完（文本空、class 少）时算出的指纹信息更少，
+        #   拿它覆盖等于主动丢信息；保留旧的让它显式"对不上"，人还能看见
+        #   原来的判断依据。（判定见 view/fingerprint.is_weaker）
+        if fp and not _fingerprint_weaker(hit.get("fingerprint"), fp):
+            hit["fingerprint"] = fp
+            hit.setdefault("fingerprint_at", {})[observed_in or "-"] = now_iso
         hit["updated_at"] = _now()
 
     data = {

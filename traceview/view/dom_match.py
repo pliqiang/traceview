@@ -302,6 +302,60 @@ def _eval_chain(steps: list[tuple[str | None, _Step]], nodes: list[DomNode]) -> 
 # ---------------------------------------------------------------------------
 
 
+def match_dom_css_all(
+    selector: str, html: object, *, nodes: list[DomNode] | None = None
+) -> list[DomNode] | None:
+    """在真实 DOM 树上求值，返回**全部**命中节点（文档序，已去重）。
+
+    返回 ``None`` 表示"这个 selector 本模块求不了"（含 Playwright 专有语法），
+    与"求了但一个没命中"（返回 ``[]``）是**两件事** —— 前者要说"不支持"，
+    后者要说"没有"。混成同一个返回值会让调用方把"不支持"报成"元素消失了"。
+
+    ★ ``nodes`` 可以传进**已建好的节点表**。不传就现建（``build_nodes``）。
+      建树是这里唯一的重量级开销：实测 2529 节点约 70 ms，而单次求值不到
+      1 ms。批量场景（一次请求 75 条）不传的话会把 70 ms 乘 75 遍。
+
+    ★ 与 :func:`match_dom_css` 的分工：那个接口按契约只给"第一个"，
+      是给 ``view/target`` 的兜底用的；指纹要的是**唯一性判定**，
+      必须能看见"命中几个"，所以单独一个入口，不改变既有语义。
+    """
+    if not isinstance(html, list) or not html:
+        return None
+
+    chain = [p.strip() for p in selector.split(">>") if p.strip()]
+    if chain and _NTH_SUFFIX.match(chain[-1]):
+        # ``nth=N`` 是 Playwright 语法，本模块不支持；由调用方处理
+        return None
+    if not chain:
+        return None
+    css = chain[-1]
+    if _TEXT_SYNTAX.search(css):
+        return None
+
+    if nodes is None:
+        nodes = build_nodes(html)
+    out: list[DomNode] = []
+    seen: set[int] = set()
+    for part in split_selector_group(css):
+        parsed: list[tuple[str | None, _Step]] = []
+        ok = True
+        for comb, step_str in _split_chain(part):
+            s = _parse_step(step_str)
+            if s is None:
+                ok = False
+                break
+            parsed.append((comb, s))
+        if not ok or not parsed:
+            continue
+        for h in _eval_chain(parsed, nodes):
+            if h.i not in seen:
+                seen.add(h.i)
+                out.append(h)
+    # 选择器组的不同分支可能命中同一节点 → 按文档序去重后返回
+    out.sort(key=lambda n: n.i)
+    return out
+
+
 def match_dom_css(selector: str, html: object) -> DomNode | None:
     """在真实 DOM 树上求值 CSS 选择器，返回首个命中的节点。
 
@@ -355,4 +409,10 @@ def match_dom_css(selector: str, html: object) -> DomNode | None:
     return None
 
 
-__all__ = ["DomNode", "build_nodes", "match_dom_css", "split_selector_group"]
+__all__ = [
+    "DomNode",
+    "build_nodes",
+    "match_dom_css",
+    "match_dom_css_all",
+    "split_selector_group",
+]
