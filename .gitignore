@@ -14,6 +14,10 @@ frontend/_*.log
 # 测试缓存
 .pytest_cache/
 
+# E2E 的调试截图（`scripts/e2e_outline.py` 每次运行都覆盖同一个路径）。
+# 是产物不是源码：内容取决于当时跑的哪一屏，提交进来既无意义也会一直变。
+outline_check.png
+
 # 扩展端到端验收用的 Chrome 持久化 profile（体积大、可重建）
 _ext_profile/
 _ext_probe*/
