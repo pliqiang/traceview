@@ -209,6 +209,31 @@ try:
             page.locator("[data-tv-staged-unsaved]").count() == 1,
             f"{page.locator('[data-tv-staged-unsaved]').count()} 个",
         )
+        # ★ 详情列必须给出**可读的标准 CSS 定位**（能拿去 Selenium/Cypress 用），
+        #   而不只是内部的身份选择器。这是「定位能当资产」的前提。
+        #   取文字要限定在**含保存按钮的那个面板**里：页面上同时有定位列表面板，
+        #   拿 `.first` 会取到列表而不是详情（实测取到了"定位 0 描框 采集"）。
+        detail_panel = save_btn.first.locator("xpath=ancestor::*[@data-tv-float or @data-tv-docked]")
+        body_text = detail_panel.inner_text()
+        check(
+            "详情列显示可读定位（标准 CSS）",
+            "标准 CSS" in body_text,
+            body_text[:80].replace("\n", " "),
+        )
+        # 「靠位置」标记只在定位确实含位置序号时出现 —— 两个方向都要对
+        has_pos_badge = page.locator("[data-tv-locator-positional]").count() > 0
+        shown = page.evaluate(
+            """() => {
+                const el = document.querySelector('[data-tv-locator-positional]');
+                if (!el) return null;
+                const m = el.textContent;
+                return m ? m.trim() : '';
+            }""")
+        check(
+            "「靠位置」标记文案明确",
+            (not has_pos_badge) or (shown == "靠位置"),
+            f"badge={has_pos_badge} text={shown!r}",
+        )
 
         # 没填名字时保存按钮是禁用的 —— 空名字不落盘这条规则没变
         check("没填名字时保存按钮禁用", save_btn.first.is_disabled(), "")

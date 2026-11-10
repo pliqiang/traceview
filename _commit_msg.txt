@@ -1,0 +1,38 @@
+接入 css-selector-generator：可读、可移植的标准 CSS 定位
+
+调研结论（docs/locator-strategy-review.md §6①）第一步：生成侧换成成熟库，
+不自己写。本仓库实测过两版自研（四条规则 XPath 原型、ROBULA+ 思路逐级特化），
+指标与这个库相当，但那是"我写的、我来测"——这个是成熟库、有测试维护。
+
+新增 lib/locator.ts：
+- locatorFor：css-selector-generator + 黑名单（状态词/hash/框架类名/长数字）。
+  产物是标准 CSS，Selenium / Cypress / querySelectorAll 都能用；
+  不用 Playwright 私有语法（internal:text= 出不了我们这套体系）。
+- safeLocator：失败时退回 tag 单段，明确可辨认，不悄悄给一个看着正常的路径。
+- isPositional：标记"只能靠位置序号"的定位，界面上要说出来。
+- classIsNotDistinctive：class 对区分该元素没帮助（实测 69/75 属此类）。
+
+关键设计：selector 与 locator 两个字段分开
+
+  selector 是身份，进 signature，用于跨快照配对 —— 保持旧算法不动。
+  locator 是给人看、拿去别处用的标准 CSS —— 新生成器负责。
+
+  合并成一个字段会让换算法时已存的 5 块 / 75 条签名全部失配。
+  验证：旧 stableSelector 重算 75/75 与已存一致，一个字节都没变。
+
+界面：未保存行的详情列显示"定位（标准 CSS，可拿去别处用）" + 身份选择器，
+靠位置序号的标「靠位置」。不说的话，人会把"第 3 个 div"当稳定定位存进资产库。
+
+真实数据实测（4c9bc87e153fee76，6.8MB DOM，75 条）：
+  含位置序号       70/75 → 32/75
+  平均长度         76 → 28 字符
+  当前页唯一命中   75/75（不退）
+  耗时             235ms 全量（3.1ms/条）
+  class 无区分度   69/75
+
+不指望它提升跨快照稳定性：实测 29/41，与旧路径持平。瓶颈在页面结构本身
+（.file-size 这类 class 在新版页面里整个消失），那属于修复侧，见文档 §6③。
+
+验证：pytest 435；tsc 0；build OK；E2E 175/175（8 脚本）连跑两轮，
+页面数据未变（p56cb… 5/75，p5756… 0/0）。
+反向验证：把"标准 CSS"文案改回"selector"，e2e_collect 立刻 1 条红。

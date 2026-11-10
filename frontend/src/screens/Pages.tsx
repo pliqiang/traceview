@@ -628,6 +628,9 @@ export function Pages() {
       alreadyStaged.add(it.selector);
       fresh.push({
         selector: it.selector,
+        // 可读定位（标准 CSS）与身份选择器分开存，见 lib/locator.ts 的说明
+        locator: it.locator,
+        locator_positional: it.locator_positional,
         tag: it.tag,
         text: it.text,
         local_box: it.local_box,

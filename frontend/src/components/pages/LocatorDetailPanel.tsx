@@ -172,10 +172,36 @@ export function LocatorDetailPanel({
           {field("备注", note, setNote, "边界情况 / 出现条件", true)}
 
           <div className="mb-2 rounded border border-border bg-background/40 p-1.5">
-            <div className="mb-1 text-2xs text-faint-foreground">定位（selector）</div>
-            <div className="mono break-all text-[10px] leading-relaxed text-foreground/90 select-all">
-              {staged.selector}
+            <div className="mb-1 flex items-baseline gap-1 text-2xs text-faint-foreground">
+              <span>定位（标准 CSS，可拿去别处用）</span>
+              {staged.locator_positional ? (
+                <span
+                  data-tv-locator-positional="1"
+                  className="rounded bg-warning/15 px-1 text-[10px] text-warning"
+                  title="这条只能靠位置序号定位：页面结构一变就失效。不建议作为长期资产。"
+                >
+                  靠位置
+                </span>
+              ) : null}
             </div>
+            <div className="mono break-all text-[10px] leading-relaxed text-foreground/90 select-all">
+              {staged.locator || staged.selector}
+            </div>
+            {/*
+              ★ 两个都显示，不是重复：
+                 `locator` 是给人看、能移植到 Selenium/Cypress 的标准 CSS；
+                 `selector` 是**身份**，进 signature、用于跨快照配对。
+                 两者算法不同，值也不同（实测 75/75 条都不一样）。
+                 只显示一个会让人以为另一个不存在，改 signature 时就会踩坑。
+            */}
+            {staged.locator && staged.locator !== staged.selector ? (
+              <div
+                className="mono mt-1 break-all text-[10px] leading-relaxed text-faint-foreground select-all"
+                title="身份选择器：用于跨快照配对同一块。不是给人改的，改名/改类型它不变。"
+              >
+                身份 {staged.selector}
+              </div>
+            ) : null}
           </div>
 
           <div className="flex items-center gap-1">

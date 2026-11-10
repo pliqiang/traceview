@@ -7,6 +7,16 @@ import { PanelShell, panelRowClass } from "@/components/ui/panel";
 /** 还没保存的定位（只在内存里，没有 id）。点它进详情列填名字，保存才落盘。 */
 export interface StagedLocator {
   selector: string;
+  /**
+   * 可读、可移植的标准 CSS 定位（`lib/locator.ts` 生成）。
+   *
+   * ★ 和 `selector` 分开：`selector` 是身份（进 signature，跨快照配对），
+   *   `locator` 是给人看、能复制到 Selenium/Cypress 用的那份。
+   *   两者由不同算法生成，值不同；只留一个会让人不知道另一个存在。
+   */
+  locator?: string;
+  /** `locator` 是否只能靠位置序号 —— 是的话界面标「靠位置」。 */
+  locator_positional?: boolean;
   tag: string;
   text: string;
   /**

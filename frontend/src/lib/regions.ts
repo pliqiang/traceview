@@ -1,4 +1,5 @@
 import type { RegionBox, RegionKind } from "@/lib/api/types";
+import { isPositional, safeLocator } from "@/lib/locator";
 
 /**
  * 区域的 DOM 侧工具。
@@ -383,7 +384,21 @@ export function fitScale(avail: { w: number; h: number }, box: RegionBox, pad = 
 
 /** 采集出来的一条候选元素（还没交给后端）。 */
 export interface CollectCandidate {
+  /**
+   * 身份选择器。进 `signature`，用于跨快照配对。
+   *
+   * ★ 保持旧算法（`stableSelector`）。换掉它会让已存块/标注的签名全部失配，
+   *   而签名是"同一块"的唯一凭据。新算法输出在 `locator`。
+   */
   selector: string;
+  /**
+   * 可读、可移植的标准 CSS 定位（给人看、拿去别处用的那一份）。
+   *
+   * 由 `css-selector-generator` 生成，见 `lib/locator.ts`。
+   */
+  locator: string;
+  /** `locator` 是否只能靠位置序号 —— 是的话界面上要标"不可靠"。 */
+  locator_positional: boolean;
   tag: string;
   text: string;
   local_box: { x: number; y: number; w: number; h: number };
@@ -445,6 +460,13 @@ export function elementsInRegion(doc: Document, box: RegionBox, limit = 128): Co
 
     out.push({
       selector: sel,
+      // ★ 另存一份"可读定位"：`selector` 是**身份**（进签名，跨快照配对用），
+      //   不能动；`locator` 是**给人看的、能拿去别处用的**标准 CSS。
+      //   两者分开是因为换生成算法会改变 selector 字符串，
+      //   而已存的 5 块 / 75 条的签名全都基于旧算法 —— 直接换会让它们全部失配。
+      //   详见 docs/locator-strategy-review.md §7 ①。
+      locator: safeLocator(el),
+      locator_positional: isPositional(safeLocator(el)),
       tag,
       text: text.slice(0, 120),
       local_box: {
