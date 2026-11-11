@@ -345,6 +345,18 @@ def update_locator(page_key: str, locator_id: str, payload: dict, *, actor: str 
         if not isinstance(enabled, bool):
             raise _bad("enabled 必须是布尔值")
         hit["enabled"] = enabled
+    if "template" in payload:
+        # ★ 模板是**人确认的资产**，和 name/desc/note 同一类字段：
+        #   只有 PATCH 能改，采集（collect）不许碰。传 null = 清除。
+        # ★ 校验已在 routes_pages.TemplateBody 做完（占位符唯一、枚举、长度），
+        #   这里只做形状兜底：读旧文件时可能遇到手工写坏的数据。
+        tpl = payload.get("template")
+        if tpl is None:
+            hit.pop("template", None)
+        elif isinstance(tpl, dict):
+            hit["template"] = tpl
+        else:
+            raise _bad("template 必须是对象或 null")
     hit["updated_at"] = _now()
     hit["actor"] = actor if actor in ACTORS else "human"
 

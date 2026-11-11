@@ -55,6 +55,7 @@ import { readNum, writeNum } from "@/lib/memory";
 import type { LocatorMarkResult, ProbeResult } from "@/lib/preview/target-outline";
 import { iframeDocument, parsePlaywrightSelector, queryInDocumentTree } from "@/lib/preview/target-outline";
 import { locatorCandidates, type LocatorCandidate } from "@/lib/locator";
+import { suggestTemplate, type TemplateSuggestion } from "@/lib/template-locator";
 import { num } from "@/lib/format";
 import {
   boxOf,
@@ -274,6 +275,20 @@ export function Pages() {
   const [probeState, setProbeState] = useState<{
     identity: string;
     results: ProbeResult[];
+  } | null>(null);
+  /**
+   * 模板集合探针的回执（画家族框用）。
+   *
+   * ★ 故意**独立**于 `probeState`：那个按 `locator` 字符串索引、形状是
+   *   `ProbeResult[]`；这里是 N 个 DOM 节点 + 一条集合结论。混进同一个 state
+   *   会让旧结论渲染到新选择上 —— 正是「会说谎的指标」那种错。
+   * ★ `key` 用来和当前选中项配对：换了定位 / 换了快照，旧家族框必须消失。
+   */
+  const [templateProbe, setTemplateProbe] = useState<{
+    key: string;
+    elements: Element[];
+    total: number;
+    capped: boolean;
   } | null>(null);
   /**
    * 探针的**重验计数器**。
@@ -750,6 +765,134 @@ export function Pages() {
   }, []);
 
   /**
+   * 详情列的模板集合探针回执 → 交给画布画家族框。
+   *
+   * ★ 只保留**当前选中项**的结果：`identity` 用 selector/草稿 selector 指认。
+   *   异步回调（点「验一遍」后 setTimeout）可能在换了对象之后才回来，
+   *   不校验就会把上一族的框画到新选择上。
+   */
+  const handleTemplateProbe = useCallback(
+    (r: {
+      fields: import("@/lib/api/types").TemplateFields;
+      probe: import("@/lib/template-locator").TemplateProbe;
+    }) => {
+      const identity = stagedItem?.selector ?? activeLocator?.selector ?? "";
+      if (r.probe.state !== "set" || !r.probe.concrete?.length) {
+        setTemplateProbe(null);
+        return;
+      }
+      /*
+        ★ 不能用 `x instanceof Element` 过滤：这些节点来自 **iframe 自己的文档**，
+          它的 `Element` 构造函数是另一个 realm 的，跨 realm 的 instanceof
+          **恒为 false** —— 结果是"探针明明命中 7 个，家族框一个都不画"，
+          而且不报任何错。（同一处坑在 target-outline.runQuery 里已经踩过。）
+          用 nodeType === 1 判定：原始值，跨 realm 可靠。
+      */
+      const els = r.probe.concrete
+        .map((c) => c.el)
+        .filter((e): e is Element => !!e && (e as Node).nodeType === 1);
+      if (els.length === 0) {
+        setTemplateProbe(null);
+        return;
+      }
+      setTemplateProbe({
+        key: `${identity}|${r.fields.expression}|${r.probe.selected}`,
+        elements: els,
+        total: r.probe.selected,
+        capped: r.probe.capped,
+      });
+    },
+    [stagedItem?.selector, activeLocator?.selector],
+  );
+
+  /** 详情列当前用的 iframe 文档（模板探针求值用，面板自己不碰 DOM）。 */
+  const templateDocRef = useCallback(() => {
+    const frame = iframeRef.current;
+    return frame ? iframeDocument(frame) : null;
+  }, []);
+
+  /**
+   * 让详情列拿到**真实的** Document。
+   *
+   * ★ 不能每次渲染直接 `iframeRef.current.contentDocument`：首次渲染时 iframe
+   *   还没挂载（`current === null`），而归档页 load 之后才拿到文档 —— 不订阅
+   *   load 的话，面板拿到的永远是 null，点「验一遍」只会报"读不到文档"，
+   *   而那是假的（文档明明在）。与描框/探针用同一个时机，不另起定时补测。
+   */
+  const [templateDoc, setTemplateDoc] = useState<Document | null>(null);
+  useEffect(() => {
+    const frame = iframeRef.current;
+    if (!frame) {
+      setTemplateDoc(null);
+      return;
+    }
+    const sync = () => setTemplateDoc(iframeDocument(frame));
+    sync();
+    frame.addEventListener("load", sync);
+    return () => frame.removeEventListener("load", sync);
+    /*
+      ★ 依赖里必须有 `selected`（与画布测尺寸那个 effect 同理）：首帧渲染时
+        `ArchiveCanvas` 还没挂载，`iframeRef.current` 是 null —— 只依赖
+        `selectedKey`/`focusedSignature` 的话这一轮就永久错过了，
+        `templateDoc` 停在 null，点「验一遍」永远报"读不到 iframe 文档"，
+        而文档明明在。实测踩到：探针恒为 unsupported。
+    */
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedKey, focusedSignature, selected, cmpKey]);
+
+  /**
+   * 存量升级：从**本块已保存的同形状行**合成一份模板建议。
+   *
+   * ★ 不造多选交互：一个按钮，用列表里现成的数据算。
+   * ★ 已保存行只存了身份 selector（nth 结构式），拿它当"共享锚点"没有意义 ——
+   *   所以这里**回到实时 DOM** 把每一行解析成元素、再算候选，用真正的
+   *   候选锚点（`.display-name` 这类）去判「是不是同一族」。不这么做的话
+   *   候选集合恒为空，`suggestTemplate` 永远返回 null —— 界面会一直说
+   *   "没检测到同模板元素"，那是一句假话。
+   * ★ 返回的建议 `label` 为空，仍要人命名并点保存；算法不替人做语义判断。
+   */
+  const handleSuggestTemplate = useCallback((): TemplateSuggestion | null => {
+    const doc = templateDocRef();
+    if (!doc) return null;
+    const items = [];
+    for (const l of regionLocators) {
+      const parsed = parsePlaywrightSelector(l.selector);
+      if (!parsed) continue;
+      const el = queryInDocumentTree(doc, parsed);
+      if (!el) continue;
+      let cands: { locator: string; basis: string }[] = [];
+      try {
+        cands = locatorCandidates(el).map((c) => ({ locator: c.locator, basis: c.basis }));
+      } catch {
+        cands = [];
+      }
+      // 文本以**这一屏现读**为准：存下来的 text 可能来自另一份快照
+      const liveText = (el.textContent ?? "").replace(/\s+/g, " ").trim();
+      /*
+        ★ 查「文本是否也存在于某个属性里」。有的话建议器会优先给**属性类 +
+          标准 CSS**（更可移植），而不是 XPath 文本谓词。
+          实测本仓库真实归档：`div.file-name` 10/11 带 `title` 且与文本相同。
+        只查语义稳定的几个属性；`class`/`style` 不算（前者是锚点、后者会变）。
+      */
+      let textAttr: { name: string; value: string } | null = null;
+      for (const a of ["title", "data-name", "aria-label", "alt"]) {
+        const av = el.getAttribute(a);
+        if (av && av.replace(/\s+/g, " ").trim() === liveText) {
+          textAttr = { name: a, value: av };
+          break;
+        }
+      }
+      items.push({
+        tag: l.tag,
+        text: liveText || l.text,
+        locator_candidates: cands,
+        text_attribute: textAttr,
+      });
+    }
+    return suggestTemplate(items);
+  }, [regionLocators, templateDocRef]);
+
+  /**
    * 描框：`outlineAll` 控制"这块的全部定位都描"还是"只描选中的那条"。
    * `markResult` 是描框的**回执**：标上几条、哪几条没标上。
    *
@@ -773,7 +916,9 @@ export function Pages() {
    */
   useEffect(() => {
     setActiveCandidate("");
-  }, [stagedActive, activeLocatorId]);
+    // 换了选中项 / 换了快照 → 旧家族框必须消失，否则会挂在上一条的元素上
+    setTemplateProbe(null);
+  }, [stagedActive, activeLocatorId, selectedKey]);
 
   /**
    * 探针回执 → 只保留**当前这条**的结果。
@@ -1184,7 +1329,12 @@ export function Pages() {
    * 人填的字段按设计不被采集覆盖，所以名字得在写完之后单独改。反过来做的话
    * PATCH 找不到那条（它还没有 id）。
    */
-  const saveStaged = (v: { name: string; desc: string; note: string }) => {
+  const saveStaged = (v: {
+    name: string;
+    desc: string;
+    note: string;
+    template?: import("@/lib/api/types").TemplateFields | null;
+  }) => {
     if (!focused || !selected || !stagedActive) return;
     const item = staged.find((s) => s.selector === stagedActive);
     if (!item) return;
@@ -1217,7 +1367,14 @@ export function Pages() {
             await patchLocator.mutateAsync({
               pageKey,
               id: written.id,
-              body: { name, ...(v.desc ? { desc: v.desc } : {}), ...(v.note ? { note: v.note } : {}) },
+              body: {
+                name,
+                ...(v.desc ? { desc: v.desc } : {}),
+                ...(v.note ? { note: v.note } : {}),
+                // 模板和 name/desc/note 一样是**人填的判断**，走同一个 PATCH。
+                // 复用既有两步（collect → PATCH），没有新增端点。
+                ...(v.template !== undefined ? { template: v.template } : {}),
+              },
             });
           }
           setStaged((prev) => prev.filter((s) => s.selector !== item.selector));
@@ -1288,7 +1445,13 @@ export function Pages() {
     if (stagedActive === selector) setStagedActive(null);
   };
 
-  const saveLocator = (v: { name: string; desc: string; note: string; enabled: boolean }) => {
+  const saveLocator = (v: {
+    name: string;
+    desc: string;
+    note: string;
+    enabled: boolean;
+    template?: import("@/lib/api/types").TemplateFields | null;
+  }) => {
     if (!activeLocator) return;
     patchLocator.mutate({ pageKey, id: activeLocator.id, body: v });
   };
@@ -2195,6 +2358,7 @@ export function Pages() {
                           staged={staged}
                           stagedActive={stagedActive}
                           probe={probeInput}
+                          templateSet={templateProbe}
                           onProbe={setProbeState}
                           onResult={setMarkResult}
                         />
@@ -2387,6 +2551,10 @@ export function Pages() {
                       activeCandidate={activeCandidate}
                       onPickCandidate={pickCandidate}
                       probeResults={probeResults}
+                      templateDoc={templateDoc}
+                      archiveKey={selectedKey}
+                      onTemplateProbe={handleTemplateProbe}
+                      onSuggestTemplate={handleSuggestTemplate}
                     />
                   </DockedPanel>
                 ) : !cmpKey && focused && showDetail ? (
@@ -2411,6 +2579,10 @@ export function Pages() {
                       activeCandidate={activeCandidate}
                       onPickCandidate={pickCandidate}
                       probeResults={probeResults}
+                      templateDoc={templateDoc}
+                      archiveKey={selectedKey}
+                      onTemplateProbe={handleTemplateProbe}
+                      onSuggestTemplate={handleSuggestTemplate}
                     />
                   </MovablePanel>
                 ) : null}

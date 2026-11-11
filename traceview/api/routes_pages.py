@@ -43,7 +43,7 @@ import re
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from starlette.status import HTTP_304_NOT_MODIFIED
 
 from traceview.api import (
@@ -445,11 +445,65 @@ class CollectBody(BaseModel):
     archive_key: str = Field(default="", description="这批几何来自哪份快照")
 
 
+class TemplateVariableBody(BaseModel):
+    """变量模板里的「变量」定义。
+
+    只做**最小不变量校验**：结构合法、占位符唯一、长度受限。
+    ★ 刻意**不**在这里重算 ``base`` / ``syntax`` / ``bind`` —— 那是前端
+      ``composeTemplate`` 的唯一真源。服务端再实现一遍派生规则，就会出现
+      两套规则漂移（正是指纹层刻意避免的那个坑）。``base`` 由客户端派生并
+      持久化，服务端只校验「它不含占位符」，不一致会在集合探针里当场暴露。
+    """
+
+    name: str = Field(min_length=1, max_length=32)
+    label: str = Field(min_length=1, max_length=80)
+    kind: str = Field(pattern=r"^(text|attribute)$")
+    from_: str = Field(alias="from", pattern=r"^(self|descendant)$")
+    descendant: str = Field(default="", max_length=200)
+    attribute: str = Field(default="", max_length=64)
+    mode: str = Field(pattern=r"^(literal|regex)$")
+    expr: str = Field(default="", max_length=200)
+
+    model_config = {"populate_by_name": True}
+
+
+class TemplateBody(BaseModel):
+    """一条标注的**可选附加模板层**：一个表达式 + 一个命名变量 → 一组同模板元素。
+
+    ``expression`` 是唯一真源（人可编辑，含且仅含一个 ``{{name}}``）；
+    ``base`` 是派生的集合选择器；``syntax`` 决定服务端能否对它做自动检测。
+    三者都由前端 ``composeTemplate`` 导出，这里不重算。
+
+    ★ 为什么 ``{{name}}`` 必须恰好一次：重复或缺失会让「绑定取值」失去唯一
+      含义，而界面只会显示一个变量 —— 一个会说谎的表单比没有更糟。
+    ★ 服务端**只校验最小不变量**，不重复实现「末尾方括号组」解析：那条规则
+      属于前端唯一真源。这里若再解析一遍，两处对「合法表达式」的定义必然漂移。
+    """
+
+    expression: str = Field(min_length=1, max_length=500)
+    base: str = Field(min_length=1, max_length=500)
+    syntax: str = Field(pattern=r"^(css|xpath)$")
+    variable: TemplateVariableBody
+
+    model_config = {"extra": "forbid"}
+
+    @model_validator(mode="after")
+    def _check_placeholder(self) -> "TemplateBody":
+        token = "{{" + self.variable.name + "}}"
+        if self.expression.count(token) != 1:
+            raise ValueError(f"expression 里 {token} 必须恰好出现一次")
+        if "{{" in self.base or "}}" in self.base:
+            raise ValueError("base 是集合选择器，不能含 {{...}} 占位符")
+        return self
+
+
 class ElementPatchBody(BaseModel):
     name: str | None = Field(default=None, max_length=80)
     desc: str | None = Field(default=None, max_length=500)
     note: str | None = Field(default=None, max_length=500)
     enabled: bool | None = None
+    #: ``template: null`` = 清除模板；字段缺省 = 不动（``exclude_unset`` 语义）。
+    template: TemplateBody | None = None
 
 
 @router.post("/pages/{page_key}/regions/{region_id}/elements")
@@ -570,6 +624,11 @@ def post_backfill_fingerprints(page_key: str, body: BackfillBody):
         for loc in locators:
             if loc.get("fingerprint"):
                 continue
+            # ★ 与真实补算同一条判据：模板行会被跳过，不能算进 would_fill
+            #   （否则 dryRun 说"能补 3 条"，真跑只补了 2 条 —— 一个会说谎的预演）。
+            if isinstance(loc.get("template"), dict):
+                would_miss += 1
+                continue
             selector = str(loc.get("selector") or "").strip()
             status, nodes = tree.resolve(target, selector) if selector else ("miss", [])
             if status == "hit" and nodes:
@@ -593,9 +652,18 @@ def post_backfill_fingerprints(page_key: str, body: BackfillBody):
 def patch_element(page_key: str, locator_id: str, body: ElementPatchBody):
     _page(page_key)
     _safe(locator_id, "标注")
-    return services_locators.update_locator(
-        page_key, locator_id, body.model_dump(exclude_unset=True)
-    )
+    # ★ 标量字段用 exclude_unset：没传的 name/desc/note/enabled 不许被覆盖。
+    payload = body.model_dump(exclude_unset=True, exclude={"template"})
+    if "template" in body.model_fields_set:
+        tpl = body.template
+        # ★ 模板**整块替换**，不能用 exclude_unset：嵌套模型会继承外层的
+        #   exclude_unset，把带默认值的 expr/attribute/descendant 一起丢掉，
+        #   落盘就成了一个缺字段的半截对象。这里显式 dump 全字段 + by_alias，
+        #   保证 ``from``（而非 ``from_``）与全部变量字段都写进去。
+        payload["template"] = (
+            tpl.model_dump(by_alias=True, mode="json") if tpl is not None else None
+        )
+    return services_locators.update_locator(page_key, locator_id, payload)
 
 
 @router.delete("/pages/{page_key}/elements/{locator_id}")

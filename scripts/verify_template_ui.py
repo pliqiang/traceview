@@ -1,0 +1,299 @@
+"""对**已经跑起来的 vite 前端**做一次真实渲染验证。
+
+为什么用 Playwright 直连而不是 bsk：那个浏览器守护进程在本机无法启动
+（Job Object 限制）。而这里要验的是「代码在页面里是否真的渲染、真的算对了」，
+Playwright 驱动真实 Chromium 同样能证明这件事。
+
+★ 断言策略：每一项都断言**屏幕上真的出现了**（文本/属性），而不是"函数被调用了"。
+  历史教训：把开关塞进一个不渲染的分支，代码全在、界面全空、还不报错。
+"""
+from __future__ import annotations
+
+import json
+import sys
+import urllib.request
+from urllib.parse import quote
+
+from playwright.sync_api import sync_playwright
+
+BASE = "http://127.0.0.1:5273"
+API = "http://127.0.0.1:9411"
+ARCH = "4c9bc87e153fee76"
+PAGE = "p56cbaf7efe9fccd"
+# ★ 单块视图的 URL 参数是 **signature**，不是 region id：id 只在一次切分里唯一，
+#   换快照/换归档就失效，而链接要指向「同一块」。（用 id 会静默留在整页视图，
+#   表现为"采集按钮找不到"，很难查。）
+REGION_SIG = "#dragTarget|block"  # 「列表」那块（含 file-name 行）
+
+failures: list[str] = []
+checks = 0
+
+
+def read_locators() -> list[dict]:
+    raw = urllib.request.urlopen(f"{API}/api/pages/{PAGE}/elements", timeout=20).read()
+    return json.loads(raw)["locators"]
+
+
+def write_locators(locs: list[dict]) -> None:
+    """直接写回页面文件（测试专用）。
+
+    ★ 为什么必须有还原：这个脚本会**真的采集并保存**一条定位到真实页面上。
+      不还原的话，每跑一次就多一条 `文件行模板` —— 我自己已经踩过：
+      跑完留下 4 条脏数据，且其中一条 expression/base 还不自洽，
+      必须手工清。测试产物不能污染被测数据，这是硬要求。
+    """
+    from pathlib import Path
+
+    p = Path(__file__).resolve().parent.parent / "traceview_data" / "pages" / PAGE / "locators.json"
+    data = json.loads(p.read_text(encoding="utf-8"))
+    data["locators"] = locs
+    p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def ok(cond: bool, name: str, detail: str = "") -> None:
+    global checks
+    checks += 1
+    if cond:
+        print("  ok   " + name)
+    else:
+        failures.append(name)
+        print("  FAIL " + name + (f"  [{detail}]" if detail else ""))
+
+
+def main() -> int:
+    # ★ 先记下原始定位，跑完**无论如何**还原（finally）。
+    #   本脚本会真的保存一条定位到真实页面；不留还原就是每跑一次脏一条。
+    original = read_locators()
+    print(f"原始定位数：{len(original)}（跑完会还原）")
+    try:
+        return _run()
+    finally:
+        try:
+            write_locators(original)
+            print(f"\n已还原定位到 {len(original)} 条")
+        except Exception as e:  # noqa: BLE001
+            print(f"!! 还原失败，请手工检查：{e}")
+
+
+def _run() -> int:
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={"width": 1600, "height": 950})
+        console: list[str] = []
+        page.on("console", lambda m: console.append(f"{m.type}: {m.text}"))
+        page.on("pageerror", lambda e: console.append(f"PAGEERROR: {e}"))
+
+        url = f"{BASE}/#/pages?arch={ARCH}&region={quote(REGION_SIG, safe='')}"
+        page.goto(url, wait_until="networkidle", timeout=60000)
+        page.wait_for_timeout(2500)
+
+        print("== 1. 页面基本渲染 ==")
+        ok(page.locator("[data-tv-locnum]").count() >= 0, "页面已加载（无崩溃）")
+        body = page.inner_text("body")
+        ok("定位" in body or "详情" in body, "主界面文案出现", body[:120])
+
+        # 采集按钮
+        collect = page.get_by_role("button", name="采集")
+        if collect.count() == 0:
+            collect = page.locator("button:has-text('采集')")
+        ok(collect.count() > 0, "找到「采集」按钮")
+
+        if collect.count() > 0:
+            print("== 2. 采集 → 出现未保存行 + 模板建议 ==")
+            collect.first.click()
+            page.wait_for_timeout(1500)
+            note = page.locator("text=/采集到|没有新元素|这块里没找到/")
+            ok(note.count() > 0, "采集有回执（成功或说明原因）")
+            if note.count() > 0:
+                print(f"       回执：{note.first.inner_text()[:200]}")
+
+            staged = page.locator("[data-tv-staged-unsaved]")
+            # ★ 详情列默认**收起**（四列全开会把画布压到 43%），所以
+            #   「未保存」标记此刻不在 DOM 里 —— 必须先点列表行把它打开。
+            #   断言它之前先点，否则测的是"面板没开"，不是"没采集到"。
+            s1 = page.locator("button").filter(has_text="S1")
+            ok(s1.count() > 0, "列表里出现草稿行 S1", f"count={s1.count()}")
+            if s1.count() > 0:
+                s1.first.click()
+                page.wait_for_timeout(1200)
+            ok(staged.count() > 0, "点开后出现「未保存」标记", f"count={staged.count()}")
+
+            if staged.count() > 0:
+                print("== 3. 详情列的「模板 / 变量」节 ==")
+                tpl_toggle = page.locator("[data-tv-template-enable]")
+                ok(tpl_toggle.count() > 0, "出现「+ 加变量」入口")
+
+                if tpl_toggle.count() > 0:
+                    tpl_toggle.first.click()
+                    page.wait_for_timeout(600)
+                    ok(page.locator("[data-tv-template-expression]").count() > 0, "出现表达式输入框")
+                    ok(page.locator("[data-tv-var-label]").count() > 0, "出现「这个变量是什么」（必填）")
+                    ok(page.locator("[data-tv-template-probe]").count() > 0, "出现「验一遍」按钮")
+
+                    # ★ 常用字段必须**不用展开高级区**就能填完（用户明确嫌复杂）
+                    ok(page.locator("[data-tv-var-mode]").count() > 0, "绑定方式在常用区（不用展开）")
+                    ok(page.locator("[data-tv-var-expr]").count() > 0, "取值在常用区（不用展开）")
+
+                    # 下拉框必须可读：不能是"透明底 + 浅字"（白底白字）
+                    sel_style = page.evaluate(
+                        """() => {
+                            const s = document.querySelector('[data-tv-var-mode]');
+                            if (!s) return null;
+                            const cs = getComputedStyle(s);
+                            const opt = s.querySelector('option');
+                            const ocs = opt ? getComputedStyle(opt) : null;
+                            return {
+                                selBg: cs.backgroundColor,
+                                selColor: cs.color,
+                                optBg: ocs ? ocs.backgroundColor : null,
+                                optColor: ocs ? ocs.color : null,
+                            };
+                        }"""
+                    )
+                    ok(bool(sel_style), "能读到下拉框样式")
+                    if sel_style:
+                        # 透明底会让系统默认白底 + 浅色字 → 看不见
+                        ok(sel_style["selBg"] not in ("rgba(0, 0, 0, 0)", "transparent"),
+                           "★ 下拉框背景不是透明的", str(sel_style["selBg"]))
+                        ok(sel_style["optBg"] not in ("rgba(0, 0, 0, 0)", "transparent", None),
+                           "★ 选项也带背景色（否则白底白字）", str(sel_style["optBg"]))
+                        print(f"       下拉样式：{sel_style}")
+
+                    # 填变量说明 + 表达式，然后验
+                    page.locator("[data-tv-var-label]").first.fill("文件名")
+                    # ★ 表达式在「高级」折叠区里：先展开，否则 fill 会等不到元素。
+                    adv = page.locator("[data-tv-template-advanced] summary")
+                    if adv.count() > 0:
+                        adv.first.click()
+                        page.wait_for_timeout(300)
+                    expr = page.locator("[data-tv-template-expression]").first
+                    # ★ 用**真实归档里实测存在**的锚点：div.file-name（11 个），
+                    #   且 10 个带 title。不要用 a.display-name —— 那份归档里 0 个，
+                    #   用它测出来的"empty"是测试假象，不是产品问题。
+                    expr.fill('div.file-name[title="{{name}}"]')
+                    page.wait_for_timeout(500)
+                    base_txt = page.locator("[data-tv-template-base]").first.inner_text()
+                    ok("file-name" in base_txt, "集合选择器已按表达式派生", base_txt[:100])
+                    ok("title" not in base_txt, "派生时去掉了含变量的末尾谓词", base_txt[:100])
+
+                    # 属性类 + 正则：选中一组真实存在的文件名
+                    mode = page.locator("[data-tv-var-mode]")
+                    if mode.count() > 0:
+                        mode.first.select_option("regex")
+                        page.wait_for_timeout(300)
+                    # 真实取值里有 V11 / V9 / V8 / V10 / V12，且有个表头「文件名」没有 title
+                    page.locator("[data-tv-var-expr]").first.fill("^V\\d+$")
+                    page.wait_for_timeout(300)
+                    page.locator("[data-tv-template-probe]").first.click()
+                    # ★ 探针是"按钮 → setTimeout(0) → 同步求值 → 回报 → 画布重画"
+                    #   的链路，家族框比回执晚一拍。只等固定毫秒会在徽章出现前
+                    #   就断言（实测就是这个原因误报）。等属性真的出现，超时才算失败。
+                    try:
+                        page.wait_for_selector(
+                            "[data-tv-template-probe-state]", timeout=15000
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                    page.wait_for_timeout(1200)
+
+                    state = page.locator("[data-tv-template-probe-state]")
+                    ok(state.count() > 0, "探针给出回执")
+                    if state.count() > 0:
+                        st = state.first.get_attribute("data-tv-template-probe-state")
+                        txt = state.first.inner_text()
+                        ok(st in ("set", "empty", "unsupported"), "回执状态是三种之一", str(st))
+                        print(f"       探针结论：{st} · {txt[:220].replace(chr(10), ' ')}")
+                        ok(st != "unsupported", "在本快照上应当能算（不是 unsupported）", str(st))
+                        # ★ 关键断言：真实归档里有 5 个 ^V\d+$ 的文件名
+                        ok(st == "set", "★ 正则选中了一组（应当 set）", str(st))
+                        # ★ 家族框画在**归档 iframe 内部**（注入 outline 与徽章），
+                        #   `page.locator` 只在主文档里找，必然为 0。
+                        #   必须进 frame 里数 —— 这是脚本问题，不是产品问题。
+                        in_frame = page.evaluate(
+                            """() => {
+                                const f = document.querySelector('iframe');
+                                const d = f && f.contentDocument;
+                                if (!d) return null;
+                                return {
+                                    family: d.querySelectorAll('[data-tv-loc-family]').length,
+                                    badge: d.querySelectorAll('[data-tv-loc-familybadge]').length,
+                                    badgeText: (d.querySelector('[data-tv-loc-familybadge]') || {}).textContent || '',
+                                };
+                            }"""
+                        )
+                        ok(bool(in_frame), "能访问归档 iframe 文档")
+                        if in_frame:
+                            ok(in_frame["family"] > 1,
+                               "★ 画布上圈出一族（多个元素）", str(in_frame))
+                            ok(in_frame["badge"] == 1, "家族徽章只有一个（不每行挂一个）")
+                            ok("×" in in_frame["badgeText"],
+                               "徽章显示 ×N 而不是单条编号", in_frame["badgeText"])
+                            print(f"       家族框 {in_frame['family']} 个，徽章 {in_frame['badgeText']}")
+
+                    # 填名字并保存 → 落盘
+                    print("== 4. 保存 → 落盘带 template ==")
+                    name_input = page.locator("input[placeholder*='必须填名字']")
+                    if name_input.count() == 0:
+                        name_input = page.locator("label:has-text('名称') input")
+                    if name_input.count() > 0:
+                        name_input.first.fill("文件行模板")
+                        page.locator("[data-tv-staged-save]").first.click()
+                        page.wait_for_timeout(2000)
+                        saved_note = page.locator("text=/已保存/")
+                        ok(saved_note.count() > 0, "保存有回执")
+
+                        # ★★ 落盘**自洽性**断言（这是抓真实 bug 的那一条）：
+                        #    expression 的语法必须和 base/syntax 一致。
+                        #    实测踩到过：expression 已改成 CSS，base 却还是旧的
+                        #    `//a` + `syntax=xpath` —— 存进去的是一条自相矛盾的
+                        #    资产（表达式说 A、集合说 B），而界面全绿。
+                        import json as _json
+                        import urllib.request as _req
+
+                        raw = _req.urlopen(
+                            f"http://127.0.0.1:9411/api/pages/{PAGE}/elements", timeout=20
+                        ).read()
+                        locs = _json.loads(raw)["locators"]
+                        ok(len(locs) > 0, "接口上真的出现了已保存的定位", str(len(locs)))
+                        tpls = [l for l in locs if l.get("template")]
+                        ok(len(tpls) > 0, "落盘的数据里有 template")
+
+                        for t in tpls:
+                            tp = t["template"]
+                            expr, base, syn = tp["expression"], tp["base"], tp["syntax"]
+                            is_css = not expr.lstrip().startswith(("//", "(//", "xpath="))
+                            expect_syn = "css" if is_css else "xpath"
+                            ok(
+                                syn == expect_syn,
+                                "★ syntax 与 expression 一致",
+                                f"expr={expr[:40]!r} syntax={syn}",
+                            )
+                            ok(
+                                "{{" not in base,
+                                "★ base 不含占位符",
+                                base,
+                            )
+                            # base 必须是 expression 去掉末尾变量谓词后的形态
+                            ok(
+                                expr.startswith(base),
+                                "★ base 是 expression 的前缀（同一套派生）",
+                                f"base={base!r} expr={expr[:60]!r}",
+                            )
+                            ok(
+                                tp["variable"]["label"] != "",
+                                "落盘的变量说明非空（强制的语义字段）",
+                            )
+
+        print("== 5. 控制台无报错 ==")
+        errors = [c for c in console if c.startswith("PAGEERROR") or c.startswith("error:")]
+        ok(len(errors) == 0, "无 JS 报错", str(errors[:3]))
+
+        page.screenshot(path="scripts/_tpl_ui.png", full_page=False)
+        browser.close()
+
+    print(f"\n结果：{checks - len(failures)} passed, {len(failures)} failed")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

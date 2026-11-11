@@ -73,6 +73,83 @@ def check_page(
     }
 
     for loc in locators:
+        # -------------------------------------------------------------------
+        # 模板定位（附加层）：按 syntax 分两档，绝不冒充 ok，也不算 broken。
+        #
+        # ★ 为什么按 ``syntax`` 而不是按 ``variable.kind`` 分档：能不能在服务端
+        #   求值取决于「集合选择器是 CSS 还是 XPath」（dom_match 只支持 CSS），
+        #   与变量是从文本还是属性取值无关。按 kind 分会把「CSS 表达式 + 文本
+        #   变量」这种可判的情形误报成 unsupported，那是编出来的无能。
+        #
+        # ★ 为什么只给两种结论：模板代表**一组**元素，服务端没有浏览器那套
+        #   「绑定取值 → 逐实例过滤」的 JS 逻辑，无法回答「每个实例取到的值」。
+        #   它能诚实回答的只有「集合选择器在这份快照里还在不在」。变量取值必须
+        #   在详情列的集合探针上现验 —— 这句话要出现在 why 里，不能省。
+        # -------------------------------------------------------------------
+        tpl = loc.get("template")
+        if isinstance(tpl, dict):
+            base = str(tpl.get("base") or "").strip()
+            syntax = str(tpl.get("syntax") or "")
+            why_var = "变量取值需在详情列的集合探针上现验"
+            if syntax == "xpath":
+                counts[STATUS_UNSUPPORTED] += 1
+                rows.append(
+                    {
+                        "id": loc.get("id", ""),
+                        "selector": str(loc.get("selector") or ""),
+                        "status": STATUS_UNSUPPORTED,
+                        "why": f"模板是 XPath（服务端无 XPath 求值器）；{why_var}",
+                    }
+                )
+                continue
+            if syntax == "css" and base:
+                status, nodes = tree.resolve(archive_key, base)
+                if status in ("hit", "multi"):
+                    counts[STATUS_UNSUPPORTED] += 1
+                    rows.append(
+                        {
+                            "id": loc.get("id", ""),
+                            "selector": str(loc.get("selector") or ""),
+                            "status": STATUS_UNSUPPORTED,
+                            "hits": len(nodes),
+                            "why": f"集合选择器命中 {len(nodes)} 个；{why_var}",
+                        }
+                    )
+                    continue
+                if status == "miss":
+                    counts[STATUS_GONE] += 1
+                    rows.append(
+                        {
+                            "id": loc.get("id", ""),
+                            "selector": str(loc.get("selector") or ""),
+                            "status": STATUS_GONE,
+                            "why": "集合选择器在这一屏里一个也没命中（这一族元素可能整个消失了）",
+                        }
+                    )
+                    continue
+                # unsupported：DOM 读不到 —— 与"元素消失"分开报
+                counts[STATUS_UNSUPPORTED] += 1
+                rows.append(
+                    {
+                        "id": loc.get("id", ""),
+                        "selector": str(loc.get("selector") or ""),
+                        "status": STATUS_UNSUPPORTED,
+                        "why": "这份快照读不到 DOM，无法检查集合选择器",
+                    }
+                )
+                continue
+            # 形状不合法（缺 base / syntax 未知）：如实说"判不了"
+            counts[STATUS_UNSUPPORTED] += 1
+            rows.append(
+                {
+                    "id": loc.get("id", ""),
+                    "selector": str(loc.get("selector") or ""),
+                    "status": STATUS_UNSUPPORTED,
+                    "why": "模板数据不完整（缺 base 或 syntax 未知）；请在详情列重新保存",
+                }
+            )
+            continue
+
         selector = str(loc.get("selector") or "").strip()
         status, nodes = tree.resolve(archive_key, selector) if selector else ("unsupported", [])
 
@@ -207,6 +284,11 @@ def backfill_fingerprints(page_key: str, archive_key: str, *, cache=None) -> dic
     for loc in locators:
         if loc.get("fingerprint"):
             already += 1
+            continue
+        # ★ 模板代表**一组**元素，没有"单一指纹"这回事。取第一个命中节点写进去，
+        #   等于给一个集合颁发一个错误元素的权威描述 —— 比没有更糟。
+        if isinstance(loc.get("template"), dict):
+            skipped.append({"id": loc.get("id", ""), "why": "模板定位是一组元素，不写单一指纹"})
             continue
         selector = str(loc.get("selector") or "").strip()
         if not selector:

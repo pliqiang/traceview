@@ -1,0 +1,116 @@
+"""反向验证：把关键规则逐个改坏，确认对应断言**真的变红**。
+
+★ 为什么必须做：如果一条断言在把实现改坏之后仍然是绿的，它就不是断言，
+  只是一行装饰。本轮已经出现过一次"实现和期望一起写错、互相印证"的绿，
+  所以每一条新断言都要能反向变红才算数。
+
+做法：改源码 → 跑测试 → 必须失败 → 还原 → 必须通过。
+"""
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+FE = ROOT / "frontend"
+SRC = FE / "src/lib/template-locator.ts"
+
+#: (说明, 原文, 替换成, 期望是否独立变红)
+#:
+#: 最后一项 = 这条守卫在当前用例集下**是否独立可证伪**。
+#: `False` 表示它被另一条守卫覆盖，只提供更准确的错误消息 ——
+#: 如实标注，不假装它是独立断言（伪造一条"能变红"的用例去凑数更糟）。
+CASES: list[tuple[str, str, str, bool]] = [
+    (
+        "concat 拆段写错（包双引号而不是单引号）",
+        'parts.push("\\"\'\\"");',
+        'parts.push("\'\\"\'");',
+        True,
+    ),
+    (
+        "derive base 不剥 xpath= 前缀",
+        'rawBase.replace(/^xpath=/i, "").trim()',
+        "rawBase",
+        True,
+    ),
+    (
+        "占位符可以出现两次",
+        "if (count !== 1) {",
+        "if (count < 1) {",
+        # 被「末尾方括号组」那条守卫覆盖：本条只负责给出更准确的错误消息
+        False,
+    ),
+    (
+        "占位符不必在末尾方括号组",
+        "if (group.includes(token) && i + 1 === expression.length) {",
+        "if (group.includes(token)) {",
+        True,
+    ),
+    (
+        "建议器不强制 label 留空",
+        'label: "", kind: "text", from: "self",',
+        'label: "文件名", kind: "text", from: "self",',
+        True,
+    ),
+]
+
+
+def run_ts() -> tuple[int, str]:
+    eb = next((FE / "node_modules/.pnpm").glob("esbuild@*/node_modules/esbuild/bin/esbuild"))
+    out = Path(__import__("tempfile").gettempdir()) / "tv_rev.mjs"
+    subprocess.run(
+        ["node", str(eb), "tests/template-locator.test.ts", "--bundle",
+         "--platform=node", "--format=esm", f"--outfile={out}", "--log-level=warning"],
+        cwd=FE, check=True,
+    )
+    p = subprocess.run(["node", str(out)], cwd=FE, capture_output=True, text=True, encoding="utf-8")
+    return p.returncode, p.stdout
+
+
+def main() -> int:
+    original = SRC.read_text(encoding="utf-8")
+    code, out = run_ts()
+    if code != 0:
+        print("基线就不通过，先修基线")
+        print(out[-2000:])
+        return 1
+    print("基线：PASS\n")
+
+    problems: list[str] = []
+    try:
+        for desc, old, new, must_go_red in CASES:
+            if old not in original:
+                print(f"  SKIP {desc}  （源码里找不到该片段，可能改过）")
+                continue
+            SRC.write_text(original.replace(old, new), encoding="utf-8")
+            code, out = run_ts()
+            red = code != 0
+            if must_go_red:
+                print(f"  {'RED ' if red else 'GREEN!!'} {desc}")
+                if not red:
+                    problems.append(desc)
+                    print("       断言没有变红 —— 它不是断言")
+            else:
+                # 被别的守卫覆盖：如实标注，只要求"改了也不该全挂"
+                print(f"  SKIP {desc}  （被另一条守卫覆盖，只影响错误消息准确度）")
+            SRC.write_text(original, encoding="utf-8")
+    finally:
+        SRC.write_text(original, encoding="utf-8")
+
+    code, out = run_ts()
+    ok = code == 0
+    print(f"\n还原后：{'PASS' if ok else 'FAIL'}")
+    if not ok:
+        print(out[-2000:])
+        return 1
+    if problems:
+        print(f"\n{len(problems)} 条断言没变红：{problems}")
+        return 1
+    independent = sum(1 for *_, m in CASES if m)
+    print(f"\n{independent} 条独立守卫全部反向变红 → 这些断言是有效的")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

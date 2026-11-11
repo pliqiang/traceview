@@ -123,6 +123,56 @@ function runQuery(doc: Document, parsed: ParsedSelector): Element[] {
 }
 
 /**
+ * 给「集合探针」用的求值入口。
+ *
+ * ★ 为什么不直接导出 `runQuery`：它对非法 selector 静默返回 `[]`，
+ *   而模板必须把「求不了」（跨源/语法错）和「求了但没有」**分开说** ——
+ *   压平会把一次工具故障显示成"这一族元素消失了"。
+ *   这里复用同一个 `runQuery`（不复制求值逻辑），只额外把异常转成判别结果。
+ *
+ * ★ 只查主文档，不递归进子帧：模板是"这一屏里的一组同模板行"，跨帧的
+ *   语义由 `inFrame` 那套 Playwright 复合 selector 负责，不属于模板层。
+ */
+export function evaluateAll(
+  doc: Document | null,
+  parsed: ParsedSelector,
+): { ok: true; elements: Element[] } | { ok: false; why: string } {
+  if (!doc) return { ok: false, why: "读不到 iframe 文档（可能跨源）" };
+  // ★ 不能靠 `runQuery` 抛错：它对非法 selector 是**静默**返回 `[]`
+  //   （描框层要的就是"求不了就别画"）。集合探针必须区分二者，所以在调用
+  //   `runQuery` **之前**先用同一把尺子做一次语法预检：
+  //   · CSS → `querySelector` 会在非法语法时抛 SyntaxError；
+  //   · XPath → `document.evaluate` 会在非法语法时抛 XPathException。
+  //   预检抛错 = 求不了（unsupported）；不抛错但 `runQuery` 返回空 = 真的没有。
+  try {
+    if (parsed.kind === "xpath") {
+      doc.evaluate(parsed.query, doc, null, XPathResult.ANY_TYPE, null);
+    } else {
+      doc.querySelector(parsed.query);
+    }
+  } catch (e) {
+    return { ok: false, why: `选择器语法无效：${(e as Error)?.message ?? String(e)}` };
+  }
+  try {
+    const elements = runQuery(doc, parsed);
+    return { ok: true, elements };
+  } catch (e) {
+    return { ok: false, why: `选择器求值失败：${(e as Error)?.message ?? String(e)}` };
+  }
+}
+
+/**
+ * 元素在屏幕上是否可见（复用描框层的 `isInvisible`）。
+ *
+ * ★ 必须复用同一套判据：`elementsInRegion` 采集时按「可见 + 中心点」过滤，
+ *   集合探针若用另一套，界面上的 `×N` 会和采集结果对不上 —— 两个都对、
+ *   却互相打脸的数字。
+ */
+export function isElementVisible(el: Element): boolean {
+  return !isInvisible(el);
+}
+
+/**
  * 在本文档里找；找不到就递归进子 iframe 找。
  *
  * 递归是必要的：实测六成以上带 selector 的动作走 `enter-frame`，
@@ -416,7 +466,28 @@ const LOC_CSS =
   "z-index:2147483647;" +
   "}" +
   '[data-tv-loc-probebadge="wrong"]{background:#ef4444;}' +
-  '[data-tv-loc-probebadge="ambiguous"]{background:#f59e0b;}';
+  '[data-tv-loc-probebadge="ambiguous"]{background:#f59e0b;}' +
+  /*
+    ★ 模板家族框：虚线紫。**故意不同于**编号框（实线靛蓝）与探针框
+      （绿/红/橙）—— 它表达的是第三种事实：「这一族同模板元素都在这里」，
+      不是「第几条」，也不是「这条候选指得对不对」。三种框同屏时长得一样，
+      人会把家族框误读成"有 12 条定位坏了"。
+  */
+  '[data-tv-loc-family="1"]{' +
+  "outline:1px dashed #a855f7 !important;" +
+  "outline-offset:-2px !important;" +
+  "}" +
+  '[data-tv-loc-familybadge]{' +
+  "position:fixed;" +
+  "min-width:16px;height:16px;padding:0 4px;box-sizing:border-box;" +
+  "display:flex;align-items:center;justify-content:center;" +
+  "font:600 10px/1 ui-monospace,SFMono-Regular,Menlo,monospace;" +
+  "color:#fff;background:#a855f7;" +
+  "border-radius:8px;" +
+  "box-shadow:0 1px 2px rgba(0,0,0,.35);" +
+  "pointer-events:none;" +
+  "z-index:2147483647;" +
+  "}";
 
 /**
  * 清掉上一次的所有标记（标记可能散落在多个文档里）。
@@ -433,14 +504,15 @@ function clearMarks(doc: Document): void {
     "data-tv-loc-off",
     "data-tv-loc-draft",
     "data-tv-loc-probe",
+    "data-tv-loc-family",
   ]) {
     for (const el of Array.from(doc.querySelectorAll(`[${attr}]`))) {
       el.removeAttribute(attr);
     }
   }
-  // 编号徽章 / 探针徽章是独立节点，直接删掉（它们是注入的，不是页面自己的内容）
+  // 编号 / 探针 / 家族徽章是独立节点，直接删掉（注入的，不是页面自己的内容）
   for (const el of Array.from(
-    doc.querySelectorAll("[data-tv-locnum], [data-tv-loc-probebadge]"),
+    doc.querySelectorAll("[data-tv-locnum], [data-tv-loc-probebadge], [data-tv-loc-familybadge]"),
   )) {
     el.remove();
   }
@@ -698,6 +770,47 @@ export function markProbes(
   return targetEl;
 }
 
+/**
+ * 把一个模板命中的**一族**元素圈出来。
+ *
+ * ★ 必须在 `markLocators` **之后**调用：那个函数第一步就是 `clearMarks`，
+ *   先画会被整个擦掉（探针框踩过同一个坑）。
+ * ★ 与编号框用**不同属性**：`data-tv-loc-family` 不会挤掉样本行自己的
+ *   `data-tv-loc-active`，两者可以同时存在 —— 样本行本来就是这一族里的一员。
+ * ★ `capped` 时徽章写 `×N（只画 M）`，不假装把 N 个都画了。
+ */
+export function markTemplateSet(
+  doc: Document | null,
+  elements: Element[],
+  opts: { total: number; capped: boolean } = { total: 0, capped: false },
+): number {
+  if (!doc || elements.length === 0) return 0;
+  let marked = 0;
+  for (const el of elements) {
+    if (!el.isConnected) continue;
+    const owner = el.ownerDocument;
+    ensureStyle(owner);
+    el.setAttribute("data-tv-loc-family", "1");
+    marked += 1;
+  }
+  if (marked === 0) return 0;
+
+  // 家族徽章只挂一个，放在第一个实例右上角（与编号/探针徽章同一个定位体系）
+  const first = elements.find((e) => e.isConnected);
+  if (first) {
+    const owner = first.ownerDocument;
+    const badge = owner.createElement("span");
+    badge.setAttribute("data-tv-loc-familybadge", "1");
+    const n = opts.total || marked;
+    badge.textContent = opts.capped ? `×${n}（只画 ${marked}）` : `×${n}`;
+    (owner.body ?? owner.documentElement).appendChild(badge);
+    placeProbeBadge(first, badge);
+    tracked.set(badge, first);
+    ensureReposition(owner);
+  }
+  return marked;
+}
+
 /** 每个文档只挂一份滚动/缩放监听（`markLocators` 会被反复调用，不能每次都加）。 */
 const repositioned = new WeakSet<Document>();
 
@@ -711,7 +824,9 @@ function ensureReposition(doc: Document): void {
     win.cancelAnimationFrame(raf);
     raf = win.requestAnimationFrame(() => {
       for (const badge of Array.from(
-        doc.querySelectorAll<HTMLElement>("[data-tv-locnum], [data-tv-loc-probebadge]"),
+        doc.querySelectorAll<HTMLElement>(
+          "[data-tv-locnum], [data-tv-loc-probebadge], [data-tv-loc-familybadge]",
+        ),
       )) {
         const el = tracked.get(badge);
         // 元素被页面脚本移出文档了：徽章留着就是孤魂，直接删
@@ -720,12 +835,11 @@ function ensureReposition(doc: Document): void {
           continue;
         }
         /*
-          ★ 两种徽章的摆法不一样（编号左上、探针要让开编号），
-            所以这里必须按属性分派。上一版一律调 `placeNumBadge`，
-            于是滚动一次探针就跳回左上角，正好压在编号上。
+          ★ 编号徽章摆左上，探针/家族徽章要让开编号摆右上，必须按属性分派。
+            上一版一律调 placeNumBadge，滚动一次探针就跳回左上角压住编号。
         */
-        if (badge.hasAttribute("data-tv-loc-probebadge")) placeProbeBadge(el, badge);
-        else placeNumBadge(el, badge);
+        if (badge.hasAttribute("data-tv-locnum")) placeNumBadge(el, badge);
+        else placeProbeBadge(el, badge);
       }
     });
   };

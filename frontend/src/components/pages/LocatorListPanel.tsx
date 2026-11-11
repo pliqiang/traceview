@@ -79,6 +79,13 @@ export interface StagedLocator {
   local_box: { x: number; y: number; w: number; h: number };
   /** 人填的名字；空串 = 还没命名（保存前必须有）。 */
   name: string;
+  /**
+   * 采集时给出的**模板建议**（预填、未确认）。
+   *
+   * ★ 只是预填，绝不落盘：`label` 强制留空，人在详情列命名并保存才写库。
+   *   与 `locator_candidates` 一样只活在内存里（docs/dom-regions.md §6.4.3）。
+   */
+  template_suggestion?: import("@/lib/template-locator").TemplateSuggestion | null;
 }
 
 /**
@@ -627,6 +634,8 @@ export function LocatorListPanel({
                     —— 后者属于汇总条那个容器，两者别混。
                 */
                 data-tvr-liveness={live?.status}
+                /* 模板标记：它代表一族元素，不是 liveness 结论，单独一个属性 */
+                data-tvr-template={loc.template ? "1" : "0"}
                 onClick={() => onSelect(loc)}
                 title={
                   live
@@ -703,6 +712,21 @@ export function LocatorListPanel({
                         title={live.why}
                       >
                         {view.short}
+                      </span>
+                    ) : null}
+                    {/*
+                      「模板」徽章：**紫色、不带 liveness 语义**。
+                      ★ 绝不用 `view.badge` 那套绿/黄/红：模板既不是"检查通过"
+                        也不是"坏了"，它只是说"这一条代表一族"。混用配色会
+                        让人把模板误读成一次检测结论。
+                    */}
+                    {loc.template ? (
+                      <span
+                        data-tvr-template-badge="1"
+                        className="shrink-0 rounded bg-primary/15 px-1 text-[9px] font-semibold leading-4 text-primary"
+                        title="这条是一个变量模板，代表一组同模板元素；变量取值请在详情列现验"
+                      >
+                        模板
                       </span>
                     ) : null}
                   </span>

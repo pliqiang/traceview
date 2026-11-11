@@ -583,6 +583,47 @@ export interface ArchiveList {
  * ★ `region_id` 可能为空串：块被删了，标注**不被级联删除**（那是人的判断），
  *   而是标成失去容器（`orphaned=true`）。
  */
+/**
+ * 变量模板定位（**可选附加层**）：一个表达式 + 一个命名变量 → 一组同模板元素。
+ *
+ * ★ 它是附加在一条普通标注上的，不改变 `selector`/`locator` 两字段分工：
+ *   样本行照旧是那一行（描框、框↔行对照、指纹都不动），模板只是描述
+ *   「这一族怎么按变量展开」。命中 N>1 是模板的**预期成功**，不是 ambiguous。
+ *
+ * ★ `expression` 是唯一真源（人可编辑，含且仅含一个 `{{name}}`）；`base` 是
+ *   由它派生的集合选择器并持久化（服务端要用它做 CSS 自动检测，不重算）；
+ *   `syntax` 决定服务端能否自动求值（CSS 可、XPath 不可）。
+ *
+ * ★ 探针结果（命中几个、取到哪些值）**不落盘**，按当前快照现算 —— 与候选
+ *   卡片同一条原则（docs/dom-regions.md §6.4.2）。
+ */
+export interface TemplateVariable {
+  name: string;
+  /** ★ 必填、人工：算法不知道它叫「文件名」还是「版本」还是「日期」。 */
+  label: string;
+  kind: "text" | "attribute";
+  from: "self" | "descendant";
+  /** `from === "descendant"` 时的取值节点选择器（CSS，两种语法统一）。 */
+  descendant: string;
+  attribute: string;
+  mode: "literal" | "regex";
+  expr: string;
+}
+
+export interface TemplateFields {
+  expression: string;
+  base: string;
+  syntax: "css" | "xpath";
+  variable: TemplateVariable;
+}
+
+/**
+ * ★ 探针结论 `TemplateProbe` **不在这里**：它不是 HTTP 契约的一部分
+ *   （探针结果只活在前端内存、不落盘），而且它带一个真实的 DOM `Element`
+ *   引用 —— 本文件里有同名的 `Element`（视图元素）接口，放进来会解析错。
+ *   定义在 `lib/template-locator.ts`。
+ */
+
 export interface PageElement {
   id: string;
   /** 人填的名字；空串 = 还没命名（列表里显示 selector 摘要）。 */
@@ -604,6 +645,8 @@ export interface PageElement {
   orphaned?: boolean;
   orphaned_from?: string[];
   geometry_unknown?: boolean;
+  /** 可选模板层；缺省 = 这条不是模板。 */
+  template?: TemplateFields | null;
   created_at: string;
   updated_at: string;
 }
@@ -698,6 +741,8 @@ export interface ElementPatch {
   desc?: string;
   note?: string;
   enabled?: boolean;
+  /** `null` = 清除模板；字段缺省 = 不动（后端 `exclude_unset` 语义）。 */
+  template?: TemplateFields | null;
 }
 
 /**

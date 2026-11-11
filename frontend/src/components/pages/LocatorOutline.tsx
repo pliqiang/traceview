@@ -6,6 +6,7 @@ import {
   iframeDocument,
   markLocators,
   markProbes,
+  markTemplateSet,
   probeCandidates,
   type LocatorMarkResult,
   type ProbeResult,
@@ -34,6 +35,7 @@ export function LocatorOutline({
   staged,
   stagedActive,
   probe,
+  templateSet,
   onProbe,
   onResult,
 }: {
@@ -74,6 +76,20 @@ export function LocatorOutline({
      *   界面会一直挂着上一次的结论 —— 实测踩到过，那是个会说谎的指标。
      */
     nonce?: number;
+  } | null;
+  /**
+   * 当前详情列的**模板集合探针**结果（要画家族框的元素）。
+   *
+   * ★ 与 `probe` 是两件事：`probe` 验「候选指得对不对」（一条结论），
+   *   `templateSet` 画「这一族同模板元素都在哪儿」（N 个框）。混成一套会
+   *   让 N>1 被现有探针逻辑报成 ambiguous —— 而那是模板的预期成功。
+   * ★ `sig` 里带 `key`，换选中项/换模板时旧家族框必须消失。
+   */
+  templateSet?: {
+    key: string;
+    elements: Element[];
+    total: number;
+    capped: boolean;
   } | null;
   /** 探针结果回执。`identity` 一起带回来，父窗口据此丢掉过期结果。 */
   onProbe?: (r: { identity: string; results: ProbeResult[] }) => void;
@@ -140,7 +156,11 @@ export function LocatorOutline({
     `|P:` +
     (probe
       ? `${probe.identity}<${probe.candidates.join("<")}@${probe.nonce ?? 0}`
-      : "");
+      : "") +
+    // 家族框也进签名：换了模板 / 重新验一遍都要重画；不带的话框会留在
+    // 上一个模板的元素上，而列表已经指向新的一条 —— 一个会说谎的框。
+    `|F:` +
+    (templateSet ? `${templateSet.key}#${templateSet.elements.length}` : "");
 
   /**
    * 擦掉 iframe 里的描框 —— 只在**这个组件真的被卸载**时做。
@@ -227,6 +247,17 @@ export function LocatorOutline({
         probeCbRef.current?.({ identity: probe.identity, results: probeResults });
       } else {
         probeCbRef.current?.({ identity: probe?.identity ?? "", results: [] });
+      }
+
+      /*
+        ★ 家族框必须在最后画：markLocators 开头会 clearMarks，
+          markProbes 也在同一批里。谁先画谁被擦 —— 这条顺序已踩过两次。
+      */
+      if (templateSet && templateSet.elements.length > 0) {
+        markTemplateSet(doc, templateSet.elements, {
+          total: templateSet.total,
+          capped: templateSet.capped,
+        });
       }
     };
 
