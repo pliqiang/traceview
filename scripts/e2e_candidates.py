@@ -17,7 +17,7 @@ import urllib.request
 from playwright.sync_api import sync_playwright
 
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
-from _e2e_cleanup import page_of_archive, restore_page, snapshot_page  # noqa: E402
+from _e2e_cleanup import open_temp_archive, page_of_archive, restore_page, snapshot_page  # noqa: E402
 
 API = "http://127.0.0.1:9411/api"
 WEB = "http://127.0.0.1:5273"
@@ -41,8 +41,7 @@ def call(method, path, body=None):
         return json.loads(raw) if raw else None
 
 
-key = call("POST", "/traces/7/archives",
-           {"frame_id": "frame@main", "seq": 5, "phase": "before"})["archive_key"]
+key = open_temp_archive(seq=5, phase="before")
 print("临时归档:", key)
 page_key = page_of_archive(key)
 before = snapshot_page(page_key)
@@ -119,6 +118,41 @@ try:
             any(str(x).startswith("S") for x in marks["badges"]),
             f"徽章 {marks['badges'][:6]}",
         )
+
+        # ---- 1b. 开关是**唯一权威**：关掉后草稿框必须消失 ----
+        #
+        # ★ 这条是上面那条的对照面，缺了它「开关是唯一权威」就是空话。
+        #   上一版草稿"始终全描"，开关关着也满屏 S1..S7 —— 那正是用户报的
+        #   "没选描框却自动描了框"。"采集后自动打开"（见 Pages.handleCollect）
+        #   和"关掉就真的没有"必须同时成立，只验前者等于没验。
+        page.locator('[data-tv-outline-all="1"]').first.click()
+        page.wait_for_timeout(1200)
+        off = page.evaluate(
+            """() => {
+                const doc = document.querySelector('iframe')?.contentDocument;
+                if (!doc) return { outlines: 0, badges: [] };
+                return {
+                    outlines: doc.querySelectorAll('[data-tv-loc]').length,
+                    badges: Array.from(doc.querySelectorAll('[data-tv-locnum]'))
+                        .map(b => b.textContent).filter(t => String(t).startsWith('S')),
+                };
+            }"""
+        )
+        check(
+            "★ 关掉描框后草稿框真的没有了（开关是唯一权威）",
+            off["outlines"] == 0 and len(off["badges"]) == 0,
+            f"{off['outlines']} 个框 / {off['badges'][:4]}",
+        )
+        # 还原，后面几段还要用这些草稿
+        page.locator('[data-tv-outline-all="0"]').first.click()
+        page.wait_for_timeout(1200)
+        back = page.evaluate(
+            """() => {
+                const doc = document.querySelector('iframe')?.contentDocument;
+                return doc ? doc.querySelectorAll('[data-tv-loc]').length : 0;
+            }"""
+        )
+        check("再打开描框，草稿框回来了", back > 0, f"{back} 个框")
 
         # ---- 2. 点一条未保存行，看置信度与多候选 ----
         staged_rows.first.click()

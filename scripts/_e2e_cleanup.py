@@ -51,6 +51,41 @@ def call(method: str, path: str, body: dict | None = None):
         return json.loads(raw) if raw else None
 
 
+def open_temp_archive(trace_id: int = 7, *, seq: int = 0, phase: str = "after") -> str:
+    """物化一份**新的**临时归档，并保证它不是任何已存在的归档。
+
+    ★ 为什么需要这个函数
+    ====================
+
+    归档 key 是 `(trace_key, frame_id, seq)` 的哈希，**不含 phase**；
+    而各脚本里写的 `(seq, phase)` 组合大多并不存在。
+    `resolve_ref` 对不存在的组合会**回退到该 seq 真实的那一帧**，
+    于是"创建临时归档"直接撞上了真实归档，后面的 DELETE
+    就把它删了 —— 实测 trace 7 的 `1ab734c6c7317cb7`（after@6 真实归档）
+    被删两次，那个页面的 10 条标注变成 orphan。
+
+    所以：先记下**当前已有的全部 key**，物化之后比对 ——
+    新出现的那一个才是"我这次创建的"。若 key 本就存在（= 撞车），
+    换一个 seq 重试，而不是拿它去做实验。
+    """
+    existing = {a["archive_key"] for a in call("GET", "/archives").get("items") or []}
+    # 从调用方给的 seq 开始往上找一个不冲突的
+    for probe in range(seq, seq + 40):
+        key = call(
+            "POST",
+            f"/traces/{trace_id}/archives",
+            {"frame_id": "frame@main", "seq": probe, "phase": phase},
+        )["archive_key"]
+        if key not in existing:
+            return key
+    raise RuntimeError("找不到不冲突的临时归档 seq（试了 40 个）")
+
+
+def owns_archive(archive_key: str, before_keys: set[str]) -> bool:
+    """这个 key 是否**本次新建**的（创建前的快照里没有它）。"""
+    return archive_key not in before_keys
+
+
 def delete_temp_archive(archive_key: str, *, owns: bool) -> None:
     """删掉**这一次运行自己创建的**临时归档。
 
@@ -223,6 +258,39 @@ def restore_page(page_key: str, before: dict, *, archive_key: str = "") -> None:
     want = {l["id"]: l for l in (before.get("locators") or [])}
     have = {l["id"]: l for l in now}
 
+    # ★ 破坏性防护：`before` 里一条标注都没有、而页面上还有 —— 这不是
+    #   "本来就没有"，而是**有人拿空状态当了基线**。
+    #
+    #   真实吃过这个亏：某个脚本中途崩在"已清空、未写回"的窗口里，它保存的
+    #   `before` 就是空的；下一个脚本把这份空快照当基线，跑完照样"恢复"成空，
+    #   于是 75 条真实标注被一路传着删光，而每一步都打印"已恢复"。
+    #
+    #   恢复的语义是"回到我来之前"，前提是那份快照**可信**。空快照不可信时
+    #   唯一安全的动作是：不删、不写，把话说出来。
+    #   ★ 但空快照也可能是**合法**的：这一页本来就没有标注（实测
+    #   `p5756a537652da41` 就是）。所以判据不能只看"空不空"，而要看
+    #   这些标注**是不是本轮新建的**。
+    #
+    #   靠什么认：**其 region_id 对应的块在 `before` 里不存在**。
+    #   那说明这条标注是跑的过程中跟着一个临时块生出来的，应当删。
+    #   反之（块本就存在）说明它们是真实数据，只是上游把
+    #   `before` 快照弄成了空 —— 那时候一条都不能删。
+    if not want and have:
+        before_rids = {r.get("id") for r in (before.get("regions") or [])}
+        stray = [
+            l for l in have.values()
+            if not (l.get("region_id") or "") or (l.get("region_id") or "") not in before_rids
+        ]
+        keep = len(have) - len(stray)
+        print(
+            f"  空快照，before 0 条 / 页面 {len(have)} 条："
+            f"其中 {len(stray)} 条属于本轮新建的块（删），"
+            f"{keep} 条属于已有块（保留）"
+        )
+        for l in stray:
+            call("DELETE", f"/pages/{page_key}/elements/{l['id']}")
+        return
+
     for lid in have:
         if lid not in want:
             call("DELETE", f"/pages/{page_key}/elements/{lid}")
@@ -250,6 +318,29 @@ def restore_page(page_key: str, before: dict, *, archive_key: str = "") -> None:
                 )
             continue
         # 还在 → 把被改过的人填字段与归属写回原值
+        #
+        # ★ 归属也要写回：`DELETE /archives` 会把 `observed_in`
+        #   指向它的标注标成 orphan（`region_id=""`）。
+        #   只恢复 name/desc/note 的话，那些标注会永远卡在
+        #   "失去容器"状态 —— 实测每跑一次 e2e_panels 就多 10 条 orphan。
+        want_rid = loc.get("region_id") or ""
+        if want_rid and (cur.get("region_id") or "") != want_rid:
+            # 没有直接改 region_id 的端点，走采集（它会把标注归到那块）
+            call(
+                "POST",
+                f"/pages/{page_key}/regions/{want_rid}/elements",
+                {
+                    "archive_key": loc.get("observed_in") or "",
+                    "items": [
+                        {
+                            "selector": loc["selector"],
+                            "tag": loc.get("tag") or "",
+                            "text": loc.get("text") or "",
+                            "local_box": loc.get("local_box"),
+                        }
+                    ],
+                },
+            )
         patch = {}
         for k in ("name", "desc", "note"):
             if (cur.get(k) or "") != (loc.get(k) or ""):

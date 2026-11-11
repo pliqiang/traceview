@@ -8,7 +8,7 @@ from playwright.sync_api import sync_playwright
 
 
 from _collect_helpers import collect_and_save  # noqa: E402
-from _e2e_cleanup import page_of_archive, restore_page, snapshot_page  # noqa: E402
+from _e2e_cleanup import open_temp_archive, page_of_archive, restore_page, snapshot_page  # noqa: E402
 API = "http://127.0.0.1:9411/api"
 WEB = "http://127.0.0.1:5273"
 SIG = "#page-left|left_rail"
@@ -30,8 +30,7 @@ def call(m, p, b=None):
         return json.loads(raw) if raw else None
 
 
-key = call("POST", "/traces/7/archives",
-           {"frame_id": "frame@main", "seq": 7, "phase": "before"})["archive_key"]
+key = open_temp_archive(seq=7, phase="before")
 print("临时归档:", key)
 
 # ★ 块与标注是 URL 级的：删归档不会带走它们，必须记下跑之前的页面快照再恢复

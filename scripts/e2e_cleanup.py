@@ -12,7 +12,7 @@ import urllib.parse
 
 from playwright.sync_api import sync_playwright
 from _collect_helpers import collect_and_save  # noqa: E402
-from _e2e_cleanup import page_of_archive, restore_page, snapshot_page  # noqa: E402
+from _e2e_cleanup import open_temp_archive, page_of_archive, restore_page, snapshot_page  # noqa: E402
 
 API = "http://127.0.0.1:9411/api"
 WEB = "http://127.0.0.1:5273"
@@ -35,8 +35,7 @@ def call(m, p, b=None):
         return json.loads(raw) if raw else None
 
 
-key = call("POST", "/traces/7/archives",
-           {"frame_id": "frame@main", "seq": 6, "phase": "before"})["archive_key"]
+key = open_temp_archive(seq=6, phase="before")
 print("临时归档:", key)
 
 page_key = page_of_archive(key)
@@ -82,7 +81,13 @@ try:
         #   「采集」就去断言描框，而描框读的是**已存**的标注 → 一条都没有。
         #   统一走 `collect_and_save`，别再各写一套。
         collect_and_save(page, name="cleanup", limit=8)
-        page.locator('[data-tv-outline-all="0"]').click()
+        # ★ 采集成功后 `Pages.handleCollect` 会**自动打开**描框，
+        #   所以不能写死 `[data-tv-outline-all="0"]`（开关已经是 1，
+        #   那个选择器永远等不到，直接超时）。
+        #   读当前值，只在关着时才点 --- 和下面几处保持同一种写法。
+        tg = page.locator("[data-tv-outline-all]").first
+        if tg.get_attribute("data-tv-outline-all") == "0":
+            tg.click()
         page.wait_for_timeout(1200)
 
         in_frame = """() => ({

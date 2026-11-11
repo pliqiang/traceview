@@ -11,7 +11,7 @@ import urllib.request
 import urllib.parse
 
 from playwright.sync_api import sync_playwright
-from _e2e_cleanup import page_of_archive, restore_page, snapshot_page  # noqa: E402
+from _e2e_cleanup import open_temp_archive, page_of_archive, restore_page, snapshot_page  # noqa: E402
 from _collect_helpers import collect_and_save  # noqa: E402
 
 API = "http://127.0.0.1:9411/api"
@@ -38,8 +38,7 @@ def call(method, path, body=None):
         return json.loads(raw) if raw else None
 
 
-key = call("POST", f"/traces/{TRACE_ID}/archives",
-           {"frame_id": "frame@main", "seq": 11, "phase": "before"})["archive_key"]
+key = open_temp_archive(seq=11, phase="before")
 print("临时归档:", key)
 
 # ★ 块与标注是 URL 级的：删归档不会带走它们，必须记下跑之前的页面快照再恢复
@@ -136,6 +135,15 @@ try:
                     if (!d) return 0;
                     return d.querySelectorAll('[data-tv-loc-draft]').length;
                 }""")
+
+        # ---- 先把描框开关关上：采集会自动打开它 ----
+        #
+        # ★ 采集成功后 `Pages.handleCollect` 会把描框打开（人点采集就是想看结果），
+        #   所以"未选中时一个框都没有"这类断言必须**显式先关掉**。
+        #   不关的话采集完就满屏的框，这三条会一起红，而且看上去像产品坏了。
+        if page.locator('[data-tv-outline-all="1"]').count():
+            page.locator('[data-tv-outline-all="1"]').first.click()
+            page.wait_for_timeout(900)
 
         # ---- 关闭态：未选中时一个框都没有 ----
         check("未选中时画布上没有描框", marks_in_frame() == 0,

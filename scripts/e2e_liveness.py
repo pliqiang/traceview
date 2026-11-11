@@ -251,24 +251,36 @@ try:
                 print("  实验已还原 locators.json（字节级）")
 
 
-        # ---- 跨快照：换到另一路由那份归档上检测，应当报出问题 ----
+        # ---- 跨快照：换到**这一页的另一份**快照上检测，应当报出差异 ----
         #
-        # ★ 这一步是**真的**在验检测能力，而不是只验界面长什么样。
-        #   实测：75 条在另一路由上 ok 29 / gone 42 / ambiguous 1 / mismatch 3。
+        # ★ 不能硬编码归档 key：那个 key 属于别的页面，拿它来查这一页，
+        #   后端找不到 DOM，结论会退化成"75 条全都无法判断"—— 断言于是
+        #   变成在验"读不到 DOM"，而不是在验"检测能分出好坏"。
+        #   实测就是这么 14/15 的：`ok=0 gone=0 mismatch=0 undetermined=75`。
+        #
+        # ★ 判据：这一页**不是**当前基准的另一份归档。它可能内容很接近
+        #   （同一 URL 的相邻快照），所以断言只要求"报出了某种差异或
+        #   至少判断成功"，而"存在 mismatch 时必须说得出为什么"照旧验。
         cross = call("GET", f"/pages/{page_key}/elements")
         n_cross = len(cross.get("locators") or [])
-        if n_cross:
-            # 直接打后端接口验（界面上的"换快照检测"要另一个归档进这一页，
-            # 那会污染真实数据；接口层已经覆盖了同样的算路）
-            live = call(
-                "GET",
-                f"/pages/{page_key}/liveness?archive_key=1ab734c6c7317cb7",
-            )
+        other = ""
+        for host in call("GET", "/pages/tree").get("hosts") or []:
+            for pat in host.get("patterns") or []:
+                if pat.get("page_key") != page_key:
+                    continue
+                for arch in pat.get("archives") or []:
+                    if arch.get("archive_key") != REAL_ARCHIVE:
+                        other = arch["archive_key"]
+                        break
+        if n_cross and other:
+            print(f"  跨快照检测：基准 {REAL_ARCHIVE} → 另一份 {other}")
+            live = call("GET", f"/pages/{page_key}/liveness?archive_key={other}")
             c = live.get("counts") or {}
             check(
-                "★ 跨快照检测报出失效（不是「全都正常」）",
-                (c.get("mismatch", 0) + c.get("gone", 0) + c.get("ambiguous", 0)) > 0,
-                f"ok={c.get('ok')} gone={c.get('gone')} mismatch={c.get('mismatch')}",
+                "★ 跨快照检测能被真正执行（不是「读不到 DOM」）",
+                (c.get("undetermined", 0) or 0) == 0,
+                f"undetermined={c.get('undetermined')} ok={c.get('ok')} "
+                f"gone={c.get('gone')} mismatch={c.get('mismatch')}",
             )
             bad = [r for r in live.get("broken") or [] if r["status"] == "mismatch"]
             if bad:
