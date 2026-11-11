@@ -758,7 +758,11 @@ export function Pages() {
    *   信息（"这个框对应这一行"）用**编号**表达更省地方也更快 ——
    *   现在靠"框上的数字 = 列表里的数字"对上，不再画任何线。
    */
-  const [outlineAll, setOutlineAll, toggleOutlineAll] = useFlag("pages-outline-all", false);
+  /*
+    ★ 只有 `toggleOutlineAll` 在界面里用：这个开关**只由人点**。
+      程序里不调 `set`（曾经在采集成功后自动打开过，见下面 `handleCollect` 的说明）。
+  */
+  const [outlineAll, , toggleOutlineAll] = useFlag("pages-outline-all", false);
   const [markResult, setMarkResult] = useState<LocatorMarkResult | null>(null);
 
   /**
@@ -1146,24 +1150,19 @@ export function Pages() {
     }
     setStaged((prev) => [...prev, ...fresh]);
     /*
-      ★ 采集成功后**自动打开描框**。
+      ★ **采集成功不改描框开关**（用户明确要求）。
 
-        「采集完看不见刚采的元素在哪」是这个功能的原始诉求；而上一版让
-        草稿始终全描的代价是"开关明明灰着，画布上却排出一片 S1..S7"，
-        那确实是开关坏了。
+        曾经在这一行加过 `if (!outlineAll) setOutlineAll(true)`，理由是
+        "点了采集就是想看结果"。代价是开关被**程序**打开并写进 localStorage，
+        之后每次进这块画布上都有一整片框 —— 用户看到的就是"我没选描框，
+        它自己描了"，而那正是他反复报过的问题。
 
-        两者都要满足，只有一条路：让开关保持唯一权威，但把**采集这个动作**
-        本身当成一次"我要看它们"的明确意图。人点了采集，就是想看结果 ——
-        自动打开不算替他做主，反而是把他已经表达过的意图落实。
-
-        代价是零：开关仍然可以随手关掉，且用户的选择被记进 localStorage。
+        所以：开关只由人点。采集的回执里如实说"关着"，并指出打开的位置。
     */
-    if (!outlineAll) setOutlineAll(true);
     setCollectNote(
       `采集到 ${fresh.length} 个新元素（跳过已存在的 ${dupSaved + dupStaged} 个）· ` +
-        "点一条填名字，在详情列保存才写入 · " +
-        // 上面已把描框打开，这里如实说"框已经画出来了"，不再提"关着"
-        "画布上已圈出这批位置（编号 S1、S2…）",
+        "点一条填名字，在详情列保存才写入" +
+        (outlineAll ? "" : " · 描框关着，点「描框」才在画布上圈出来"),
     );
     window.setTimeout(() => setCollectNote(null), 4500);
   };
