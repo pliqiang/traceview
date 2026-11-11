@@ -126,6 +126,21 @@ CASES: list[tuple[str, str, str, bool]] = [
         """const body = p;""",
         True,
     ),
+    # -----------------------------------------------------------------
+    # 本轮新增：「命中 N 个」可能是假成功（集合选错了也会命中）。
+    # -----------------------------------------------------------------
+    (
+        "不再检查取值是否超长（容器拼接文本混进来也不报）",
+        "  const huge = values.filter((v) => v.length > 200);",
+        "  const huge: string[] = [];",
+        True,
+    ),
+    (
+        "裸 //tag 不再提醒集合过宽",
+        "  const tooWide = noAnchor || huge.length > 0;",
+        "  const tooWide = huge.length > 0;",
+        True,
+    ),
 ]
 
 

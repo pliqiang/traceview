@@ -18,6 +18,7 @@ import {
   suggestTemplate,
   suggestPatternFor,
   isLiteralOnly,
+  diagnoseBase,
   templateAsCandidate,
   TEMPLATE_CANDIDATE_KEY,
   tokenOf,
@@ -195,6 +196,41 @@ eq(evalConcat(buildBoundExpression(xpExpr, v(), `x'y"z`) ?? ""), `x'y"z`, "引�
   | 精确列举 |       10/10 |        0 | **不成立**（会过期） |
   | `^.+$`   |       10/10 |        1 | 等于不筛        |
 */
+/*
+  ★★ 假成功诊断：`//div` + 宽正则会「命中 8 个」但一个都不是想要的。
+
+  实测（用户截图那份真实归档）：`//div` + `>([^<]*)` 报「命中 8 个」，
+  看着成功了，但 8 个全是**容器 div**（main-wrapper / page-right /
+  micro-content），它们的 normalize-space() 是整棵子树的拼接文本
+  （实测 629437 字符），里面混着 <style> 的 CSS 源码，`>` 自然匹配得到。
+  真正想要的 div.file-name 那 11 个一个都没被选中。
+
+  结论：正则没错，**集合选错了**。所以命中之后必须再查一次集合是否干净。
+*/
+console.log("== 12. 假成功诊断：集合选错了也会「命中」==");
+{
+  // 容器拼接文本（真实长度量级）
+  const huge = "x".repeat(629437);
+  const d1 = diagnoseBase("//div", [huge, huge.slice(0, 629214)]);
+  ok(d1.tooWide, "★ 值超长（容器拼接文本）→ 判为集合过宽");
+  ok(d1.hugeValues === 2, "★ 数出超长的取值个数", String(d1.hugeValues));
+  ok(d1.hint.includes("容器"), "诊断说清了原因（选中了容器）", d1.hint.slice(0, 40));
+
+  // 真正的文件名列：base 有 class 锚点、值都很短 → 不报
+  const d2 = diagnoseBase("div.file-name", ["V11", "V9", "信创V8", "License平台"]);
+  ok(!d2.tooWide, "★ 有 class 锚点 + 正常短值 → 不误报", String(d2.tooWide));
+  ok(d2.hugeValues === 0, "没有超长值");
+
+  // 没有锚点的裸 tag：即使值都短也该提醒（集合里会混进容器）
+  const d3 = diagnoseBase("//div", ["V11", "V9"]);
+  ok(d3.tooWide, "★ 裸 //tag 没有锚点 → 提醒集合过宽");
+  ok(d3.hint.includes("锚点"), "诊断建议加锚点", d3.hint.slice(0, 40));
+
+  // 带锚点的 XPath 不算裸
+  const d4 = diagnoseBase('//div[contains(@class,"file-name")]', ["V11"]);
+  ok(!d4.tooWide, "带谓词锚点的 XPath 不报");
+}
+
 console.log("== 11. 正则生成：绝不宽到 .+ ==");
 const realValues = [
   "V11", "V9", "V8", "信创V8", "V10",

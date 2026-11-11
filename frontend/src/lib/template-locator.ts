@@ -709,6 +709,50 @@ export function suggestPatternFor(values: string[]): string {
 }
 
 /**
+ * 诊断「集合选择器（base）是不是太宽了」——**这次出错的正因**。
+ *
+ * 实测：用户在 `//div` 上写 `>([^<]*)`，界面报「命中 8 个」，看起来成功了。
+ * 但那 8 个全是**容器 div**（`main-wrapper` / `page-right` / `micro-content`），
+ * 它们的 `normalize-space()` 是**整棵子树的拼接文本**（实测 62 万字符），
+ * 里面混着 `<style>` 的 CSS 源码，`>` 自然匹配得到。
+ * 而真正想要的 `div.file-name` 那 11 个（文件名列）**一个都不匹配**。
+ *
+ * 也就是说：正则没错，是**集合选错了** —— 集合里装的不是"文件名这一族"，
+ * 而是"所有 div"，其中包含整页容器。这类错误在界面上表现为"命中 N 个"，
+ * 但 N 个元素里没有一个是人想要的。
+ *
+ * 本函数给出**可显示的诊断**（不自动改 base，改 base 是人的判断）：
+ * - `tooWide`：base 只是 `//tag` 或 `tag` 这种没有锚点的形态 → 集合过宽；
+ * - `hugeValues`：取到的值里存在「长度远超正常」的（容器拼接文本的特征）。
+ */
+export function diagnoseBase(base: string, values: string[]): {
+  tooWide: boolean;
+  hugeValues: number;
+  hint: string;
+} {
+  const b = base.trim();
+  // `//div` / `//div[1]` / `div` —— 没有任何 class/属性锚点
+  const noAnchor =
+    /^\/\/[A-Za-z][\w-]*(\[\d+\])?$/.test(b) || /^[A-Za-z][\w-]*$/.test(b);
+  // 正常字段值很少超过 200 字符；容器拼接文本动辄几万
+  const huge = values.filter((v) => v.length > 200);
+  const tooWide = noAnchor || huge.length > 0;
+  let hint = "";
+  if (huge.length > 0) {
+    hint =
+      `集合里有 ${huge.length} 个值长度超过 200 字符 —— 说明选中的是**容器**，` +
+      `它们的文本是整棵子树的拼接（正则很容易在拼接文本里误命中）。` +
+      `给 base 加一个 class 锚点（如 div.file-name）再验。`;
+  } else if (noAnchor) {
+    hint =
+      `集合选择器 ${b} 没有任何锚点，等于"文档里所有 ${b.replace(/^\/\/|\[.*$/g, "")}"，` +
+      `里面会包含整页容器。给 base 加 class / 属性锚点再验。`;
+  }
+  return { tooWide, hugeValues: huge.length, hint };
+}
+
+
+/**
  * 从观察到的族内值给一条**起始正则**。**绝不返回 `.+`**。
  *
  * ★ 为什么不给宽松正则：`变量值禁止使用 .+，这个匹配范围太广了`（用户原话）。

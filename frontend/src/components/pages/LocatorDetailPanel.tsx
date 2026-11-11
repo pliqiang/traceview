@@ -16,6 +16,7 @@ import { PanelShell } from "@/components/ui/panel";
 import { REGION_COLOR, REGION_LABEL } from "@/lib/regions";
 import {
   composeTemplate,
+  diagnoseBase,
   isLiteralOnly,
   probeTemplate,
   suggestPatternFor,
@@ -579,6 +580,19 @@ function TemplateSection({
   const canProbe = !!composed?.ok && !probing;
 
   /**
+   * 「这次命中是不是假成功」的诊断。
+   *
+   * ★ 用**探针自己算出的 base**（派生值）和它算出的取值一起判断，不看
+   *   `value.base` —— 后者可能是上一次保存的旧值，拿它诊断会指错方向。
+   * ★ 只在真的验过（`localProbe` 有结论）之后才算：没验就提示"集合太宽"
+   *   是凭空指责。
+   */
+  const baseDiag = useMemo(() => {
+    if (!localProbe || !composed?.ok) return null;
+    return diagnoseBase(composed.base, localProbe.values);
+  }, [localProbe, composed?.ok, composed?.ok ? composed.base : ""]);
+
+  /**
    * 「按本页取值生成」：从这一族在**当前快照**上的真实取值推一条正则。
    *
    * ★ 为什么不自动填：用户明确禁止 `.+`。自动填一条"看起来能筛"的正则比
@@ -801,6 +815,26 @@ function TemplateSection({
                 ? "判不了"
                 : "没选中任何实例"}
           </div>
+          {/*
+            ★★ 「命中 N 个」可能是**假成功**：集合选错了也会命中。
+
+              实测（用户截图）：`//div` + `>([^<]*)` 报「命中 8 个」，看着成了，
+              但那 8 个全是**容器 div**（main-wrapper / page-right / micro-content），
+              它们的 `normalize-space()` 是整棵子树的拼接文本（**62 万字符**），
+              里面混着 `<style>` 的 CSS 源码，`>` 自然匹配得到。
+              而真正想要的 `div.file-name` 那 11 个**一个都没被选中**。
+
+              所以命中后必须再查一次「集合本身是否干净」——不干净就当场说清，
+              否则「命中 8 个 + 画了 8 个框」看起来完全像成功。
+          */}
+          {localProbe.state === "set" && baseDiag?.tooWide ? (
+            <div
+              data-tv-template-base-wide="1"
+              className="mt-1 rounded bg-warning/15 px-1 py-0.5 text-[10px] leading-snug text-warning"
+            >
+              {baseDiag.hint}
+            </div>
+          ) : null}
           {/*
             ★ 用户要求：「下面的内容就不要显示了」。
 
