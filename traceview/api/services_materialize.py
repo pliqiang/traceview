@@ -111,9 +111,14 @@ def _key_for_ref(trace_key: str, ref) -> str:
     existing = _read_manifest(base)
     if existing is None:
         return base
+    # ★ `source_seq` 可能是 **0**（主帧第一屏），不能用 `or -1` 兜底：
+    #   0 or -1 == -1，于是"同一个 seq"被判成"不同"，幂等分支永远进不来 ——
+    #   实测后果是同一份快照每物化一次就多一个带相位的归档（`test_materialize_is_idempotent`）。
+    stored_seq = existing.get("source_seq")
     same = (
         str(existing.get("source_phase") or "") == str(ref.phase or "")
-        and int(existing.get("source_seq") or -1) == int(ref.seq)
+        and stored_seq is not None
+        and int(stored_seq) == int(ref.seq)
         and str(existing.get("source_frame_id") or "") == str(ref.frame_id)
     )
     if same:
