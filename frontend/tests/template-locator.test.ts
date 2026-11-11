@@ -16,6 +16,8 @@ import {
   buildBoundExpression,
   detectSyntax,
   suggestTemplate,
+  suggestPatternFor,
+  isLiteralOnly,
   templateAsCandidate,
   TEMPLATE_CANDIDATE_KEY,
   tokenOf,
@@ -182,6 +184,57 @@ function evalConcat(expr: string): string | null {
 }
 eq(evalConcat(both ?? ""), `a"'b`, "concat 还原 == 原值");
 eq(evalConcat(buildBoundExpression(xpExpr, v(), `x'y"z`) ?? ""), `x'y"z`, "引号交错也要还原");
+
+/*
+  ★★ 正则生成：**绝不返回 `.+`**（用户明确禁止：匹配范围太广）。
+
+  实测依据（真实归档 `4c9bc87e153fee76` 的 10 个 `div.file-name` 取值）：
+  | 策略     | 命中正样本 | 误报表头 | 换一页还成立吗 |
+  | -------- | ---------: | -------: | -------------- |
+  | `^V\d+$` |        5/10 |        0 | 成立（真泛化）  |
+  | 精确列举 |       10/10 |        0 | **不成立**（会过期） |
+  | `^.+$`   |       10/10 |        1 | 等于不筛        |
+*/
+console.log("== 11. 正则生成：绝不宽到 .+ ==");
+const realValues = [
+  "V11", "V9", "V8", "信创V8", "V10",
+  "开放平台", "V12", "License平台", "服务平台", "其他版本",
+];
+const gen = suggestPatternFor(realValues);
+ok(!!gen, "能从真实取值生成一条正则", gen);
+ok(!/^\.\+$/.test(gen) && !gen.includes(".+"), "★ 绝不生成 .+ 或含 .+", gen);
+{
+  const re = new RegExp(gen);
+  ok(realValues.every((x) => re.test(x)), "★ 生成的正则选中全部观察到的值");
+  ok(!re.test("文件名"), "★ 不误选表头「文件名」（它是负样本）");
+  ok(!re.test(""), "不选空串");
+}
+
+console.log("== 11a. 能泛化时必须泛化（不用精确列举凑数）==");
+eq(suggestPatternFor(["V11", "V9", "V8"]), "^V\\d+$", "同前缀+数字 → 泛化");
+eq(suggestPatternFor(["v1.log", "v2.log", "v10.log"]), "^v\\d+\\.log$",
+   "同前缀+数字+同后缀 → 泛化");
+eq(suggestPatternFor(["2026-07-29", "2026-01-05", "2024-12-31"]),
+   "^\\d{4}-\\d{2}-\\d{2}$", "同形状（日期）→ 泛化");
+
+console.log("== 11b. 只会过期的写法必须能被识别出来 ==");
+ok(isLiteralOnly(gen), "★ 落回精确列举的结果标记为「仅本页有效」", gen);
+ok(!isLiteralOnly("^V\\d+$"), "泛化式不标记", "^V\\d+$");
+ok(!isLiteralOnly("^\\d{4}-\\d{2}-\\d{2}$"), "形状泛化不标记");
+ok(!isLiteralOnly(""), "空正则不标记（留空 = 不筛，它不是「仅本页有效」，而是「不筛」）");
+
+console.log("== 11c. 生成的正则必须语法合法（否则探针会报 unsupported）==");
+for (const vals of [realValues, ["a", "b"], ["x.y", "x*z"], ["a+b", "c(d)"]]) {
+  const p = suggestPatternFor(vals);
+  if (!p) continue;
+  let okSyntax = true;
+  try {
+    new RegExp(p);
+  } catch {
+    okSyntax = false;
+  }
+  ok(okSyntax, "生成结果可被 RegExp 构造 · " + JSON.stringify(vals).slice(0, 40), p);
+}
 
 console.log("== 7. 变量名参与占位符 ==");
 ok(composeTemplate('//a[normalize-space()="{{file}}"]', v({ name: "file" })).ok, "按 variable.name 拼");

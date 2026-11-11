@@ -16,7 +16,9 @@ import { PanelShell } from "@/components/ui/panel";
 import { REGION_COLOR, REGION_LABEL } from "@/lib/regions";
 import {
   composeTemplate,
+  isLiteralOnly,
   probeTemplate,
+  suggestPatternFor,
   templateAsCandidate,
   TEMPLATE_CANDIDATE_KEY,
   type TemplateProbe,
@@ -84,6 +86,8 @@ function LocatorCandidates({
   onTemplateExprChange,
   onTemplateExprCommit,
   onTemplateExprEdit,
+  templateEditorOpen = true,
+  onToggleTemplateEditor,
 }: {
   cands: LocatorCandidate[];
   picked: string;
@@ -91,6 +95,15 @@ function LocatorCandidates({
   onPickCandidate?: (locator: string) => void;
   identitySelector: string;
   emptyNote: string;
+  /**
+   * 模板编辑器的**展开态**（由调用方持有，跨"切换候选"保持不变）。
+   *
+   * ★ 用户第 1 点：「这个自定义的定位不需要在我点击切换到其他定位后自动收起」。
+   *   所以展开态是独立状态，不跟 `on`（选中态）绑在一起 —— 切走再切回来
+   *   不用重新展开，编辑到一半的内容也不会因为误点而消失。
+   */
+  templateEditorOpen?: boolean;
+  onToggleTemplateEditor?: () => void;
   /**
    * 模板**选中后**就地展开的编辑器。
    *
@@ -237,41 +250,74 @@ function LocatorCandidates({
                     {rowBody(c, on, true, null)}
                   </button>
                   {/*
+                    ★ 收起 / 展开是**独立开关**，不随选中变化（用户第 1 点）。
+                      单独放一行，避免和"选中这张卡"抢点击区域。
+                  */}
+                  {onToggleTemplateEditor ? (
+                    <div className="px-1.5">
+                      <button
+                        type="button"
+                        data-tv-template-collapse="1"
+                        data-tv-template-open={templateEditorOpen ? "1" : "0"}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onToggleTemplateEditor();
+                        }}
+                        className="text-[10px] text-faint-foreground hover:text-foreground"
+                        title={templateEditorOpen ? "收起变量区（不影响这条定位）" : "展开变量区"}
+                      >
+                        {templateEditorOpen ? "收起变量 ▴" : "展开变量 ▾"}
+                      </button>
+                    </div>
+                  ) : null}
+                  {/*
                     ★ 表达式的编辑入口就在**这行字下面**，不再另起一个 textarea。
 
                       用户的原话是「这俩是不是可以合在一起？」—— 那张卡片上的
-                      表达式和下面编辑区里的表达式是同一条。现在只在选中时
-                      原地变成输入框，取消选中就退回只读展示。
+                      表达式和下面编辑区里的表达式是同一条。
                   */}
-                  {on ? (
-                    <div className="px-1.5 pb-1.5">
-                      {templateExprDraft !== null && templateExprDraft !== undefined ? (
-                        <textarea
-                          autoFocus
-                          value={templateExprDraft}
-                          onChange={(e) => onTemplateExprChange?.(e.target.value)}
-                          onBlur={() => onTemplateExprCommit?.()}
-                          rows={2}
-                          data-tv-template-expression="1"
-                          className="mono w-full resize-y rounded border border-input bg-background/60 px-1.5 py-1 text-[10px] leading-relaxed text-foreground focus-visible:border-primary"
-                        />
-                      ) : (
-                        <button
-                          type="button"
-                          data-tv-template-expression-edit="1"
-                          onClick={() => onTemplateExprEdit?.()}
-                          className="rounded border border-border px-1 py-0.5 text-[10px] text-muted-foreground hover:bg-accent"
-                          title="改这条表达式"
-                        >
-                          改表达式
-                        </button>
-                      )}
-                    </div>
-                  ) : null}
-                  {on && renderTemplateEditor ? (
-                    <div className="border-t border-primary/20 px-1.5 pt-1.5 pb-1.5">
-                      {renderTemplateEditor()}
-                    </div>
+                  {/*
+                    ★★ 展开与否 = **独立状态**，不跟"是否选中"绑定。
+
+                      用户第 1 点：「这个自定义的定位不需要在我点击切换到其他
+                      定位后自动收起」。上一版用 `on`（选中态）控制展开，
+                      于是点一下别的候选，正在编辑的变量区就整块消失，
+                      再切回来还得重新找。
+
+                      现在默认展开、切走也不收；只有点「收起/展开」才变。
+                      候选被选中只影响**高亮与保存提交**，不影响这块的可见性。
+                  */}
+                  {templateEditorOpen ? (
+                    <>
+                      <div className="px-1.5 pb-1.5">
+                        {templateExprDraft !== null && templateExprDraft !== undefined ? (
+                          <textarea
+                            autoFocus
+                            value={templateExprDraft}
+                            onChange={(e) => onTemplateExprChange?.(e.target.value)}
+                            onBlur={() => onTemplateExprCommit?.()}
+                            rows={2}
+                            data-tv-template-expression="1"
+                            className="mono w-full resize-y rounded border border-input bg-background/60 px-1.5 py-1 text-[10px] leading-relaxed text-foreground focus-visible:border-primary"
+                          />
+                        ) : (
+                          <button
+                            type="button"
+                            data-tv-template-expression-edit="1"
+                            onClick={() => onTemplateExprEdit?.()}
+                            className="rounded border border-border px-1 py-0.5 text-[10px] text-muted-foreground hover:bg-accent"
+                            title="改这条表达式"
+                          >
+                            改表达式
+                          </button>
+                        )}
+                      </div>
+                      {renderTemplateEditor ? (
+                        <div className="border-t border-border/60 px-1.5 pt-1.5 pb-1.5">
+                          {renderTemplateEditor()}
+                        </div>
+                      ) : null}
+                    </>
                   ) : null}
                 </div>
               );
@@ -364,21 +410,18 @@ const VAR_TOKEN = "{{name}}";
 /**
  * 空的变量定义。
  *
- * ★ `desc` / `pattern` **必须有默认值**（用户要求：「我期望的是有默认值呀，
- *   我可以点击验证直接进行验证」）。
+ * ★ `pattern` 默认留空 —— **不用 `.+`**。
  *
- *   上一版两者都是空串：
- *   · `desc` 空 → 展示时回退成变量名，算能用；
- *   · `pattern` 空 → 虽然"留空 = 整族都算命中"是合法的，但**界面上那个输入框
- *     看起来像没填完**，而当时验证按钮还要求正则非空 → 按钮永远灰着，
- *     人根本点不动验证。用户报的就是这个。
+ *   用户原话：「变量值禁止使用 .+，这个匹配范围太广了」。`.+` 能匹配任何
+ *   非空串，等于不筛，却让人以为"我设了正则"。留空 = **明确的不筛**，
+ *   界面上会显示「不按值过滤，整族都算命中」，人一眼看得见这个事实。
  *
- *   现在给一个**真的能用**的起点：`desc` = 变量名 `name`；
- *   `pattern` = `.+`（匹配任何非空值）。这不是敷衍 —— 整族定位本来就该先
- *   圈出一族再看要不要收紧，`.+` 是那个语义的最小写法。人想筛具体值改掉即可。
+ * ★ 想要一条真的能筛的正则，用卡片上的「按本页取值生成」按钮 ——
+ *   它从眼前这一族真实取值里推（同前缀+数字 / 同形状 / 精确列举），
+ *   推不出来就明说推不出来，**绝不退回一条万能正则**。
  */
 function emptyVariable(): TemplateVariable {
-  return { name: "name", desc: "name", pattern: ".+" };
+  return { name: "name", desc: "name", pattern: "" };
 }
 
 /** 空的模板：给一条 XPath 文本谓词起步（本归档文件名是纯文本节点）。 */
@@ -398,11 +441,13 @@ function fromSuggestion(s: TemplateSuggestion): TemplateFields {
     syntax: s.syntax,
     variable: {
       ...s.variable,
-      // 建议器刻意不给 desc/pattern（它不知道该叫什么、该筛什么），
-      // 但**界面要有默认值**，否则人一打开就是两个空框、点不动验证。
-      // 变量名默认就是 `{{}}` 里那个名字；正则默认 `.+`（先圈族，再收紧）。
+      // 变量名默认就是 `{{}}` 里那个名字。
       desc: s.variable.desc || s.variable.name,
-      pattern: s.variable.pattern || ".+",
+      // ★ 正则**不补默认值**。用户明确禁止 `.+`（匹配范围太广），而
+      //   建议器给的 pattern 是从真实取值推的窄正则；它为空就说明**推不出来**，
+      //   那就诚实地留空（= 不按值过滤），由人点「按本页取值生成」或手填。
+      //   绝不能在这里偷偷塞一条万能正则去"填满空框"。
+      pattern: s.variable.pattern || "",
     },
   };
 }
@@ -533,6 +578,56 @@ function TemplateSection({
    */
   const canProbe = !!composed?.ok && !probing;
 
+  /**
+   * 「按本页取值生成」：从这一族在**当前快照**上的真实取值推一条正则。
+   *
+   * ★ 为什么不自动填：用户明确禁止 `.+`。自动填一条"看起来能筛"的正则比
+   *   留空更危险 —— 人会以为筛过了。所以这是**显式动作**。
+   * ★ 取值来源是**真实 DOM**（`probeTemplate` 已经算好的 `values`），
+   *   不是我们编的样例。推不出来就如实说推不出来，绝不退回万能正则。
+   */
+  const [genBusy, setGenBusy] = useState(false);
+  const [genNote, setGenNote] = useState<{ text: string; cls: string } | null>(null);
+  const runGenPattern = () => {
+    if (!value || !doc || !composed?.ok) return;
+    setGenBusy(true);
+    setGenNote(null);
+    window.setTimeout(() => {
+      const effective: TemplateFields = {
+        ...value,
+        base: composed.base,
+        syntax: composed.syntax,
+      };
+      // 用"不筛"的探针拿到整族真实取值（pattern 置空 = 全收）
+      const raw = probeTemplate(doc, {
+        ...effective,
+        variable: { ...value.variable, pattern: "" },
+      });
+      setGenBusy(false);
+      if (raw.state !== "set" || raw.values.length === 0) {
+        setGenNote({
+          text: raw.state === "unsupported"
+            ? "读不到这一族的取值，无法生成"
+            : "这一族没有可用的取值，无法生成",
+          cls: "text-faint-foreground",
+        });
+        return;
+      }
+      const gen = suggestPatternFor(raw.values);
+      if (!gen) {
+        setGenNote({ text: "取不出能泛化的形态，请手填", cls: "text-faint-foreground" });
+        return;
+      }
+      patchVar({ pattern: gen });
+      setGenNote({
+        text: isLiteralOnly(gen)
+          ? `已按 ${raw.values.length} 个真实取值生成（仅本页有效）`
+          : `已按 ${raw.values.length} 个真实取值生成的泛化式`,
+        cls: isLiteralOnly(gen) ? "text-warning" : "text-success",
+      });
+    }, 0);
+  };
+
   return (
     <div data-tv-template-editor="1">
       <div className="mb-1.5 flex items-center gap-1">
@@ -582,12 +677,60 @@ function TemplateSection({
             value={value.variable.pattern}
             onChange={(e) => patchVar({ pattern: e.target.value })}
             readOnly={readOnly}
-            placeholder="^V\d+$"
+            placeholder="留空 = 不按值过滤"
             data-tv-var-pattern="1"
             className="mono mt-0.5 h-6 w-full rounded border border-input bg-transparent px-1 text-[10px] text-foreground placeholder:text-faint-foreground/60 focus-visible:border-primary read-only:opacity-70"
           />
         </label>
       </div>
+
+      {/*
+        正则的**生成入口**。
+        ★ 为什么不自动填一条：用户明确禁止 `.+`（匹配范围太广）。自动填
+          一条"看起来能筛"的正则，比留空更危险 —— 人会以为筛过了。
+          所以做成**显式动作**：点它，从眼前这一族**真实取值**里推一条；
+          推成什么样、是不是只锁死在这一页，都在下面标出来。
+      */}
+      {readOnly ? null : (
+        <div className="mt-1 flex items-center gap-1">
+          <button
+            type="button"
+            data-tv-var-genpattern="1"
+            disabled={!doc || !composed?.ok || genBusy}
+            onClick={runGenPattern}
+            className="rounded border border-border px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent disabled:opacity-40"
+            title="从这一族在当前快照上的真实取值里推一条正则（不猜语义）"
+          >
+            {genBusy ? "读取中…" : "按本页取值生成"}
+          </button>
+          {genNote ? (
+            <span
+              data-tv-var-genpattern-note="1"
+              className={"text-[10px] leading-snug " + genNote.cls}
+            >
+              {genNote.text}
+            </span>
+          ) : null}
+        </div>
+      )}
+
+      {/*
+        ★ 只锁死在这一页的正则必须**当场标出来**。
+
+          实测（真实归档 10 个 file-name 值）：
+            `^V\d+$`     命中 5/10，但**换一页仍然成立**（真泛化）
+            精确列举     命中 10/10，但**换一批文件立刻漏选**（会过期的正确）
+          两者在界面上都显示「命中 N 个」，不标注的话人会拿后者当长期资产。
+      */}
+      {value.variable.pattern.trim() && isLiteralOnly(value.variable.pattern) ? (
+        <div
+          data-tv-var-literal-only="1"
+          className="mt-1 rounded bg-warning/10 px-1 py-0.5 text-[10px] leading-snug text-warning"
+        >
+          这条正则**只包含当前页的字面值** —— 换一页 / 新增文件就会漏选。
+          想长期用，请改写成能泛化的形态（如 <span className="mono">^V\d+$</span>）。
+        </div>
+      ) : null}
 
       {/*
         ★ 取值位置必须显示出来，但**不给可编辑控件**：它由表达式决定。
@@ -893,6 +1036,15 @@ export function LocatorDetailPanel({
    *   所以点「改表达式」才进入编辑，失焦/回车时提交。
    */
   const [exprDraft, setExprDraft] = useState<string | null>(null);
+  /**
+   * 变量区**是否展开**。
+   *
+   * ★ 默认展开（新建变量就是想立刻填它），且**不跟"是否选中这张卡"绑定**：
+   *   用户第 1 点是「切换定位后不要自动收起」。切走时 `on` 变 false，
+   *   但如果这里跟着变，正在填的变量区会整块消失。
+   * ★ 只在这个面板被关掉/换对象时重置，不因为点别的候选而重置。
+   */
+  const [templateEditorOpen, setTemplateEditorOpen] = useState(true);
   // 换选中项 / 模板被移除时清掉编辑态，避免把上一条的草稿留在新对象上
   useEffect(() => {
     setExprDraft(null);
@@ -908,7 +1060,21 @@ export function LocatorDetailPanel({
       }
       setExprDraft(null);
     },
-    onTemplateExprEdit: () => setExprDraft(template ? template.expression : ""),
+    /*
+      ★ 点「改表达式」= 明确要用这一条，**顺带把它设为选中**。
+
+        实测踩到的 bug：这里只开草稿、不激活，于是改完表达式后
+        `activeCandidate` 还停在上一次选的普通候选上，模板卡片显示为
+        未选中，保存时 template 就**没被提交**（UI 端到端报 active=0、
+        「落盘的数据里有 template」失败）。人改的是模板的表达式，
+        却因为没点卡片本身而丢掉模板，这完全说不通。
+    */
+    onTemplateExprEdit: () => {
+      onPickCandidate?.(TEMPLATE_CANDIDATE_KEY);
+      setExprDraft(template ? template.expression : "");
+    },
+    templateEditorOpen,
+    onToggleTemplateEditor: () => setTemplateEditorOpen((v) => !v),
   };
 
   // 换选中项时重置草稿；同一项被外部更新（比如重新采集）也跟着刷新

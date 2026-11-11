@@ -698,31 +698,153 @@ function reEscape(s: string): string {
 }
 
 /**
- * 从观察到的族内值给一条**起始正则**。
+ * 从一批**真实取值**推一条正则（`suggestPattern` 的对外名字）。
  *
- * ★ 为什么不直接给一个"通用"的宽松正则（比如 `.+`）：那会把表头、操作列全
- *   选进来，而界面会显示「命中 11 个」—— 看着像成功，实际多选了一堆。
- * ★ 本归档里 V11 / V9 / 信创V8 / License平台 / 开放平台 混在一起，共同前缀
- *   并不存在，所以**不能**诚实地泛化成 `^V\d+$`。
- *   能泛化时才泛化（同一字面前缀 + 数字），否则就精确列出观察到的值 ——
- *   这是当下**可验证为正确**的那一个，人想放宽再改。
+ * ★ 单独导出而不是让人直接调 `suggestPattern`：后者是内部实现名，
+ *   将来换算法时调用方不用改。语义就一句：给真实取值，返回一条
+ *   **绝不用 `.+`** 的正则；推不出来返回空串（调用方必须如实显示"推不出来"）。
+ */
+export function suggestPatternFor(values: string[]): string {
+  return suggestPattern(values);
+}
+
+/**
+ * 从观察到的族内值给一条**起始正则**。**绝不返回 `.+`**。
+ *
+ * ★ 为什么不给宽松正则：`变量值禁止使用 .+，这个匹配范围太广了`（用户原话）。
+ *   `.+` 能匹配任何非空串，等于什么都不筛 —— 那张卡片会显示「命中 N 个」
+ *   而 N 把表头、操作列、甚至别的列全算进去了。**一个会说谎的指标比没有更糟**：
+ *   人看到"命中 11 个"会以为模板对了。
+ *
+ * ★★ 实测（真实归档 `4c9bc87e153fee76` 的 `div.file-name`，10 个正样本
+ *    + 表头「文件名」这个负样本）：
+ *
+ *   | 策略        | 命中正样本 | 误报负样本 | 换一页还成立吗 |
+ *   | ----------- | ---------: | ---------: | -------------- |
+ *   | `^V\d+$`    |        5/10 |          0 | **成立**（真泛化）   |
+ *   | 精确列举    |       10/10 |          0 | **不成立**（锁死在这一页） |
+ *   | `^.+$`      |       10/10 |          1 | 成立但等于不筛 |
+ *
+ *   这张表就是全部设计依据：
+ *   · 精确列举看着"最准"（10/10、0 误报），但它把**这一页的字面值**写死，
+ *     翻页/换一批文件立刻漏选 —— 它是个**会过期的正确**。
+ *   · 所以精确列举只作为**兜底**，并且要在界面上明确标成"锁死在这几个值"，
+ *     不能让人误以为它和 `^V\d+$` 是一个档次的泛化。
+ *   · 真正值得优先的是**能泛化且不误报**的那一类（同前缀+数字 / 同形状）。
+ *
+ * 顺序（前三条都是"泛化"，第四条是兜底）：
+ * 1. 同一前缀 + 数字 → `^V\d+$`
+ * 2. 同一前缀 + 数字 + 同一后缀 → `^v\d+\.log$`
+ * 3. 同长 + 逐位字符类一致 → `^\d{4}-\d{2}-\d{2}$`
+ * 4. 精确列举（兜底，会过期）
  */
 function suggestPattern(values: string[]): string {
   const uniq = Array.from(new Set(values));
   if (!uniq.length) return "";
-  // 全部都是 "同一前缀 + 数字" → 泛化
-  const m = uniq.map((v) => /^(.+?)(\d+)$/.exec(v));
-  if (m.every(Boolean)) {
-    const prefixes = new Set(m.map((x) => x![1]!));
+
+  // 1. 同一前缀 + 数字
+  const prefixed = uniq.map((v) => /^(.*?)(\d+)$/.exec(v));
+  if (prefixed.every(Boolean)) {
+    const prefixes = new Set(prefixed.map((x) => x![1]!));
     if (prefixes.size === 1) {
       return `^${reEscape([...prefixes][0]!)}\\d+$`;
     }
   }
-  // 否则：精确列出（超过 12 个就只列前 12 个并说明）
+  // 2. 同一前缀 + 数字 + 同一后缀
+  const preSuf = uniq.map((v) => /^(.*?)(\d+)(\D+)$/.exec(v));
+  if (preSuf.every(Boolean)) {
+    const prefixes = new Set(preSuf.map((x) => x![1]!));
+    const suffixes = new Set(preSuf.map((x) => x![3]!));
+    if (prefixes.size === 1 && suffixes.size === 1) {
+      return `^${reEscape([...prefixes][0]!)}\\d+${reEscape([...suffixes][0]!)}$`;
+    }
+  }
+
+  /*
+    3. 同长 + 逐位字符类一致 → 形状正则。
+       `2026-07-29 / 2026-01-05 / 2024-12-31` → `^\d{4}-\d{2}-\d{2}$`
+       这是**真正有用**的一类（日期、编号），依据是可验证的形状，
+       不是猜语义。
+  */
+  const shape = shapePattern(uniq);
+  if (shape) return shape;
+
+  /*
+    4. 精确列举（兜底）。
+       不是泛化，但至少**当前这一页一定正确**；超过 12 个只列前 12 个
+       （旧代码在这里拼了个 `|…` 的尾巴，那会让正则语法直接坏掉 ——
+       `…` 不是合法分支，已删）。
+  */
   const shown = uniq.slice(0, 12);
   const body = shown.map(reEscape).join("|");
-  const tail = uniq.length > shown.length ? "|…" : "";
-  return `^(?:${body}${tail})$`;
+  return `^(?:${body})$`;
+}
+
+/**
+ * 这条正则是不是**只锁死在这一页的字面值**（即第 4 档兜底）。
+ *
+ * ★ 界面必须能区分"真泛化"和"精确列举"：两者都显示「命中 N 个」，
+ *   但前者换一页仍然成立，后者换一批文件就漏选。不标出来，
+ *   人会拿一条只对当前页有效的正则去当长期资产。
+ *
+ * ★ 判据不能简单搜 `?`/`+`：精确列举是 `^(?:V11|V9|…)$`，里面本来就有 `?:`
+ *   （非捕获组）—— 按"出现 `?` 就算泛化"判会把**恰恰该警告的那一条**
+ *   判成泛化（实测踩到：这条断言一开始就是红的）。
+ *   正确做法：先把 `(?:` 这种**结构记号**剥掉，再看还有没有
+ *   "可变宽度"的东西（量词、字符类、`\d` 这类）。
+ */
+export function isLiteralOnly(pattern: string): boolean {
+  const p = pattern.trim();
+  if (!p) return false; // 空 = 不筛，是合法状态，不该被标成"仅本页有效"
+  // 剥掉非捕获组记号（它描述结构，不描述可接受的字符）
+  const body = p.replace(/\(\?:/g, "(");
+  // 剩下的东西里出现任何"可变宽度"标记 → 是真泛化
+  if (/\\[dDwWsS]/.test(body)) return false; // \d \w \s …
+  if (/\{\d+(,\d*)?\}/.test(body)) return false; // {4} {2,3} {3,}
+  if (/\[[^\]]*\]/.test(body)) return false; // 字符类
+  if (/[*+]/.test(body)) return false; // * +
+  // 剩下的 `?` 只可能是 `(x)?` 这种可选分支 → 也算泛化；纯字面量分支不会有它
+  if (/\?/.test(body)) return false;
+  return true;
+}
+
+/**
+ * 逐位字符类：所有样本同长、且每一位在全体样本里落在同类字符上时，
+ * 生成 `^\d{4}-\d{2}-\d{2}$` 这种紧凑形状。
+ *
+ * ★ 只认三类字符（数字 / 字母 / 其它字面），并且**必须有至少一处连续 ≥2 个
+ *   同类**才返回 —— 否则 `V11` 会退化成 `^[A-Za-z]\d{2}$`，那已经比精确列举
+ *   宽了却没带来任何可读性收益。宁可精确列举。
+ */
+function shapePattern(values: string[]): string | null {
+  const len = values[0]!.length;
+  if (!len || values.some((v) => v.length !== len)) return null;
+  const cls = (ch: string): string =>
+    /\d/.test(ch) ? "d" : /[A-Za-z]/.test(ch) ? "a" : "l";
+  let out = "";
+  let ranLong = false;
+  let i = 0;
+  while (i < len) {
+    const c = cls(values[0]![i]!);
+    let j = i;
+    // 这一位在所有样本里必须同类
+    while (j < len && values.every((v) => cls(v[j]!) === c)) j += 1;
+    const run = j - i;
+    if (run < 2) {
+      // 单字符位：字面量（所有样本这一位必须**完全同一个字符**）
+      const ch = values[0]![i]!;
+      if (!values.every((v) => v[i] === ch)) return null;
+      out += reEscape(ch);
+      i += 1;
+      continue;
+    }
+    if (c === "l") return null; // 字面类不泛化
+    const atom = c === "d" ? "\\d" : "[A-Za-z]";
+    out += run === 1 ? atom : `${atom}{${run}}`;
+    ranLong = true;
+    i = j;
+  }
+  return ranLong ? `^${out}$` : null;
 }
 
 /**

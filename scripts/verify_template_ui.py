@@ -147,12 +147,16 @@ def _run() -> int:
                     print("== 3d. 变量名称 / 正则的默认值 ==")
                     dv = page.locator("[data-tv-var-desc]").first.input_value()
                     pv = page.locator("[data-tv-var-pattern]").first.input_value()
-                    ok(dv != "", "★ 变量名称有默认值", repr(dv))
-                    ok(pv != "", "★ 正则表达式有默认值", repr(pv))
+                    ok(dv != "", "★ 变量名称有默认值（= {{}} 里的变量名）", repr(dv))
+                    # ★ 正则**故意**默认留空：用户明确禁止 `.+`（匹配范围太广）。
+                    #   自动填一条"看起来能筛"的正则比留空更危险 —— 人会以为筛过了。
+                    #   留空 = 明确的不筛，界面上写清楚这个事实。
+                    ok(pv == "", "★ 正则默认留空（禁止 .+，留空 = 不按值过滤）", repr(pv))
+                    ok(".+" not in pv, "★★ 默认值里绝不出现 .+", repr(pv))
                     probe_disabled = page.locator(
                         "[data-tv-template-probe]").first.get_attribute("disabled")
                     ok(probe_disabled is None,
-                       "★★ 一打开就能点验证（默认值齐全，按钮不灰）",
+                       "★★ 正则为空也能点验证（按钮不灰）",
                        f"disabled={probe_disabled}")
 
                     # ---------------------------------------------------------
@@ -209,40 +213,37 @@ def _run() -> int:
                            "★ 新建变量后默认就选中模板那一行（用户确认的默认）")
                         ok(page.locator("[data-tv-candidate-template-badge]").count() == 1,
                            "模板候选带「整族」标记（不冒充 CSS 候选的绿勾）")
-                        # ★ 互斥：选别的候选后，模板卡片收起（不再显示编辑器）
+                        # ★ 用户第 1 点：「这个自定义的定位不需要在我点击切换到
+                        #   其他定位后自动收起」。切走再切回，变量区必须还在。
                         others = page.locator(
                             '[data-tv-candidate][data-tv-candidate-template="0"]')
-                        ok(others.count() > 0, "还有普通 CSS 候选可以切过去",
-                           f"count={others.count()}")
-                        if others.count() > 0:
-                            others.first.click()
-                            page.wait_for_timeout(500)
-                            ok(page.locator("[data-tv-template-editor]").count() == 0,
-                               "★ 选中普通候选后模板编辑器收起（互斥可见）")
-                            ok(tpl_cand.first.get_attribute(
-                                "data-tv-candidate-active") == "0",
-                               "★ 模板那一行不再处于选中态")
-                            # ★★ 用户第 2 点：没选中**不许亮蓝边框**。
-                            #   上一版模板行即使没选中也是 primary 色调，
-                            #   和选中态几乎一样，人分不清"当前用的是哪一条"。
-                            border = page.evaluate(
-                                """() => {
-                                    const el = document.querySelector('[data-tv-candidate-template="1"]');
-                                    if (!el) return null;
-                                    const cs = getComputedStyle(el);
-                                    return { bc: cs.borderTopColor, bg: cs.backgroundColor };
-                                }"""
-                            )
-                            ok(bool(border), "读到未选中模板行的样式")
-                            if border:
-                                # 未选中时不应是 primary 蓝（rgb 里蓝分量不应显著高于红）
-                                ok("123, 116" not in border["bc"] and "59, 130" not in border["bc"],
-                                   "★★ 未选中的模板行不是亮蓝色边框", str(border))
-                            # 切回模板，后续按模板路径保存
-                            # ★ 必须重新取一次定位器：旧 ElementHandle 已经指向
-                            #   被 React 替换掉的节点，点它是"点了没反应"。
-                            page.locator('[data-tv-candidate-template="1"]').first.click()
-                            page.wait_for_timeout(500)
+                        others.first.click()
+                        page.wait_for_timeout(500)
+                        ok(page.locator("[data-tv-template-editor]").count() > 0,
+                           "★★ 切到别的候选后变量区**不收起**（用户第 1 点）")
+                        ok(page.locator('[data-tv-candidate-template="1"]').first
+                           .get_attribute("data-tv-candidate-active") == "0",
+                           "★ 模板那一行不再处于选中态")
+                        # ★★ 用户第 2 点：没选中**不许亮蓝边框**。
+                        #   上一版模板行即使没选中也是 primary 色调，
+                        #   和选中态几乎一样，人分不清"当前用的是哪一条"。
+                        border = page.evaluate(
+                            """() => {
+                                const el = document.querySelector('[data-tv-candidate-template="1"]');
+                                if (!el) return null;
+                                const cs = getComputedStyle(el);
+                                return { bc: cs.borderTopColor, bg: cs.backgroundColor };
+                            }"""
+                        )
+                        ok(bool(border), "读到未选中模板行的样式")
+                        if border:
+                            ok("123, 116" not in border["bc"] and "59, 130" not in border["bc"],
+                               "★★ 未选中的模板行不是亮蓝色边框", str(border))
+                        # 切回模板，后续按模板路径保存
+                        # ★ 必须重新取一次定位器：旧 ElementHandle 已经指向
+                        #   被 React 替换掉的节点，点它是"点了没反应"。
+                        page.locator('[data-tv-candidate-template="1"]').first.click()
+                        page.wait_for_timeout(500)
 
                     # 表达式在卡片里：先点「改表达式」进入编辑态再填
                     page.locator('[data-tv-candidate-template="1"]').first.click()
@@ -290,6 +291,17 @@ def _run() -> int:
                     expr.fill('div.file-name[title="{{file}}"]')
                     expr.blur()
                     page.wait_for_timeout(600)
+                    print("       改表达式后状态：", page.evaluate(
+                        """() => {
+                            const el = document.querySelector('[data-tv-candidate-template="1"]');
+                            return {
+                                active: el ? el.getAttribute('data-tv-candidate-active') : null,
+                                cntTpl: document.querySelectorAll('[data-tv-candidate-template="1"]').length,
+                                editorOpen: document.querySelectorAll('[data-tv-template-editor]').length,
+                                draftOpen: document.querySelectorAll('textarea[data-tv-template-expression]').length,
+                            };
+                        }"""
+                    ))
                     desc_ph2 = page.locator("[data-tv-var-desc]").first.get_attribute(
                         "placeholder")
                     ok(desc_ph2 == "file",
@@ -298,9 +310,15 @@ def _run() -> int:
                     #   实测踩到：一开始拿表达式字符串当候选标识，改一次表达式
                     #   选中值就失配 → 模板被静默判成「未选用」，保存时凭空丢失。
                     #   修法是给模板一个与内容无关的稳定标识。
-                    ok(page.locator('[data-tv-candidate-template="1"]').first.get_attribute(
-                        "data-tv-candidate-active") == "1",
-                       "★ 改完表达式，模板仍是选中态（标识与内容无关）")
+                    act_after = page.evaluate(
+                        """() => {
+                            const el = document.querySelector('[data-tv-candidate-template="1"]');
+                            return el ? el.getAttribute('data-tv-candidate-active') : null;
+                        }"""
+                    )
+                    ok(act_after == "1",
+                       "★ 改完表达式，模板仍是选中态（标识与内容无关）",
+                       f"active={act_after}")
                     # 改回 name，后续按已知形态走
                     page.locator('[data-tv-candidate-template="1"]').first.click()
                     page.wait_for_timeout(200)
@@ -317,6 +335,28 @@ def _run() -> int:
                     # 真实取值里有 V11 / V9 / V8 / V10 / V12，且有个表头「文件名」没有 title
                     page.locator("[data-tv-var-pattern]").first.fill("^V\\d+$")
                     page.wait_for_timeout(400)
+
+                    # ---------------------------------------------------------
+                    # ★★ 正则生成：显式按钮 + 绝不用 .+ + 会过期必须标出来
+                    # ---------------------------------------------------------
+                    print("== 3f. 按本页取值生成正则 ==")
+                    gen_btn = page.locator("[data-tv-var-genpattern]")
+                    ok(gen_btn.count() == 1, "有「按本页取值生成」按钮", str(gen_btn.count()))
+                    if gen_btn.count() == 1:
+                        ok(gen_btn.first.get_attribute("disabled") is None,
+                           "按钮可点（能读到本页取值）")
+                        gen_btn.first.click()
+                        page.wait_for_timeout(1500)
+                        gen_val = page.locator("[data-tv-var-pattern]").first.input_value()
+                        print(f"       生成的：{gen_val!r}")
+                        ok(gen_val != "", "★ 生成出了非空正则")
+                        ok(gen_val != ".+" and ".+" not in gen_val,
+                           "★★ 绝不生成 .+（用户明确禁止）", gen_val)
+                        # 真实归档里 10 个 file-name 值没有共同前缀 →
+                        # 诚实结果是"精确列举"，必须被标成仅本页有效
+                        ok(page.locator("[data-tv-var-literal-only]").count() == 1,
+                           "★★ 精确列举被标成「仅本页有效」（不会过期而无人知）",
+                           gen_val[:80])
                     page.locator("[data-tv-template-probe]").first.click()
                     # ★ 探针是"按钮 → setTimeout(0) → 同步求值 → 回报 → 画布重画"
                     #   的链路，家族框比回执晚一拍。只等固定毫秒会在徽章出现前
