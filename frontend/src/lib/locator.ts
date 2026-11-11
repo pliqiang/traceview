@@ -123,7 +123,15 @@ export type LocatorBasis =
   /** 祖先作用域 + 自身 class */
   | "scoped"
   /** 只能靠位置序号 */
-  | "positional";
+  | "positional"
+  /**
+   * 变量模板：一条表达式 + 一个正则覆盖**一整族**元素。
+   *
+   * ★ 它不是"一条 CSS"，求值方式也不同（要按变量绑定后逐实例验），
+   *   所以单列一种 basis —— 界面上必须能和普通候选区分开，
+   *   否则人会以为"点它就能拿到一条可移植选择器"。
+   */
+  | "template";
 
 /**
  * 置信度规则（0–100）。
@@ -143,6 +151,10 @@ const BASE_SCORE: Record<LocatorBasis, number> = {
   class: 70,
   scoped: 60,
   positional: 25,
+  // ★ 模板的分数由 `templateAsCandidate` 直接给，不走这条表。
+  //   留一个值是为了让 `Record` 完整（漏一个键 TS 会在别处报错，
+  //   而不是在运行时静默算出 NaN）。
+  template: 90,
 };
 
 /** 从选择器字符串反推它是靠什么成立的。 */
@@ -191,6 +203,7 @@ export function confidenceOf(selector: string): { score: number; basis: LocatorB
     class: "唯一 class",
     scoped: "祖先作用域",
     positional: "只能靠位置",
+    template: "变量模板",
   };
   return {
     score: Math.max(0, Math.min(100, score)),

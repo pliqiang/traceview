@@ -70,6 +70,13 @@ export interface ComposeOk {
    * 明说推不出来，**不能**退回"猜一个属性名"。
    */
   valueExpr: string;
+  /**
+   * 从表达式里读出的变量名（`{{file}}` → `file`）。
+   *
+   * ★ 上层保存时用它，不要再用 `variable.name` —— 两者一旦不一致，
+   *   服务端的「占位符恰好一次」校验会 422，而界面看不出原因。
+   */
+  token: string;
 }
 export interface ComposeErr {
   ok: false;
@@ -117,11 +124,83 @@ export const MAX_TEMPLATE_HITS = 200;
 // 语法判别
 // ---------------------------------------------------------------------------
 
+/**
+ * 表达式里那个占位符的**变量名**（`{{file}}` → `file`）。
+ *
+ * ★ 为什么不固定成 `name`：变量名是人在写表达式时自己决定的，
+ *   再让他到另一个输入框里把同一个词抄一遍，就是纯粹的重复劳动，
+ *   而且会制造"表达式里写 `{{file}}`、变量标识却是 `name`"这种
+ *   自相矛盾的数据 —— 服务端的「占位符恰好一次」校验会直接 422。
+ *   所以变量名**从表达式里读**，只有一个真源。
+ *
+ * ★ 读不到（表达式里还没有 `{{...}}`）才退回 `fallback`，让上层能给出
+ *   「占位符缺失」这类可读的错误，而不是拿一个不存在的 token 去找。
+ */
+export function tokenOf(expression: string, fallback = "name"): string {
+  const m = /\{\{\s*([A-Za-z_][\w-]*)\s*\}\}/.exec(expression);
+  return m ? m[1]! : fallback;
+}
+
+/**
+ * 「变量名称」的**实际展示值**。
+ *
+ * ★ 默认就是 `{{}}` 里那个变量名（用户的原话：「既然是使用 `{{}}` 拼凑的，
+ *   那么就默认将 `{{}}` 中的变量名填写」）。留空时用它，不是留空就留空。
+ * ★ 它是纯注释、不参与匹配，所以派生值**永远非空**，不会阻断保存
+ *   （实测踩到：默认空串 + 后端 min_length=1 → 点保存直接 422）。
+ */
+export function varDesc(tpl: { expression: string; variable: TemplateVariable }): string {
+  return tpl.variable.desc.trim() || tokenOf(tpl.expression, tpl.variable.name);
+}
+
 /** `//a[...]` / `./x` / `(//a)[...]` / `xpath=//a` 都算 XPath；其余 CSS。 */
 export function detectSyntax(expression: string): TemplateSyntax {
   const s = expression.trim();
   return /^(xpath=|\/\/|\.\/|\(\s*\/\/)/i.test(s) ? "xpath" : "css";
 }
+
+/**
+ * 模板候选的**稳定标识**。
+ *
+ * ★ 不要用表达式字符串当标识：改表达式会让"选中值"和"新表达式"不再相等，
+ *   于是模板被静默判成「未选用」，人只改了个选择器、保存时模板就丢了
+ *   （实测踩到：UI 端到端报 `tplActive: '0'`）。选择必须与内容无关。
+ */
+export const TEMPLATE_CANDIDATE_KEY = "template:__self__";
+
+/**
+ * 把模板**折成一条候选**，让它和普通候选在同一个列表里被选择。
+ *
+ * ★ 为什么必须这么做（用户指出的问题）：上一版模板是**平行于候选**的第二块
+ *   UI，于是"保存时到底存哪一条"变成两套互不知情的数据。用户的原话是
+ *   「不保存时是不是就会保留两种定位导致问题」—— 正是。
+ *   现在模板就是候选里的一行：选中它 = 用模板；选别的 = 用那条 CSS。
+ *   `template` 字段只在"选中模板那一条"时才随保存提交，二者**互斥**
+ *   （见 `LocatorDetailPanel` 的 `tplActive`）。
+ *
+ * ★ 置信度给 90 而不是 100：它能覆盖整族、天然抗重排（比任何单条 nth 强），
+ *   但它的匹配是**集合**语义、且正则留空时会比单条宽 —— 给满分等于宣称
+ *   它和"唯一命中一个元素"等价，那是不诚实的。
+ */
+export function templateAsCandidate(tpl: TemplateFields): {
+  locator: string;
+  confidence: number;
+  basis: "template";
+  why: string;
+  /** 展示用的表达式（`locator` 是稳定标识，不能拿去求值）。 */
+  display: string;
+} {
+  return {
+    locator: TEMPLATE_CANDIDATE_KEY,
+    confidence: 90,
+    basis: "template",
+    display: tpl.expression,
+    why: tpl.variable.pattern.trim()
+      ? `模板 · 覆盖整族（正则 /${tpl.variable.pattern}/）`
+      : "模板 · 覆盖整族（不按值过滤）",
+  };
+}
+
 
 // ---------------------------------------------------------------------------
 // 括号感知扫描：找出末尾那个含 {{name}} 的顶层方括号组
@@ -259,7 +338,17 @@ export function composeTemplate(
   expression: string,
   variable: TemplateVariable,
 ): ComposeResult {
-  const token = `{{${variable.name}}}`;
+  /*
+    ★ 变量名**从表达式里读**，不用 `variable.name` 当权威。
+
+      理由（用户指出的）：变量名是人在写 `{{file}}` 时自己决定的，再让他到
+      另一个输入框里抄一遍，纯粹是重复劳动，还会制造"表达式写 `{{file}}`、
+      变量标识却是 `name`"这种自相矛盾的数据（服务端会 422）。
+      所以这里以表达式为唯一真源；`variable.name` 只在表达式里**没有**占位符
+      时兜底，好让错误消息能说清"你缺了占位符"而不是拿错 token 去找。
+  */
+  const resolved = tokenOf(expression, variable.name);
+  const token = `{{${resolved}}}`;
   const count = expression.split(token).length - 1;
   /*
     ★ 这条「恰好一次」是**纵深防御**，不是当前用例集里唯一能拦它的守卫：
@@ -301,7 +390,7 @@ export function composeTemplate(
   const groupContent = expression.slice(group.start + 1, group.end - 1);
   const valueExpr = deriveValueExpr(groupContent, token, syntax);
 
-  return { ok: true, base, syntax, valueExpr };
+  return { ok: true, base, syntax, valueExpr, token: resolved };
 }
 
 /**
@@ -467,14 +556,28 @@ export function probeTemplate(doc: Document | null, fields: TemplateFields): Tem
   }
 
   let re: RegExp | null = null;
-  try {
-    re = new RegExp(fields.variable.pattern);
-  } catch (e) {
-    return {
-      ...empty(`正则无效：${(e as Error)?.message ?? String(e)}`),
-      state: "unsupported",
-    };
+  if (fields.variable.pattern.trim()) {
+    try {
+      re = new RegExp(fields.variable.pattern);
+    } catch (e) {
+      return {
+        ...empty(`正则无效：${(e as Error)?.message ?? String(e)}`),
+        state: "unsupported",
+      };
+    }
   }
+  /*
+    ★ 正则留空 = **不额外过滤，整族都算命中**。
+
+      为什么这是合法状态而不是"没填完"：表达式本身已经把这一族收窄了
+      （`div.file-name[title="{{name}}"]` 的 base 就是 `div.file-name`），
+      再强制填一条正则是**形式主义** —— 人只能写 `^.+$`，一个什么都不筛的
+      正则，而它会让人误以为"不写正则就不成立"。
+
+      实测踩到：新建模板时 pattern 默认为空，而后端当时是 min_length=1，
+      **保存直接 422**，界面上却看不出任何提示。留空合法才是诚实的契约。
+  */
+  const hasPattern = !!re;
 
   const parsed = parsedFor(effective);
   const result = evaluateAll(doc, parsed);
@@ -513,13 +616,15 @@ export function probeTemplate(doc: Document | null, fields: TemplateFields): Tem
       seenValues.add(value);
       values.push(value);
     }
-    if (re?.test(value)) candidates.push({ el, value });
+    if (!hasPattern || re!.test(value)) candidates.push({ el, value });
   }
 
   if (candidates.length === 0) {
-    const why = unreadable
-      ? `集合里有 ${values.length} 个值，正则 /${fields.variable.pattern}/ 没选中任何；另有 ${unreadable} 个取不到值`
-      : `集合里有 ${values.length} 个值，正则 /${fields.variable.pattern}/ 没选中任何`;
+    const why = hasPattern
+      ? unreadable
+        ? `集合里有 ${values.length} 个值，正则 /${fields.variable.pattern}/ 没选中任何；另有 ${unreadable} 个取不到值`
+        : `集合里有 ${values.length} 个值，正则 /${fields.variable.pattern}/ 没选中任何`
+      : `集合里的 ${visible} 个节点全部取不到变量值`;
     return empty(why, { total, visible, values, unreadable, valueExpr: composed.valueExpr });
   }
 

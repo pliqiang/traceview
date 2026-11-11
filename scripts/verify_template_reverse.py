@@ -78,6 +78,30 @@ CASES: list[tuple[str, str, str, bool]] = [
         r"const fn = /^((?:contains|starts-with)\s*\([\s\S]+?),$/.exec(left);",
         True,
     ),
+    # -----------------------------------------------------------------
+    # 本轮新增：变量名以表达式为唯一真源。
+    #
+    # ★ 这一条错了会怎样：`variable.name` 和表达式里的 `{{...}}` 不一致，
+    #   服务端「占位符恰好一次」校验 422，而界面全场变绿 —— 最难查的那种。
+    # -----------------------------------------------------------------
+    (
+        "变量名不再从表达式读（退回 variable.name 当权威）",
+        "const resolved = tokenOf(expression, variable.name);",
+        "const resolved = variable.name;",
+        True,
+    ),
+    (
+        "变量名称不再回退到 {{}} 里的变量名（留空就留空）",
+        "return tpl.variable.desc.trim() || tokenOf(tpl.expression, tpl.variable.name);",
+        "return tpl.variable.desc.trim();",
+        True,
+    ),
+    (
+        "模板候选的置信度给满分（宣称集合等价于唯一命中）",
+        "confidence: 90,",
+        "confidence: 100,",
+        True,
+    ),
 ]
 
 

@@ -455,19 +455,25 @@ class TemplateVariableBody(BaseModel):
       同一个"这种不可能自查的错误。前端 ``deriveValueExpr`` 从表达式反推，
       推不出来就如实报"判不了"。
 
-    ★ ``pattern`` 只有正则，没有「等于某个值」：这个功能就是用来匹配多个的，
-      留一个单值模式等于给「定位一个元素」开第二条路（已经有了 ``selector``）。
+    ★ ``pattern`` 可以**留空** = 不额外过滤，整族都算命中。
+      这条不变量是"留空"而不是"必填"，因为：
+      · 表达式本身已经能唯一描述这一族（``div.file-name[title="{{name}}"]``
+        里 base 已经收窄到这一族了）；
+      · 强制填正则会让"我只想圈出这一族、不想再按值筛"变成必须写 `^.+$`——
+        一个形式主义的字段，而它会让人以为"不写正则就不成立"。
+      实测踩到：新建模板默认 pattern 为空，后端 min_length=1 → **保存直接 422**，
+      而界面上没有任何提示。留空合法才是诚实的契约。
 
-    ★ 刻意**不**在这里重算 ``base`` / ``syntax`` / ``valueExpr`` —— 那是前端
-      ``composeTemplate`` 的唯一真源。服务端再实现一遍派生规则，就会出现
-      两套规则漂移（正是指纹层刻意避免的那个坑）。
+    ★ ``desc`` 也允许留空：前端会用「取值位置 + base」自动派生出
+      ``title 上的 name`` 这类说明。它只是给人看的注释，不是匹配条件 ——
+      拿它当必填，等于让一个纯注释字段阻断保存。
     """
 
     name: str = Field(min_length=1, max_length=32)
-    #: 取值来源的**语义说明**（原来叫 label）。人工必填。
-    desc: str = Field(min_length=1, max_length=80)
-    #: 正则源码（JS 语法）。前端用 ``new RegExp(pattern)`` 直接构造。
-    pattern: str = Field(min_length=1, max_length=200)
+    #: 取值来源的**语义说明**（原来叫 label）。留空 → 前端自动派生。
+    desc: str = Field(default="", max_length=80)
+    #: 正则源码（JS 语法）。留空 = 不额外过滤，整族都算命中。
+    pattern: str = Field(default="", max_length=200)
 
     model_config = {"extra": "forbid"}
 

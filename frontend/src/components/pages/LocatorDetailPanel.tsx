@@ -17,6 +17,8 @@ import { REGION_COLOR, REGION_LABEL } from "@/lib/regions";
 import {
   composeTemplate,
   probeTemplate,
+  templateAsCandidate,
+  TEMPLATE_CANDIDATE_KEY,
   type TemplateProbe,
   type TemplateSuggestion,
 } from "@/lib/template-locator";
@@ -92,7 +94,7 @@ function LocatorCandidates({
   return (
     <div className="mb-2">
       <div className="mb-1 flex items-baseline gap-1 text-2xs text-faint-foreground">
-        <span>定位（标准 CSS，可拿去别处用）</span>
+        <span>定位（选一条）</span>
         <span className="flex-1" />
         {cands.length > 1 ? (
           <span className="text-[10px] text-faint-foreground/70">{cands.length} 条备选</span>
@@ -111,6 +113,7 @@ function LocatorCandidates({
           {cands.map((c, i) => {
             const on = c.locator === picked;
             const pr = probeOf(c.locator);
+            const isTpl = c.basis === "template";
             return (
               <button
                 key={c.locator}
@@ -118,13 +121,21 @@ function LocatorCandidates({
                 data-tv-candidate={i}
                 data-tv-candidate-active={on ? "1" : "0"}
                 data-tv-candidate-probe={pr?.state ?? ""}
+                // ★ 模板那一行单独标出来：它的求值方式和 CSS 候选不同
+                //   （集合 + 变量绑定），界面上要能区分，否则人以为拿到的是
+                //   "一条可移植选择器"。
+                data-tv-candidate-template={isTpl ? "1" : "0"}
                 onClick={() => onPickCandidate?.(c.locator)}
                 title={pr ? PROBE_LABEL[pr.state].hint : c.why}
                 className={
                   "block w-full rounded border px-1.5 py-1 text-left transition-colors " +
                   (on
-                    ? "border-primary/60 bg-primary/10"
-                    : "border-border bg-background/40 hover:bg-accent/60")
+                    ? isTpl
+                      ? "border-primary/60 bg-primary/10 ring-1 ring-primary/30"
+                      : "border-primary/60 bg-primary/10"
+                    : isTpl
+                      ? "border-primary/30 bg-primary/5 hover:bg-primary/10"
+                      : "border-border bg-background/40 hover:bg-accent/60")
                 }
               >
                 <span className="flex items-center gap-1">
@@ -150,10 +161,20 @@ function LocatorCandidates({
                     {c.why}
                   </span>
                   {/*
-                    探针结论：**没有结论时什么都不显示**。
-                    先给一个看起来对的状态、之后再改成错的，比一直等着更糟。
+                    模板那一行不显示 CSS 探针结论：探针验的是"这条 CSS 能不能
+                    唯一命中这个元素"，而模板的命运由它自己的「验证」按钮决定
+                    （集合命中数 + 正则过滤）。把两套结论混在一行，
+                    会让人以为"绿勾 = 模板可用"。
                   */}
-                  {pr ? (
+                  {isTpl ? (
+                    <span
+                      data-tv-candidate-template-badge="1"
+                      className="shrink-0 rounded bg-primary/20 px-1 text-[10px] font-medium text-primary"
+                      title="集合定位：一条表达式覆盖整族，按变量绑定后逐实例验"
+                    >
+                      整族
+                    </span>
+                  ) : pr ? (
                     <span
                       data-tv-probe={pr.state}
                       className={
@@ -167,7 +188,8 @@ function LocatorCandidates({
                   {on ? <Check className="h-2.5 w-2.5 shrink-0 text-primary" /> : null}
                 </span>
                 <span className="mono mt-0.5 block break-all text-[10px] leading-relaxed text-foreground/90 select-all">
-                  {c.locator}
+                  {/* ★ 模板行显示的是**表达式**，不是它的稳定标识（标识是内部用的）。 */}
+                  {isTpl ? (c as { display?: string }).display ?? c.locator : c.locator}
                 </span>
               </button>
             );
@@ -235,7 +257,13 @@ function LocatorCandidates({
  */
 const VAR_TOKEN = "{{name}}";
 
-/** 空的变量定义：名称故意留空，强制人填写语义。 */
+/**
+ * 空的变量定义。
+ *
+ * ★ `desc` 留空但**不再是"必填"**：展示时用 `varDesc()` 回退到
+ *   `{{}}` 里那个变量名（用户明确要求）。留空只是"我没想法，就用变量名"，
+ *   不是一个需要人补的窟窿 —— 它曾经是必填，结果默认空串直接让保存 422。
+ */
 function emptyVariable(): TemplateVariable {
   return { name: "name", desc: "", pattern: "" };
 }
@@ -285,6 +313,8 @@ function TemplateSection({
   archiveKey,
   doc,
   onProbe,
+  active,
+  onActivate,
 }: {
   value: TemplateFields | null;
   onChange: (v: TemplateFields | null) => void;
@@ -294,6 +324,15 @@ function TemplateSection({
   doc?: Document | null;
   /** 集合探针回执（画家族框用），由调用方按同一份 doc 现算。 */
   onProbe?: (r: { fields: TemplateFields; probe: TemplateProbe }) => void;
+  /**
+   * 「候选列表里选中的是模板那一行」。
+   *
+   * ★ 模板和普通候选**互斥**（用户指出的问题：不选的话会同时保留两套定位）。
+   *   这一节仍然是编辑模板的地方（表达式/正则只在这里填），但**只有它被选中时
+   *   才会随保存提交**。没选中时顶部给一个「用这条」按钮，一键切过去。
+   */
+  active?: boolean;
+  onActivate?: () => void;
 }) {
   const [probing, setProbing] = useState(false);
   const [localProbe, setLocalProbe] = useState<TemplateProbe | null>(null);
@@ -383,7 +422,27 @@ function TemplateSection({
       <div className="mb-1.5 flex items-center gap-1">
         <span className="text-2xs font-medium text-primary">模板 / 变量</span>
         <span data-tv-template-badge="1" className="rounded bg-primary/15 px-1 text-[10px] text-primary">模板</span>
+        {active === false ? (
+          <span
+            data-tv-template-inactive="1"
+            className="rounded bg-accent px-1 text-[10px] text-muted-foreground"
+            title="现在选中的是别的候选。只有选中模板那一行，保存时才会带上模板"
+          >
+            未选用
+          </span>
+        ) : null}
         <span className="flex-1" />
+        {readOnly || active !== false ? null : (
+          <button
+            type="button"
+            data-tv-template-activate="1"
+            onClick={onActivate}
+            className="rounded bg-primary/15 px-1 py-0.5 text-[10px] text-primary hover:bg-primary/25"
+            title="改用这一条（同时取消单元素候选的选择）"
+          >
+            用这条
+          </button>
+        )}
         {readOnly ? null : (
           <button
             type="button"
@@ -419,7 +478,9 @@ function TemplateSection({
             value={value.variable.desc}
             onChange={(e) => patchVar({ desc: e.target.value })}
             readOnly={readOnly}
-            placeholder="文件名"
+            // ★ 留空 = 用 `{{}}` 里那个变量名（用户要求）。所以占位符显示
+            //   实际会生效的值，而不是一句空话。
+            placeholder={composed?.ok ? composed.token : "name"}
             data-tv-var-desc="1"
             className="mt-0.5 h-6 w-full rounded border border-input bg-transparent px-1 text-[10px] text-foreground placeholder:text-faint-foreground/60 focus-visible:border-primary read-only:opacity-70"
           />
@@ -680,21 +741,34 @@ export function LocatorDetailPanel({
   };
 
   /**
-   * 这条定位的候选。
+   * 这条定位的候选 + **模板那一行**。
    *
    * - 未保存行：`staged.locator_candidates`（采集那一刻算的，在内存里）；
-   * - 已保存行：调用方按当前快照现算后传进来（`locators.json` 里没有候选，
-   *   这一轮也不打算动存储契约）。
+   * - 已保存行：调用方按当前快照现算后传进来（`locators.json` 里没有候选）。
    * 都没有时**不造一条假的**：返回空列表，由 `LocatorCandidates` 明说原因。
+   *
+   * ★ 模板是候选里的**一行**，不是平行于候选的第二块（用户指出的问题：
+   *   「不保存时是不是就会保留两种定位导致问题」）。它排在最前，因为
+   *   「覆盖整族」通常比任意一条单元素 CSS 更值得先选。
+   * ★ 模板那一行**只在真有模板时**才出现：没加变量就没这一行，
+   *   不会凭空多一个"点了没反应"的选项。
    */
   const cands: LocatorCandidate[] = (() => {
     const source = staged ? (staged.locator_candidates ?? []) : (candidates ?? []);
-    if (source.length > 0) return source;
-    if (staged) {
-      const one = staged.locator || staged.selector;
-      return one ? [{ locator: one, confidence: 50, basis: "class" as const, why: "唯一可用定位" }] : [];
-    }
-    return [];
+    const base: LocatorCandidate[] =
+      source.length > 0
+        ? source
+        : staged
+          ? (() => {
+              const one = staged.locator || staged.selector;
+              return one
+                ? [{ locator: one, confidence: 50, basis: "class" as const, why: "唯一可用定位" }]
+                : [];
+            })()
+          : [];
+    if (!template) return base;
+    const tplRow = templateAsCandidate(template);
+    return [tplRow, ...base.filter((c) => c.locator !== tplRow.locator)];
   })();
 
   /**
@@ -703,8 +777,23 @@ export function LocatorDetailPanel({
    * ★ 受控优先：调用方给了 `activeCandidate` 就听它的 —— 它要拿这个值去
    *   画布上验，并由它统一决定重验时机。没给时退回"置信度第一条"，
    *   让这个面板单独放进别处也能用（它是可复用模块）。
+   * ★ 模板排在 `cands[0]`，所以"没显式选过"时默认就落在模板那一行
+   *   （用户确认的默认：新建变量后它立刻生效，不用再点一下）。
    */
   const picked = activeCandidate || (cands[0]?.locator ?? "");
+
+  /**
+   * 「现在用的是模板那一行吗」——**互斥的唯一判据**。
+   *
+   * ★ 为什么必须互斥：模板和普通候选是两套语义（集合 vs 单元素）。
+   *   同时生效的话，保存出去的资产里既有 `template` 又暗示着一条 CSS，
+   *   而"到底按哪个去跑"没人说得清。用户指出的正是这个问题。
+   * ★ 判据用**稳定标识** `TEMPLATE_CANDIDATE_KEY`，不用表达式字符串：
+   *   用表达式当标识时，改一次表达式就会让选中值失配 → 模板被静默判成
+   *   「未选用」，保存时凭空丢失（实测踩到，UI 端到端报 `tplActive: '0'`）。
+   */
+  const tplRowLocator = TEMPLATE_CANDIDATE_KEY;
+  const tplActive = !!template && picked === TEMPLATE_CANDIDATE_KEY;
 
   // 换选中项时重置草稿；同一项被外部更新（比如重新采集）也跟着刷新
   useEffect(() => {
@@ -769,9 +858,22 @@ export function LocatorDetailPanel({
   const tplComposed = template
     ? composeTemplate(template.expression, template.variable)
     : null;
+  /*
+    ★ 落盘时 `variable.name` **必须**等于表达式里的那个 token。
+
+      变量名现在从表达式读（`composeTemplate.token`），所以如果人把
+      `{{name}}` 改成 `{{file}}`，`variable.name` 还停在旧值就会落成一条
+      自相矛盾的数据 —— 服务端「占位符恰好一次」校验直接 422，而界面上
+      全场都绿（因为它显示的是派生值）。这里统一以派生值写盘。
+  */
   const tplToSave =
     template && tplComposed?.ok
-      ? { ...template, base: tplComposed.base, syntax: tplComposed.syntax }
+      ? {
+          ...template,
+          base: tplComposed.base,
+          syntax: tplComposed.syntax,
+          variable: { ...template.variable, name: tplComposed.token },
+        }
       : template;
   const tplInvalid = !!template && !!tplComposed && !tplComposed.ok;
   const closeBtn = onClose ? (
@@ -849,6 +951,8 @@ export function LocatorDetailPanel({
             archiveKey={archiveKey}
             doc={templateDoc}
             onProbe={onTemplateProbe}
+            active={tplActive}
+            onActivate={() => onPickCandidate?.(tplRowLocator)}
           />
 
           <div className="flex items-center gap-1">
@@ -861,7 +965,9 @@ export function LocatorDetailPanel({
                   name: name.trim(),
                   desc: desc.trim(),
                   note: note.trim(),
-                  ...(template ? { template: tplToSave } : {}),
+                  // ★ 只有"选中模板那一行"时才提交 template；选了别的候选就显式
+                  //   清掉（null），保存出去的资产里不会同时留着两套定位。
+                  ...(template ? { template: tplActive ? tplToSave : null } : {}),
                 })
               }
               className="flex items-center gap-1 rounded bg-primary px-2 py-1 text-2xs text-primary-foreground hover:opacity-90 disabled:opacity-40"
@@ -869,7 +975,9 @@ export function LocatorDetailPanel({
                 tplInvalid
                   ? "模板表达式还不成立，先按提示改好再保存"
                   : name.trim()
-                    ? "把这一条写进 locators.json"
+                    ? tplActive
+                      ? "把这一条（含模板）写进 locators.json"
+                      : "把这一条写进 locators.json（模板不会被保存）"
                     : "先填名字 —— 没名字的采集结果存下来只是空条目"
               }
             >
@@ -1008,6 +1116,8 @@ export function LocatorDetailPanel({
           archiveKey={archiveKey}
           doc={templateDoc}
           onProbe={onTemplateProbe}
+          active={tplActive}
+          onActivate={() => onPickCandidate?.(tplRowLocator)}
         />
 
         <div className="mb-2 grid grid-cols-2 gap-1 text-2xs text-faint-foreground">
@@ -1056,7 +1166,11 @@ export function LocatorDetailPanel({
                   enabled,
                   // ★ 只有显式「保存」才提交模板。`null` 也要带上，否则
                   //   「移除模板」这个动作永远落不了盘（后端 exclude_unset）。
-                  ...(tplDirty ? { template: tplToSave } : {}),
+                  // ★ 互斥：选中了别的候选就显式提交 null —— 否则这条资产
+                  //   会同时留着一条 CSS 和一个模板，"到底按哪个跑"说不清。
+                  ...(tplDirty || !tplActive
+                    ? { template: tplActive ? tplToSave : null }
+                    : {}),
                 })
               }
               title={

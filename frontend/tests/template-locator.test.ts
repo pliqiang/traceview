@@ -16,6 +16,10 @@ import {
   buildBoundExpression,
   detectSyntax,
   suggestTemplate,
+  templateAsCandidate,
+  TEMPLATE_CANDIDATE_KEY,
+  tokenOf,
+  varDesc,
   type TemplateVariable,
 } from "../src/lib/template-locator";
 
@@ -71,8 +75,7 @@ for (const [expr, base, name] of baseCases) {
   if (r.ok) eq(r.base, base, "base · " + name);
 }
 
-console.log("== 3. 结构约束必须拒绝 ==");
-const rejects: [string, string][] = [
+console.log("== 3. 结构约束必须拒绝 ==");const rejects: [string, string][] = [
   ['//a[text()="{{name}}"][x="{{name}}"]', "占位符两次"],
   /*
     ★ 这一条专为反向验证准备：占位符出现两次，但**第一个在末尾组之外**。
@@ -182,6 +185,48 @@ eq(evalConcat(buildBoundExpression(xpExpr, v(), `x'y"z`) ?? ""), `x'y"z`, "引�
 
 console.log("== 7. 变量名参与占位符 ==");
 ok(composeTemplate('//a[normalize-space()="{{file}}"]', v({ name: "file" })).ok, "按 variable.name 拼");
+
+/*
+  ★★ 变量名**以表达式为唯一真源**（用户要求：「既然是使用 {{}} 拼凑的，
+  那么就默认将 {{}} 中的变量名填写」）。
+
+  为什么这条必须有断言：`variable.name` 和表达式里的 `{{...}}` 一旦不一致，
+  服务端的「占位符恰好一次」校验会 422，而界面上全场都绿
+  （因为它显示的是派生值）。所以变量名只能从表达式读。
+*/
+console.log("== 7a. 变量名从表达式读（唯一真源）==");
+const rFile = composeTemplate('//a[normalize-space()="{{file}}"]', v({ name: "name" }));
+ok(rFile.ok, "表达式用 {{file}}、variable.name 给 name，仍然成立", rFile.ok ? "" : rFile.error);
+if (rFile.ok) {
+  eq(rFile.token, "file", "★ token 取自表达式，不是 variable.name");
+}
+eq(tokenOf('a[title="{{版本号}}"]', "name"), "name", "非法变量名 → 退回 fallback（不静默接受）");
+eq(tokenOf("a[title=x]", "name"), "name", "没有占位符 → fallback");
+eq(varDesc({ expression: '//a["{{file}}"]', variable: v({ desc: "" }) }), "file",
+   "★ 变量名称为空时，默认就是 {{}} 里的变量名");
+eq(varDesc({ expression: '//a["{{file}}"]', variable: v({ desc: "文件名" }) }), "文件名",
+   "填了就听人的");
+
+console.log("== 7b. 模板可以折成候选（和普通候选一起选）==");
+const cand = templateAsCandidate({
+  expression: 'div.file-name[title="{{name}}"]',
+  base: "div.file-name",
+  syntax: "css",
+  variable: v({ pattern: "^V\\d+$" }),
+});
+/*
+  ★ 候选的 `locator` 必须是**与内容无关的稳定标识**，不是表达式。
+
+    理由（实测踩到的 bug）：拿表达式当 locator 时，人改一次表达式就会让
+    「选中值」和「新表达式」不再相等 → 模板被静默判成「未选用」，
+    保存时凭空丢失，而界面上什么都没说。选择必须与内容无关。
+*/
+eq(cand.locator, TEMPLATE_CANDIDATE_KEY, "★ locator 是稳定标识，不是表达式");
+eq(cand.display, 'div.file-name[title="{{name}}"]', "展示用表达式单独给");
+eq(cand.basis, "template", "★ basis 单列一种（界面要能区分集合语义）");
+ok(cand.confidence > 0 && cand.confidence < 100,
+   "★ 置信度不给满分（集合定位不等于唯一命中）", String(cand.confidence));
+
 
 console.log("== 7b. xpath= 前缀必须被剥掉（否则 base 里留两份语法信息）==");
 const rPrefixed = composeTemplate('xpath=//a[normalize-space()="{{name}}"]', v());

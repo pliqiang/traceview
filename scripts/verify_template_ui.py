@@ -163,6 +163,41 @@ def _run() -> int:
                     ok(not stale["modeExists"] and not stale["literalExists"],
                        "★ 单值模式的下拉/输入框已删除", str(stale))
 
+                    # ---------------------------------------------------------
+                    # ★★ 用户第 1 点：模板必须**也是候选列表里的一条**，
+                    #   和普通候选走同一套选择逻辑，否则保存时会同时留着两套定位。
+                    # ---------------------------------------------------------
+                    print("== 3a. 模板作为候选列表里的一行 ==")
+                    tpl_cand = page.locator('[data-tv-candidate-template="1"]')
+                    ok(tpl_cand.count() == 1, "★ 模板出现在候选列表里（恰好一行）",
+                       f"count={tpl_cand.count()}")
+                    if tpl_cand.count() == 1:
+                        ok(tpl_cand.first.get_attribute("data-tv-candidate-active") == "1",
+                           "★ 新建变量后默认就选中模板那一行（用户确认的默认）")
+                        ok(page.locator("[data-tv-candidate-template-badge]").count() == 1,
+                           "模板候选带「整族」标记（不冒充 CSS 候选的绿勾）")
+                        # ★ 互斥：选别的候选后，模板区必须明确显示「未选用」
+                        others = page.locator(
+                            '[data-tv-candidate][data-tv-candidate-template="0"]')
+                        ok(others.count() > 0, "还有普通 CSS 候选可以切过去",
+                           f"count={others.count()}")
+                        if others.count() > 0:
+                            others.first.click()
+                            page.wait_for_timeout(500)
+                            ok(page.locator("[data-tv-template-inactive]").count() == 1,
+                               "★ 选中普通候选后模板显示「未选用」（互斥可见）")
+                            ok(tpl_cand.first.get_attribute(
+                                "data-tv-candidate-active") == "0",
+                               "★ 模板那一行不再处于选中态")
+                            # 切回模板，后续按模板路径保存
+                            # ★ 必须重新取一次定位器：上面填过表达式，
+                            #   旧 ElementHandle 已经指向被 React 替换掉的节点，
+                            #   点它是"点了没反应"（实测就在这里踩到）。
+                            page.locator('[data-tv-candidate-template="1"]').first.click()
+                            page.wait_for_timeout(500)
+                            ok(page.locator("[data-tv-template-inactive]").count() == 0,
+                               "切回模板后「未选用」消失")
+
                     # 表达式必须**不用展开**就能直接填
                     expr = page.locator("[data-tv-template-expression]").first
                     # ★ 用**真实归档里实测存在**的锚点：div.file-name（11 个），
@@ -180,8 +215,36 @@ def _run() -> int:
                         vtxt = vex.first.inner_text().strip()
                         ok(vtxt == "title", "★ 取值位置推成 title", vtxt)
 
-                    # 变量名 + 正则
-                    page.locator("[data-tv-var-desc]").first.fill("文件名")
+                    # ---------------------------------------------------------
+                    # ★★ 用户第 2 点：变量名称默认就是 `{{}}` 里的变量名，
+                    #   不再是必填项（它曾因后端 min_length=1 直接阻断保存）。
+                    # ---------------------------------------------------------
+                    print("== 3c. 变量名称默认跟随 {{}} 里的变量名 ==")
+                    desc_ph = page.locator("[data-tv-var-desc]").first.get_attribute(
+                        "placeholder")
+                    ok(desc_ph == "name", "★ 空着时占位符显示 {{name}} 里的 name", str(desc_ph))
+                    # 把表达式里的变量名改成 {{file}} → 占位符必须跟着变
+                    expr.fill('div.file-name[title="{{file}}"]')
+                    page.wait_for_timeout(600)
+                    desc_ph2 = page.locator("[data-tv-var-desc]").first.get_attribute(
+                        "placeholder")
+                    ok(desc_ph2 == "file",
+                       "★ 改表达式里的变量名，默认名称跟着变（单一真源）", str(desc_ph2))
+                    # ★★ 改表达式**不能**把模板踢出选中态。
+                    #   实测踩到：一开始拿表达式字符串当候选标识，改一次表达式
+                    #   选中值就失配 → 模板被静默判成「未选用」，保存时凭空丢失。
+                    #   修法是给模板一个与内容无关的稳定标识。
+                    ok(page.locator('[data-tv-candidate-template="1"]').first.get_attribute(
+                        "data-tv-candidate-active") == "1",
+                       "★ 改完表达式，模板仍是选中态（标识与内容无关）")
+                    ok(page.locator("[data-tv-template-inactive]").count() == 0,
+                       "★ 改完表达式不出现「未选用」")
+                    # 改回 name，后续按已知形态走
+                    expr.fill('div.file-name[title="{{name}}"]')
+                    page.wait_for_timeout(500)
+
+                    # 变量名（留空）+ 正则
+                    page.locator("[data-tv-var-desc]").first.fill("")
                     # 真实取值里有 V11 / V9 / V8 / V10 / V12，且有个表头「文件名」没有 title
                     page.locator("[data-tv-var-pattern]").first.fill("^V\\d+$")
                     page.wait_for_timeout(400)
@@ -250,6 +313,22 @@ def _run() -> int:
                         name_input = page.locator("label:has-text('名称') input")
                     if name_input.count() > 0:
                         name_input.first.fill("文件行模板")
+                        # ★ 保存前先看界面上"当前选中的是不是模板那一行"：
+                        #   保存时 `tplActive` 决定提不提交 template，它是
+                        #   `picked === 模板表达式` 推出来的。把这两个值都记下来，
+                        #   失败时能立刻分清"界面没选中"还是"提交逻辑丢了"。
+                        dbg = page.evaluate(
+                            """() => {
+                                const rows = [...document.querySelectorAll('[data-tv-candidate]')];
+                                const tpl = document.querySelector('[data-tv-candidate-template="1"]');
+                                return {
+                                    activeText: (rows.find(r => r.getAttribute('data-tv-candidate-active') === '1') || {}).innerText || '',
+                                    tplActive: tpl ? tpl.getAttribute('data-tv-candidate-active') : null,
+                                    inactiveBadge: document.querySelectorAll('[data-tv-template-inactive]').length,
+                                };
+                            }"""
+                        )
+                        print(f"       保存前选中状态：{dbg}")
                         page.locator("[data-tv-staged-save]").first.click()
                         page.wait_for_timeout(2000)
                         saved_note = page.locator("text=/已保存/")
@@ -299,8 +378,15 @@ def _run() -> int:
                                 "★ 落盘的 variable 只有 name/desc/pattern",
                                 str(sorted(var)),
                             )
-                            ok(var["desc"] != "", "落盘的变量名称非空（强制的语义字段）")
-                            ok(var["pattern"] != "", "落盘的正则非空")
+                            ok(var["desc"] == "",
+                               "★ 变量名称留空也能落盘（不再必填、不阻断保存）", var["desc"])
+                            ok(var["pattern"] != "", "正则按填的落盘")
+                            # ★★ 变量名必须与表达式里的 {{...}} 一致。
+                            #   它曾经是固定 "name"，而人把表达式改成 {{file}} 后
+                            #   落盘仍是 name → 服务端 422，界面却全绿。
+                            ok("{{" + var["name"] + "}}" in expr,
+                               "★ variable.name 与表达式里的占位符一致",
+                               f"name={var['name']!r} expr={expr[:60]!r}")
 
 
         print("== 5. 控制台无报错 ==")

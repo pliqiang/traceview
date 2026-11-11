@@ -152,8 +152,6 @@ def test_template_body_dumps_every_variable_field():
         (lambda t: t.update(expression='//a[text()="V11"]'), "占位符缺失"),
         (lambda t: t.update(base='//a[text()="{{name}}"]'), "base 含占位符"),
         (lambda t: t.update(syntax="playwright"), "syntax 非法"),
-        (lambda t: t["variable"].update(desc=""), "desc 空"),
-        (lambda t: t["variable"].update(pattern=""), "pattern 空"),
         (lambda t: t["variable"].update(name=""), "name 空"),
         (lambda t: t["variable"].update(pattern="x" * 201), "pattern 超长"),
         (lambda t: t.update(expression="x" * 501), "expression 超长"),
@@ -169,6 +167,26 @@ def test_template_body_rejects_bad_shapes(mutate, why):  # noqa: ANN001
     mutate(t)
     with pytest.raises(Exception):
         ElementPatchBody.model_validate({"template": t})
+
+
+def test_empty_desc_and_pattern_are_legal():
+    """``desc`` / ``pattern`` 留空**必须被接受**。
+
+    ★ 这条是回归守卫，不是风格偏好：它们曾经是 ``min_length=1``，而前端
+      新建模板时两者都是空串 —— 结果**点保存直接 422**，界面上看不出任何
+      原因（表达式和候选都正常显示）。用户截图里的状态正是这个。
+    ★ 语义上留空也说得通：
+      · ``desc`` 只是给人看的注释，展示时回退成 ``{{}}`` 里的变量名；
+      · ``pattern`` 留空 = 不额外过滤，整族都算命中（表达式本身已经收窄了集合）。
+      拿一个纯注释字段阻断保存，是那次 bug 的根。
+    """
+    t = _tpl()
+    t["variable"]["desc"] = ""
+    t["variable"]["pattern"] = ""
+    got = ElementPatchBody.model_validate({"template": t})
+    assert got.template is not None
+    assert got.template.variable.desc == ""
+    assert got.template.variable.pattern == ""
 
 
 def test_template_null_is_distinguishable_from_absent():

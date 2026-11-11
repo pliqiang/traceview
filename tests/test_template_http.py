@@ -119,7 +119,6 @@ def test_patch_absent_template_keeps_it(client):
         lambda t: t.update(expression='//a[x="{{name}}"][y="{{name}}"]'),
         lambda t: t.update(base='//a[x="{{name}}"]'),
         lambda t: t.update(syntax="nope"),
-        lambda t: t["variable"].update(desc=""),
         # ★ 已删除的字段必须被拒（extra=forbid）。删字段之后若放开 forbid，
         #   "人填的属性名和表达式里比较的属性不是同一个"就会静默落盘。
         lambda t: t["variable"].update(kind="text"),
