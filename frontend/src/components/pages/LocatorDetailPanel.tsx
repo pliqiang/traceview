@@ -801,13 +801,19 @@ function TemplateSection({
                 ? "判不了"
                 : "没选中任何实例"}
           </div>
-          {localProbe.why ? <div className="mt-0.5 opacity-90">{localProbe.why}</div> : null}
-          {localProbe.values.length > 0 ? (
-            <div className="mono mt-0.5 break-all opacity-80">
-              集合里的值：{localProbe.values.slice(0, 12).join(" · ")}
-              {localProbe.values.length > 12 ? ` …（共 ${localProbe.values.length} 个）` : ""}
-            </div>
-          ) : null}
+          {/*
+            ★ 用户要求：「下面的内容就不要显示了」。
+
+              原来这里还有两块：
+              · `集合里的值：V11 · V9 · V8 …` —— 一整行值，把面板撑得很长；
+              · `why` 里的补充说明（"另有 N 个不可见""超过 200 个只展开前 200"）。
+
+              结论行（命中 N 个）已经说明白了；值列表在画布上**看得到**
+              （选中/命中的元素就在左边列表里、框也画着），再罗列一遍纯属占地方。
+              `why` 里真正还需要的是一句话结论，但它也常常只是重复"命中"，
+              所以一并去掉 —— 只保留结论那一行。不可见/取不到值的口径
+              仍然由探针内部计算（`unreadable`/`total`），只是不再占界面。
+          */}
         </div>
       ) : null}
 

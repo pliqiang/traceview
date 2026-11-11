@@ -399,8 +399,11 @@ def _run() -> int:
                                 const f = document.querySelector('iframe');
                                 const d = f && f.contentDocument;
                                 if (!d) return null;
+                                const fam = [...d.querySelectorAll('[data-tv-loc-family]')];
+                                const act = fam.filter(e => e.getAttribute('data-tv-loc-active') === '1');
                                 return {
-                                    family: d.querySelectorAll('[data-tv-loc-family]').length,
+                                    family: fam.length,
+                                    familyActive: act.length,
                                     badge: d.querySelectorAll('[data-tv-loc-familybadge]').length,
                                     badgeText: (d.querySelector('[data-tv-loc-familybadge]') || {}).textContent || '',
                                 };
@@ -410,10 +413,24 @@ def _run() -> int:
                         if in_frame:
                             ok(in_frame["family"] > 1,
                                "★ 画布上圈出一族（多个元素）", str(in_frame))
+                            # ★★ 用户第 1 点：匹配成功的**每个**元素都要显示为选中。
+                            ok(in_frame["familyActive"] == in_frame["family"],
+                               "★★ 整族每个元素都显示为「选中」（不只是样本行）",
+                               f"family={in_frame['family']} active={in_frame['familyActive']}")
                             ok(in_frame["badge"] == 1, "家族徽章只有一个（不每行挂一个）")
                             ok("×" in in_frame["badgeText"],
                                "徽章显示 ×N 而不是单条编号", in_frame["badgeText"])
-                            print(f"       家族框 {in_frame['family']} 个，徽章 {in_frame['badgeText']}")
+                            print(f"       家族框 {in_frame['family']} 个"
+                                  f"（其中选中 {in_frame['familyActive']} 个），"
+                                  f"徽章 {in_frame['badgeText']}")
+
+                        # ★★ 用户第 1 点：验证结果里那一大堆内容不要再显示。
+                        txt_result = state.first.inner_text()
+                        ok("集合里的值" not in txt_result,
+                           "★ 不再罗列「集合里的值」", txt_result[:120])
+                        ok(txt_result.count("\n") <= 1,
+                           "★ 验证结果只剩结论一行（不再刷屏）",
+                           repr(txt_result[:120]))
 
                     # 填名字并保存 → 落盘
                     print("== 4. 保存 → 落盘带 template ==")

@@ -477,6 +477,21 @@ const LOC_CSS =
   "outline:1px dashed #a855f7 !important;" +
   "outline-offset:-2px !important;" +
   "}" +
+  /*
+    ★★ 既是 family 又是 active（模板命中的一族，用户要求整族显示为"选中"）。
+
+      这条必须**放在 family 规则之后**：两者都是单属性选择器 + `!important`，
+      优先级相同，CSS 取**后定义**的那条。写在前面就会被紫色虚线覆盖，
+      表现为"整族还是虚线框，看起来没选中"。
+
+      视觉上：橙色实线（选中）+ 紫色虚线的语义由 `×N` 徽章承担 ——
+      一族本来就该看起来是"这几个都被选中了"。
+  */
+  '[data-tv-loc-family="1"][data-tv-loc-active="1"]{' +
+  "outline:2px solid #f97316 !important;" +
+  "outline-offset:-2px !important;" +
+  "box-shadow:0 0 0 1px rgba(255,255,255,.9) !important;" +
+  "}" +
   '[data-tv-loc-familybadge]{' +
   "position:fixed;" +
   "min-width:16px;height:16px;padding:0 4px;box-sizing:border-box;" +
@@ -771,13 +786,24 @@ export function markProbes(
 }
 
 /**
- * 把一个模板命中的**一族**元素圈出来。
+ * 把一个模板命中的**一族**元素圈出来，并让整族都显示成**选中**态。
  *
  * ★ 必须在 `markLocators` **之后**调用：那个函数第一步就是 `clearMarks`，
  *   先画会被整个擦掉（探针框踩过同一个坑）。
- * ★ 与编号框用**不同属性**：`data-tv-loc-family` 不会挤掉样本行自己的
- *   `data-tv-loc-active`，两者可以同时存在 —— 样本行本来就是这一族里的一员。
  * ★ `capped` 时徽章写 `×N（只画 M）`，不假装把 N 个都画了。
+ *
+ * ★★ 为什么整族都要加 `data-tv-loc-active`（用户要求）：
+ *
+ *   上一版只给**样本那一行**画橙色选中框（由 `markLocators(activeId)` 负责），
+ *   而这一族里其余 N-1 个元素只有紫色虚线框（`data-tv-loc-family`）。
+ *   用户的原话是「如果正则匹配成功了，点击验证后，左侧的切块区域匹配成功的
+ *   所有的元素都显示对应的选中显示，就是之前的如果定位匹配多元素的逻辑」——
+ *   也就是：既然这条定位命中的是**这几个**元素，那它们每一个都该看起来像
+ *   "被选中"，而不是"旁边还有几个同类"。
+ *
+ *   所以这里给每个命中元素都打上 `data-tv-loc-active`。与 `data-tv-loc-family`
+ *   **不冲突**：橙色选中框画在外层，紫色虚线仍标示"它们属于同一族"，
+ *   两个属性同时存在于一个元素上是允许的（CSS 里 active 的规则在后，覆盖边框颜色）。
  */
 export function markTemplateSet(
   doc: Document | null,
@@ -790,7 +816,16 @@ export function markTemplateSet(
     if (!el.isConnected) continue;
     const owner = el.ownerDocument;
     ensureStyle(owner);
-    el.setAttribute("data-tv-loc-family", "1");
+    /*
+      ★ `pickMarkTarget`：和 `markLocators` 用**同一个**取框函数。
+        不这么做的话，样本行被框在内部子节点上、其余成员被框在外层容器上，
+        一族里会出现两种大小、两种位置的框 —— 看起来像"框错了元素"。
+    */
+    const apply = pickMarkTarget(el) ?? el;
+    apply.setAttribute("data-tv-loc-family", "1");
+    // 整族都显示为选中（用户要求）。样本行本来就会被 markLocators 标上，
+    // 重复设置同一个属性是幂等的，不需要特判。
+    apply.setAttribute("data-tv-loc-active", "1");
     marked += 1;
   }
   if (marked === 0) return 0;
