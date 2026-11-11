@@ -68,6 +68,16 @@ CASES: list[tuple[str, str, str, str]] = [
         "          {false ? (",
         "界面给出「正则口径不对」的诊断",
     ),
+    (
+        # ★★ 用户第 2 点那一类**唯一**的失败方式：逻辑全对，只是不自动跑。
+        #   把「已验过」的标记挪回 effect 里，就复现了真实的 StrictMode bug ——
+        #   cleanup 取消定时器 → 第二遍 return → 探针永不执行。
+        #   这条断言必须能红，否则"打开就看见整族"永远是靠人手点出来的。
+        "自动验不再执行（标记挪回 effect，StrictMode 下被取消）",
+        "      didAutoProbe.current = autoProbeSig;\n      const r = probeTemplate(doc, effective);",
+        '      if (autoProbeSig) return;\n      const r = probeTemplate(doc, effective);',
+        "打开就自动验出了结论",
+    ),
 ]
 
 

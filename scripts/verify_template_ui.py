@@ -24,6 +24,10 @@ PAGE = "p56cbaf7efe9fccd"
 #   换快照/换归档就失效，而链接要指向「同一块」。（用 id 会静默留在整页视图，
 #   表现为"采集按钮找不到"，很难查。）
 REGION_SIG = "#dragTarget|block"  # 「列表」那块（含 file-name 行）
+#: 测试自己新建并保存的那条定位的名字。
+#: ★ 断言必须按它点名 —— 被测数据里还有用户自己的定位，
+#:   扫全场会把别人的数据按测试的假设去断言，红得毫无意义。
+TEST_NAME = "文件行模板"
 
 failures: list[str] = []
 checks = 0
@@ -409,6 +413,44 @@ def _run() -> int:
                            "★★ 精确列举被标成「仅本页有效」（不会过期而无人知）",
                            gen_val[:80])
                     # ---------------------------------------------------------
+                    # ★★ 用户第 2 点：「这个是多匹配的，但是似乎没有按照多元素
+                    #   匹配的逻辑走」。
+                    #
+                    #   实测：逻辑是通的，但**要先点一下「验证」**才画框。
+                    #   打开一条已保存的模板定位时 family=0，看起来和单元素
+                    #   定位一模一样 —— 用户看到的正是这个状态。
+                    #
+                    #   所以断言必须写在**点验证之前**：任何"点完之后"的断言
+                    #   都会被这个 bug 骗过。
+                    # ---------------------------------------------------------
+                    print("== 3h. 打开就该看见整族框，不必先点验证（用户第 2 点）==")
+                    # 刚点开这条定位（上面已经点过），此时**还没点过验证**
+                    page.wait_for_timeout(1200)
+                    auto = page.evaluate(
+                        """() => {
+                            const st = document.querySelector('[data-tv-template-probe-state]');
+                            const f = document.querySelector('iframe');
+                            const d = f && f.contentDocument;
+                            return {
+                                state: st ? st.getAttribute('data-tv-template-probe-state') : null,
+                                selected: st ? st.getAttribute('data-tv-template-probe-selected') : null,
+                                family: d ? d.querySelectorAll('[data-tv-loc-family]').length : -1,
+                                familyActive: d ? [...d.querySelectorAll('[data-tv-loc-family]')]
+                                    .filter(e => e.getAttribute('data-tv-loc-active') === '1').length : -1,
+                                badge: d ? d.querySelectorAll('[data-tv-loc-familybadge]').length : -1,
+                            };
+                        }"""
+                    )
+                    ok(auto["state"] == "set",
+                       "★★ 打开就自动验出了结论（不用手点「验证」）", str(auto))
+                    ok(auto["family"] > 1,
+                       "★★ 打开时整族框就已经画好了（不是只有一个框）", str(auto))
+                    ok(auto["familyActive"] == auto["family"],
+                       "★★ 整族每个元素都显示为选中（打开即如此）", str(auto))
+                    ok(auto["badge"] == 1,
+                       "★ 家族徽章在打开时就已存在（×N）", str(auto))
+
+                    # ---------------------------------------------------------
                     # ★★ 用户第 5 点：「按照你给的这条 base 没有匹配到元素」。
                     #
                     #   实测结论和那种读法**相反**：base 是好的（这一族 11 个元素
@@ -539,7 +581,7 @@ def _run() -> int:
                     if name_input.count() == 0:
                         name_input = page.locator("label:has-text('名称') input")
                     if name_input.count() > 0:
-                        name_input.first.fill("文件行模板")
+                        name_input.first.fill(TEST_NAME)
                         # ★ 保存前先看界面上"当前选中的是不是模板那一行"：
                         #   保存时 `tplActive` 决定提不提交 template，它是
                         #   `picked === 模板表达式` 推出来的。把这两个值都记下来，
@@ -574,8 +616,18 @@ def _run() -> int:
                         ).read()
                         locs = _json.loads(raw)["locators"]
                         ok(len(locs) > 0, "接口上真的出现了已保存的定位", str(len(locs)))
-                        tpls = [l for l in locs if l.get("template")]
-                        ok(len(tpls) > 0, "落盘的数据里有 template")
+                        # ★★ 只断言**本次测试自己建的那一条**。
+                        #
+                        #   用户自己也存了定位（`文件名称-批量匹配`，desc 是 "name"，
+                        #   正则也是用户自己选的精确列举）。遍历全部带 template 的
+                        #   记录会把他那条也按"测试的假设"去断言，于是测试红了 ——
+                        #   而产品完全正常，红的原因是**测试**拿错了对象。
+                        #   被测数据里本来就有别人的东西，断言必须点名，不能扫全场。
+                        tpls = [l for l in locs
+                                if l.get("template") and l.get("name") == TEST_NAME]
+                        ok(len(tpls) == 1,
+                           "★ 找到本次测试新建的那一条（按名字点名，不扫全场）",
+                           f"names={[l.get('name') for l in locs]}")
 
                         for t in tpls:
                             tp = t["template"]

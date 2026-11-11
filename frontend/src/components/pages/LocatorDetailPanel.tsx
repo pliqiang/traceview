@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, Eye, EyeOff, Loader2, Pencil, Trash2, X } from "lucide-react";
 
 import type {
@@ -573,7 +573,14 @@ function TemplateSection({
     [value?.expression, value?.variable],
   );
 
-  // 换选中项 / 模板字段变了 → 清掉旧结论，绝不把上一条的结论挂到这一条上
+  /**
+   * 换选中项 / 模板字段变了 → 清掉旧结论，绝不把上一条的结论挂到这一条上。
+   *
+   * ★ 清完立刻**自动重验一次**（下面那个 effect）：用户第 2 点问的是
+   *   「这个是多匹配的，但似乎没有按照多元素匹配的逻辑走」—— 实测探针
+   *   本身是对的（点一下「验证」就能画出 10 个框），问题是**没点就什么都
+   *   不画**，于是一条"覆盖整族"的定位看起来和单元素定位一模一样。
+   */
   useEffect(() => {
     setLocalProbe(null);
   }, [value?.expression, value?.variable.desc, value?.variable.pattern, archiveKey]);
@@ -654,6 +661,69 @@ function TemplateSection({
    *   现在只要表达式成立就能验。
    */
   const canProbe = !!composed?.ok && !probing;
+
+  /**
+   * 自动验一次 —— 用户第 2 点的正解。
+   *
+   * ★ 问题不是"多元素逻辑没接上"，而是**要先点一下「验证」才接上**。
+   *   实测（`scripts/_repro_multi.py`）：打开这条已保存的模板定位后
+   *   `family=0`；点一下「验证」立刻变成 `family=10, badge=×10`。
+   *   也就是说探针、`markTemplateSet`、整族选中全都是通的 —— 缺的只是
+   *   "打开就该看见"这一步。用户的截图正是打开后的状态：一条标着
+   *   「模板 · 覆盖整族」的定位，画布上只有一个框，看起来和单元素定位一样。
+   *
+   * ★ 为什么现在敢自动跑（有依据，不是赌）：真实归档（6.8MB）上实测
+   *   `probeTemplate` **平均 1.3ms**（首次 4ms，之后 0.4–0.8ms），集合求值
+   *   0.1ms。这个量级放进 effect 不会掉帧。
+   *   —— 当年"必须手点"的理由是"不在每次按键上跑 6.8MB 文档"，
+   *   那条依然成立：这里**不是每次按键**，而是在 `expression`/`pattern`/
+   *   `archiveKey` **稳定之后**跑一次。
+   *
+   * ★ 依赖只用这几个值（不是整个 `value` 对象）：`value` 每次 patch 都是新对象，
+   *   进依赖会在打字过程中反复触发。`tag/dirty` 之类的状态变化也不该重验。
+   *
+   * ★ `doc` 就绪之前不跑（首帧是 null），文档 load 之后会再触发一次。
+   */
+  const autoProbeSig = [
+    value?.expression ?? "",
+    value?.variable.desc ?? "",
+    value?.variable.pattern ?? "",
+    archiveKey ?? "",
+  ].join("\u0000");
+  const didAutoProbe = useRef<string>("");
+  useEffect(() => {
+    if (!value || !doc || !composed?.ok) return;
+    // 同一个签名只自动验一次：手动点「验证」仍然可以再验（runProbe 不受限）
+    if (didAutoProbe.current === autoProbeSig) return;
+    const effective: TemplateFields = {
+      ...value,
+      base: composed.base,
+      syntax: composed.syntax,
+    };
+    /*
+      ★ 推迟一帧：这个 effect 可能紧跟在一次大文档的 DOM 变更后面跑，
+        同步求值会和渲染抢同一帧。`setTimeout(0)` 让首屏先出来。
+      ★ 不做 `setProbing(true)`：自动验不该让按钮闪成「验证中…」，
+        那是给**人的动作**准备的反馈；这里没有人在等。
+    */
+    const t = window.setTimeout(() => {
+      /*
+        ★★ 「验过了」这条标记必须写在**定时器里面**，不能写在 effect 里。
+
+           React 严格模式下 effect 会 mount → cleanup → mount 跑两遍：
+           写在 effect 里时，第一遍就记下了签名，cleanup 把定时器取消，
+           第二遍看到签名已记录直接 return —— **探针永远不会执行**。
+           实测就是这个：界面上 `probeState` 恒为 null、家族框恒为 0，
+           而手动点「验证」一切正常，看起来像"多元素逻辑没接上"。
+      */
+      didAutoProbe.current = autoProbeSig;
+      const r = probeTemplate(doc, effective);
+      setLocalProbe(r);
+      onProbe?.({ fields: effective, probe: r });
+    }, 0);
+    return () => window.clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoProbeSig, doc, composed?.ok]);
 
   /**
    * 「这次命中是不是假成功」的诊断。
@@ -1107,8 +1177,8 @@ export function LocatorDetailPanel({
       return;
     }
     setTemplate(fromSuggestion(s));
-    setSuggestNote("已生成建议：变量说明仍需你填写，保存后才落盘");
-    window.setTimeout(() => setSuggestNote(null), 4000);
+    setSuggestNote("已按本块的同形状行生成模板，保存后才落盘");
+    window.setTimeout(() => setSuggestNote(null), 5000);
   };
 
   /**
@@ -1546,19 +1616,32 @@ export function LocatorDetailPanel({
 
         {/* 存量升级：不改多选交互，一个按钮从本块同形状行生成预填建议 */}
         {!readOnly && onSuggestTemplate ? (
-          <div className="mb-2 flex items-center gap-1">
-            <button
-              type="button"
-              data-tv-template-suggest="1"
-              onClick={handleSuggest}
-              className="rounded border border-border px-1.5 py-1 text-[10px] text-muted-foreground hover:bg-accent"
-              title="把这一块里同模板、只有名字不同的多行合成一条带变量的定位"
-            >
-              从本块同形状行合成模板
-            </button>
-            {suggestNote ? (
-              <span className="text-[10px] text-faint-foreground">{suggestNote}</span>
-            ) : null}
+          <div className="mb-2">
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                data-tv-template-suggest="1"
+                onClick={handleSuggest}
+                className="rounded border border-border px-1.5 py-1 text-[10px] text-muted-foreground hover:bg-accent"
+                title="把这一块里同模板、只有名字不同的多行合成一条带变量的定位"
+              >
+                从本块同形状行合成模板
+              </button>
+              {suggestNote ? (
+                <span className="text-[10px] text-faint-foreground">{suggestNote}</span>
+              ) : null}
+            </div>
+            {/*
+              ★ 光一个按钮名说不清它是干什么的（用户的原话：「这个是干啥的？」）。
+                它做的事很具体：把**这一块里已经保存的、同一个模板、只有名字不同
+                的若干行**（比如一排文件名 V11 / V9 / V8）合成一条带变量的定位，
+                免得你手写表达式。它不采集、不改任何一行、不替你做判断 ——
+                生成的是**草稿**，要点「保存」才落盘。
+            */}
+            <p className="mt-1 text-[10px] leading-snug text-faint-foreground/70">
+              把这块里已经保存的同模板行（如同一列文件名 V11 / V9 / V8）合成<strong>一条</strong>
+              带变量的定位 —— 不用手写表达式。只是填进草稿，点「保存」才落盘。
+            </p>
           </div>
         ) : null}
 
