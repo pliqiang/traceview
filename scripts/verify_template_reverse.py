@@ -48,9 +48,34 @@ CASES: list[tuple[str, str, str, bool]] = [
         True,
     ),
     (
-        "建议器不强制 label 留空",
-        'label: "", kind: "text", from: "self",',
-        'label: "文件名", kind: "text", from: "self",',
+        "建议器不强制 desc 留空",
+        'variable = { name: "name", desc: "", pattern };',
+        'variable = { name: "name", desc: "文件名", pattern };',
+        True,
+    ),
+    # -----------------------------------------------------------------
+    # 本轮新增：取值位置推导（`deriveValueExpr`）。
+    #
+    # ★ 这一段是本次改版的核心 —— 删掉 kind/from/descendant 之后，
+    #   "正则拿哪个字符串去比"完全由这里决定。它一旦错，界面照样全绿，
+    #   只是 `×N` 与谓词实际选中的元素不是同一批。
+    # -----------------------------------------------------------------
+    (
+        "子孙谓词也硬推取值（用命中节点的值去比正则 = 假匹配）",
+        'if (left.includes("[") || left.includes("//") || left.includes("/")) return "";',
+        "",
+        True,
+    ),
+    (
+        "CSS 不认 *= 这类子串算子",
+        r'm = /^([A-Za-z_][\w-]*)\s*[*^$~|]?=$/.exec(left)',
+        r'm = /^([A-Za-z_][\w-]*)\s*=$/.exec(left)',
+        True,
+    ),
+    (
+        "contains() 的取值推成整个函数调用",
+        r"const fn = /^(?:contains|starts-with)\s*\(\s*([\s\S]+?)\s*,$/.exec(left);",
+        r"const fn = /^((?:contains|starts-with)\s*\([\s\S]+?),$/.exec(left);",
         True,
     ),
 ]

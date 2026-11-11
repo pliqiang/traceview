@@ -1,5 +1,5 @@
 /**
- * 变量模板定位：**一个表达式 + 一个命名变量 → 一组同模板元素**。
+ * 变量模板定位：**一条表达式 + 一个变量 + 一条正则 → 一组同模板元素**。
  *
  * 为什么单独一层
  * ==============
@@ -12,23 +12,37 @@
  * 所以模板是**一条已保存标注上的可选附加层**，不放开 selector 的唯一性：
  * 样本行照旧是那一行，`expression` 描述「这一族怎么按变量展开」。
  *
+ * ★ 只有一条正则，没有"等于某个值"
+ * ================================
+ *
+ * 这个功能**就是**用来匹配多个的。留一个"等于某个值"的模式，等于给"定位
+ * 一个元素"开了第二条路（已经有了 `selector`），而两条路必然不一致。
+ *
+ * ★ 取值位置不再让人选，从表达式里推出来
+ * ======================================
+ *
+ * 上一版有 `kind`（文本/属性）、`from`（自身/子孙）、`descendant` 三个字段。
+ * 用户指出这是冗余：**表达式自己已经说清楚取什么了** ——
+ * `[normalize-space()="{{name}}"]` 取文本、`[@title="{{name}}"]` 取 title，
+ * 而且 XPath 的 `[.//span[...]]` 本来就能自然地表达"从子孙取"。
+ *
+ * 推出来的值给**同一个求值器**算，于是「谓词比较的字符串」和「正则测试的
+ * 字符串」在构造上就是同一个 —— 不存在"人填的属性名和实际比较的属性不是
+ * 同一个"这种不可能自查的错误。推不出来时如实说推不出来，不猜。
+ *
  * ★ 唯一真源：`composeTemplate(expression, variable)` 导出 `base` / `syntax` /
- *   `bind`。人只编辑 `expression` 一个字符串，`base` 由它机械派生并持久化 ——
- *   不存在「两份手写字符串漂移」。服务端刻意**不重算**（见 routes_pages.py）。
+ *   `valueExpr`。人只编辑 `expression` 一个字符串。
  *
- * ★ 语法自动判别（用户确认的 ②）：文本类变量用 XPath 文本谓词（本归档的文件名
- *   是纯文本节点，标准 CSS 按不了文本）；属性类用标准 CSS（更可移植）。
- *   判别发生在**建议生成时**，人可随时覆盖。
+ * ★ 语法自动判别：文本类变量用 XPath 文本谓词（本归档的文件名是纯文本节点，
+ *   标准 CSS 按不了文本）；属性类用标准 CSS（更可移植）。
  *
- * ★ XPath 是 1.0：无 `matches()`、无正则、**无引号转义机制**。正则只能作为
- *   对 base 集合结果的 JS 过滤，界面必须显式标注，绝不伪装成一条可移植选择器。
+ * ★ XPath 是 1.0：无 `matches()`、无正则、**无引号转义机制**。所以正则只能
+ *   作为对 base 集合结果的 JS 过滤，界面必须显式标注，绝不伪装成一条可移植
+ *   选择器。
  */
 
 import { evaluateAll, isElementVisible, type ParsedSelector } from "@/lib/preview/target-outline";
-import type {
-  TemplateFields,
-  TemplateVariable,
-} from "@/lib/api/types";
+import type { TemplateFields, TemplateVariable } from "@/lib/api/types";
 
 // ---------------------------------------------------------------------------
 // 类型
@@ -45,6 +59,17 @@ export interface ComposeOk {
   ok: true;
   base: string;
   syntax: TemplateSyntax;
+  /**
+   * 从表达式谓词里推出来的**取值表达式**（相对命中节点求值）。
+   *
+   * XPath：`normalize-space()="{{name}}"` → `normalize-space()`；
+   *        `contains(@title,"{{name}}")` → `@title`。
+   * CSS：  `[title="{{name}}"]` → 属性名 `title`。
+   *
+   * 空串 = 推不出来（例如谓词里嵌套了 `[.//span[...]]`）。那时界面必须
+   * 明说推不出来，**不能**退回"猜一个属性名"。
+   */
+  valueExpr: string;
 }
 export interface ComposeErr {
   ok: false;
@@ -69,7 +94,7 @@ export interface TemplateProbe {
   visible: number;
   /** base 命中的全部节点数（含隐藏的卡视图同形元素）。 */
   total: number;
-  /** 被表达式选中的可见实例数。N>1 是**成功**，不是 ambiguous。 */
+  /** 被正则选中的可见实例数。N>1 是**成功**，不是 ambiguous。 */
   selected: number;
   /** 集合里实际取到的值（去重、文档序），`empty` 时靠它解释"为什么没选中"。 */
   values: string[];
@@ -81,6 +106,8 @@ export interface TemplateProbe {
   concrete: ConcreteHit[];
   /** 是否因超过 MAX_TEMPLATE_HITS 而截断。 */
   capped: boolean;
+  /** 这次实际用的取值表达式（推不出来时为空串）。 */
+  valueExpr: string;
 }
 
 /** 超过这个数不再逐个生成具体表达式 / 画框，但 total 仍报完整值。 */
@@ -147,11 +174,69 @@ function delimiterQuote(expression: string, token: string): string | null {
   const after = expression[i + token.length];
   const before = expression[i - 1];
   if (after === '"' || after === "'") return after;
-  // 也允许写在前面（少见但合法）：`[title='{{name}}']` 里 before 是开引号、
-  // after 是闭引号 —— 上面的分支已经覆盖。这里只兜 `before` 是引号、
-  // 而 after 不是的情形（例如模板写成 `"{{name}}` 少了闭引号）。
   if ((before === '"' || before === "'") && (after === '"' || after === "'")) return after;
   return null;
+}
+
+// ---------------------------------------------------------------------------
+// 取值表达式推导：从谓词左侧反推"拿什么跟变量比"
+// ---------------------------------------------------------------------------
+
+/**
+ * 从末尾方括号组的内容里推出**取值表达式**。推不出来返回空串。
+ *
+ * 规则只有三条，都是"表达式本来就这么写"的直接读法：
+ *
+ * | 表达式谓词                              | 取值表达式        |
+ * | --------------------------------------- | ----------------- |
+ * | `normalize-space()="{{name}}"`          | `normalize-space()` |
+ * | `contains(@title,"{{name}}")`           | `@title`          |
+ * | `[title="{{name}}"]`（CSS）             | `title`           |
+ *
+ * ★ 嵌套在子孙谓词里的（`[.//span[contains(.,"{{name}}")]]`）**故意不支持**：
+ *   那个值属于 span、不属于命中节点，用当前节点的 `.` 去求值会得到**另一个
+ *   字符串**，然后正则就会在错的字符串上通过 —— 一个会说谎的匹配。宁可
+ *   明说"推不出来，请把取值写成命中节点自己的谓词"。
+ */
+function deriveValueExpr(groupContent: string, token: string, syntax: TemplateSyntax): string {
+  const idx = groupContent.indexOf(token);
+  if (idx < 0) return "";
+  // 去掉占位符两侧的引号，取左侧作为"取值表达式 + 一个比较算子"的原文
+  let left = groupContent.slice(0, idx);
+  if (!left) return "";
+  const last = left[left.length - 1];
+  if (last !== '"' && last !== "'") return "";
+  left = left.slice(0, -1).trim();
+  if (!left) return "";
+
+  if (syntax === "css") {
+    // `title=` / `title*=` / `title^=` / `title$=` / `title~=` / `title|=`
+    const m = /^([A-Za-z_][\w-]*)\s*[*^$~|]?=$/.exec(left);
+    return m ? m[1]! : "";
+  }
+
+  /*
+    ★ 子孙谓词一律拒绝。判断依据：取值表达式左侧还残留 `[` 或 `//` 或 `(`
+      之外的层级符号 —— 一旦出现，说明这个值不是命中节点自己身上的。
+
+      例如 `.//span[contains(.,` 里，被比较的是 span 的 `.`，不是命中节点的
+      `.`。用命中节点求值会得到外层文本，正则照样能通过 —— 但那是错的。
+  */
+  if (left.includes("[") || left.includes("//") || left.includes("/")) return "";
+
+  // `expr="..."` / `expr!="..."`
+  if (left.endsWith("=")) {
+    let e = left.slice(0, -1).trim();
+    if (e.endsWith("!")) e = e.slice(0, -1).trim();
+    return e;
+  }
+  // `contains(expr,"...")` / `starts-with(expr,"...")`
+  const fn = /^(?:contains|starts-with)\s*\(\s*([\s\S]+?)\s*,$/.exec(left);
+  if (fn) {
+    const inner = fn[1]!.trim();
+    return inner.includes("(") || inner.includes("/") ? "" : inner;
+  }
+  return "";
 }
 
 // ---------------------------------------------------------------------------
@@ -159,12 +244,16 @@ function delimiterQuote(expression: string, token: string): string | null {
 // ---------------------------------------------------------------------------
 
 /**
- * 从 `expression` 派生 `base` / `syntax` / `bind`。失败给出可显示的原因。
+ * 从 `expression` 派生 `base` / `syntax` / `valueExpr`。失败给出可显示的原因。
  *
  * 结构约束（违反即禁用保存，服务端也会 422）：
  * 1. `{{name}}` 恰好一次；
  * 2. 在**末尾**的最后一个顶层方括号组内，且该组之后没有任何内容；
  * 3. 占位符被引号包裹。
+ *
+ * ★ `valueExpr` 推不出来**不算** compose 失败：表达式本身仍然能选中元素
+ *   （把值代进去就行），只是我们说不出"这个节点该拿哪个字符串来比正则"。
+ *   那种情况下探针报 `unsupported` 并明说原因，不编一个属性名。
  */
 export function composeTemplate(
   expression: string,
@@ -209,8 +298,10 @@ export function composeTemplate(
   if (base.includes("{{") || base.includes("}}")) {
     return { ok: false, error: "集合选择器（base）里不能含 {{...}} 占位符" };
   }
+  const groupContent = expression.slice(group.start + 1, group.end - 1);
+  const valueExpr = deriveValueExpr(groupContent, token, syntax);
 
-  return { ok: true, base, syntax };
+  return { ok: true, base, syntax, valueExpr };
 }
 
 /**
@@ -261,7 +352,6 @@ function xpathLiteral(value: string): { body: string; quoted: boolean } | null {
  *
  * ★ 为什么不留一个 `composeTemplate().bind` 再加一个这个函数：两份拼接
  *   逻辑必然漂移，而漂移的失败形态是「探针说找不到」—— 看不出是拼错了。
- *   所以 `composeTemplate` 只负责派生 `base`/`syntax`/校验，绑定只走这里。
  * ★ `null` = 拼不出（引号组合无法安全表达），界面必须报 `unsupported`，
  *   绝不产出一条看起来正常、其实语法坏掉的表达式。
  */
@@ -299,32 +389,39 @@ export function buildBoundExpression(
 }
 
 // ---------------------------------------------------------------------------
-// 集合探针
+// 取值：把派生出来的取值表达式在**单个节点**上求值
 // ---------------------------------------------------------------------------
 
-/** 元素自己的直接文本（不含子孙），与 `lib/regions.ts` 的 ownText 同语义。 */
-function ownText(el: Element): string {
-  let out = "";
-  for (const node of Array.from(el.childNodes)) {
-    if (node.nodeType === 3) out += node.textContent ?? "";
-  }
-  return out.replace(/\s+/g, " ").trim();
-}
-
-function parsedFor(fields: TemplateFields): ParsedSelector {
+function parsedFor(fields: { base: string; syntax: TemplateSyntax }): ParsedSelector {
   const q = fields.syntax === "xpath" ? fields.base.replace(/^xpath=/i, "") : fields.base;
   return { kind: fields.syntax, query: q, nth: null, inFrame: false };
 }
 
-/** 从命中节点上取变量值。取不到返回 null（由调用方计入 unreadable）。 */
-function readValue(el: Element, v: TemplateVariable): string | null {
-  const src = v.from === "descendant" && v.descendant ? el.querySelector(v.descendant) : el;
-  if (!src) return null;
-  const raw = v.kind === "attribute" ? src.getAttribute(v.attribute) : ownText(src);
-  if (raw === null) return null;
-  const text = raw.replace(/\s+/g, " ").trim();
-  // 空串算「取不到」：一个空名字不表达任何判断，静默收进来会让 ×N 虚高
-  return text || null;
+/**
+ * 在命中节点上求值取值表达式，得到"谓词实际拿来做比较的那个字符串"。
+ *
+ * ★ **绝不 trim**：`[normalize-space()="{{name}}"]` 里做归一化的是表达式自己，
+ *   我们若再 trim 一次，就会让"正则通过但 XPath 不选它"成为可能 —— 一个只在
+ *   我们自己这边成立的匹配。原样返回才是诚实的。
+ * ★ XPath 用 `STRING_TYPE`：值可能是 `concat(...)` 的结果，不是节点集
+ *   （实测 `FIRST_ORDERED_NODE_TYPE` 会抛 "The result is not a node set"）。
+ */
+function readValueFrom(
+  doc: Document,
+  el: Element,
+  syntax: TemplateSyntax,
+  valueExpr: string,
+): string | null {
+  if (!valueExpr) return null;
+  try {
+    if (syntax === "css") {
+      return el.getAttribute(valueExpr);
+    }
+    const r = doc.evaluate(valueExpr, el, null, XPathResult.STRING_TYPE, null);
+    return r.stringValue;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -337,7 +434,7 @@ function readValue(el: Element, v: TemplateVariable): string | null {
 export function probeTemplate(doc: Document | null, fields: TemplateFields): TemplateProbe {
   const empty = (why: string, partial: Partial<TemplateProbe> = {}): TemplateProbe => ({
     state: "empty", visible: 0, total: 0, selected: 0, values: [],
-    unreadable: 0, why, concrete: [], capped: false, ...partial,
+    unreadable: 0, why, concrete: [], capped: false, valueExpr: "", ...partial,
   });
 
   const composed = composeTemplate(fields.expression, fields.variable);
@@ -352,28 +449,31 @@ export function probeTemplate(doc: Document | null, fields: TemplateFields): Tem
       · 历史数据里可能存着自相矛盾的一对（实测踩到：expression 已是 CSS，
         而 base 还是 `//a`、syntax 还是 `xpath` —— 界面全绿，探针报
         "集合里 0 个值"，看起来像模板不成立，其实是拿错了选择器）。
-      用派生值求值，这两种情况都不会再骗人；`fields.base` 只在展示时
-      （"当前用你手填的 base"）才需要区分。
   */
   const effective: TemplateFields = {
     ...fields,
     base: composed.base,
     syntax: composed.syntax,
   };
-  // ★ 人可能手动覆盖了 base。这里**不**拿派生值悄悄改回去（那会让界面显示的
-  //   base 和实际求值用的不一致），也不阻止 —— 手动覆盖是允许的。
-  //   但结构约束必须仍然成立：探针用持久化里的 base 求值，表达式用同一份检查。
+
+  if (!composed.valueExpr) {
+    return {
+      ...empty(
+        "从表达式里推不出变量取哪个值（取值位置必须写在命中节点自己的谓词里；" +
+          "嵌套在子孙谓词里的写法推不出来）",
+      ),
+      state: "unsupported",
+    };
+  }
 
   let re: RegExp | null = null;
-  if (fields.variable.mode === "regex") {
-    try {
-      re = new RegExp(fields.variable.expr);
-    } catch (e) {
-      return {
-        ...empty(`正则无效：${(e as Error)?.message ?? String(e)}`),
-        state: "unsupported",
-      };
-    }
+  try {
+    re = new RegExp(fields.variable.pattern);
+  } catch (e) {
+    return {
+      ...empty(`正则无效：${(e as Error)?.message ?? String(e)}`),
+      state: "unsupported",
+    };
   }
 
   const parsed = parsedFor(effective);
@@ -381,12 +481,17 @@ export function probeTemplate(doc: Document | null, fields: TemplateFields): Tem
   if (!result.ok) {
     return { ...empty(result.why), state: "unsupported" };
   }
+  // `evaluateAll` 已经把 `doc === null` 转成 `{ok:false}` 了，这里它必定非空；
+  // 但 TS 的类型收窄看不到那条路径，所以显式再判一次（不是死代码）。
+  if (!doc) {
+    return { ...empty("读不到 iframe 文档（可能跨源）"), state: "unsupported" };
+  }
 
   const visibleEls = result.elements.filter(isElementVisible);
   const total = result.elements.length;
   const visible = visibleEls.length;
   if (total === 0) {
-    return empty("集合选择器在这一屏里一个也没命中", { total, visible });
+    return empty("集合选择器在这一屏里一个也没命中", { total, visible, valueExpr: composed.valueExpr });
   }
 
   const values: string[] = [];
@@ -394,8 +499,13 @@ export function probeTemplate(doc: Document | null, fields: TemplateFields): Tem
   let unreadable = 0;
   const candidates: { el: Element; value: string }[] = [];
   for (const el of visibleEls) {
-    const value = readValue(el, fields.variable);
+    const value = readValueFrom(doc, el, effective.syntax, composed.valueExpr);
     if (value === null) {
+      unreadable += 1;
+      continue;
+    }
+    // 空串算"取不到"：一个空名字不表达任何判断，静默收进来会让 ×N 虚高
+    if (!value) {
       unreadable += 1;
       continue;
     }
@@ -403,19 +513,14 @@ export function probeTemplate(doc: Document | null, fields: TemplateFields): Tem
       seenValues.add(value);
       values.push(value);
     }
-    const matched =
-      fields.variable.mode === "literal"
-        ? value === fields.variable.expr
-        : (re?.test(value) ?? false);
-    if (matched) candidates.push({ el, value });
+    if (re?.test(value)) candidates.push({ el, value });
   }
 
   if (candidates.length === 0) {
-    const why =
-      fields.variable.mode === "literal"
-        ? `集合里有 ${values.length} 个值，但没有一个是「${fields.variable.expr}」`
-        : `集合里有 ${values.length} 个值，正则 /${fields.variable.expr}/ 没选中任何`;
-    return empty(why, { total, visible, values, unreadable });
+    const why = unreadable
+      ? `集合里有 ${values.length} 个值，正则 /${fields.variable.pattern}/ 没选中任何；另有 ${unreadable} 个取不到值`
+      : `集合里有 ${values.length} 个值，正则 /${fields.variable.pattern}/ 没选中任何`;
+    return empty(why, { total, visible, values, unreadable, valueExpr: composed.valueExpr });
   }
 
   const capped = candidates.length > MAX_TEMPLATE_HITS;
@@ -439,12 +544,6 @@ export function probeTemplate(doc: Document | null, fields: TemplateFields): Tem
   }
   if (unreadable) pieces.push(`${unreadable} 个取不到变量值，已排除`);
   if (capped) pieces.push(`超过 ${MAX_TEMPLATE_HITS} 个，只展开前 ${MAX_TEMPLATE_HITS} 个`);
-  if (fields.variable.mode === "regex") {
-    pieces.push("正则是把集合逐个过滤，不是单一可移植选择器");
-  }
-  if (fields.variable.kind === "attribute" && !fields.variable.attribute) {
-    return { ...empty("变量来源是属性，但没填属性名", { total, visible, values, unreadable }), state: "unsupported" };
-  }
 
   return {
     state: "set",
@@ -456,6 +555,7 @@ export function probeTemplate(doc: Document | null, fields: TemplateFields): Tem
     why: pieces.join(" · "),
     concrete,
     capped,
+    valueExpr: composed.valueExpr,
   };
 }
 
@@ -471,7 +571,7 @@ export interface SuggestItem {
   /**
    * 这个元素的文本是否**同时**出现在某个属性里（如 `title="V11"`）。
    *
-   * ★ 决定推荐 `kind=attribute` 还是 `kind=text`：
+   * ★ 决定推荐"属性 + 标准 CSS"还是"文本 + XPath"：
    *   属性能用标准 CSS（Selenium / Cypress 通用），文本只能靠 XPath。
    *   实测本仓库真实归档：`div.file-name` 11 个，其中 10 个 `title` 与文本
    *   完全相同（表头那个没有 title）—— 所以属性优先是**有依据的**，
@@ -487,18 +587,48 @@ export interface TemplateSuggestion {
   variable: TemplateVariable;
 }
 
+/** 正则字面量转义：让"用观察到的值拼一条正则"不会拼出语法坏掉的东西。 */
+function reEscape(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * 从观察到的族内值给一条**起始正则**。
+ *
+ * ★ 为什么不直接给一个"通用"的宽松正则（比如 `.+`）：那会把表头、操作列全
+ *   选进来，而界面会显示「命中 11 个」—— 看着像成功，实际多选了一堆。
+ * ★ 本归档里 V11 / V9 / 信创V8 / License平台 / 开放平台 混在一起，共同前缀
+ *   并不存在，所以**不能**诚实地泛化成 `^V\d+$`。
+ *   能泛化时才泛化（同一字面前缀 + 数字），否则就精确列出观察到的值 ——
+ *   这是当下**可验证为正确**的那一个，人想放宽再改。
+ */
+function suggestPattern(values: string[]): string {
+  const uniq = Array.from(new Set(values));
+  if (!uniq.length) return "";
+  // 全部都是 "同一前缀 + 数字" → 泛化
+  const m = uniq.map((v) => /^(.+?)(\d+)$/.exec(v));
+  if (m.every(Boolean)) {
+    const prefixes = new Set(m.map((x) => x![1]!));
+    if (prefixes.size === 1) {
+      return `^${reEscape([...prefixes][0]!)}\\d+$`;
+    }
+  }
+  // 否则：精确列出（超过 12 个就只列前 12 个并说明）
+  const shown = uniq.slice(0, 12);
+  const body = shown.map(reEscape).join("|");
+  const tail = uniq.length > shown.length ? "|…" : "";
+  return `^(?:${body}${tail})$`;
+}
+
 /**
  * 从一批采集结果里找「同模板、只有名字不同」的一族，给一份**预填建议**。
  *
  * ★ 保守到近乎不做事（有意为之）：
  *   - 只在同一 `tag`、共享一个**非位置**候选锚点、文本互异、≥2 条时才给；
  *   - **不从 nth 路径泛化** —— 实测那正是不可靠的部分（重排就错位）；
- *   - `label` **强制留空**：算法分不清这是「文件名」还是「版本」还是「日期」
+ *   - `desc` **强制留空**：算法分不清这是「文件名」还是「版本」还是「日期」
  *     （本归档里三者混在一起），那是人的语义判断，不能替他编；
  *   - 返回 `null` 时界面明说「没检测到同模板成组元素，请手动填写」。
- *
- * ★ 自动判别（②）：共享锚点是 `tag.class` 形态且这些元素**有文本** →
- *   文本类用 XPath 文本谓词；若锚点带属性比较 → 属性类用 CSS。
  */
 export function suggestTemplate(items: SuggestItem[]): TemplateSuggestion | null {
   const group = items.filter((i) => i.text && i.tag);
@@ -535,6 +665,9 @@ export function suggestTemplate(items: SuggestItem[]): TemplateSuggestion | null
     ? first.text_attribute
     : null;
 
+  const pattern = suggestPattern(group.map((i) => i.text));
+  if (!pattern) return null;
+
   let expression: string;
   let variable: TemplateVariable;
 
@@ -542,23 +675,16 @@ export function suggestTemplate(items: SuggestItem[]): TemplateSuggestion | null
     // 用共享锚点去掉该属性比较后的形态做 base（锚点本身可能已内含属性）
     const base = shared.locator.replace(new RegExp(`\\[${attrInfo.name}=[^\\]]*\\]`), "");
     expression = `${base}[${attrInfo.name}="{{name}}"]`;
-    variable = {
-      name: "name", label: "", kind: "attribute", from: "self",
-      descendant: "", attribute: attrInfo.name, mode: "literal", expr: first.text,
-    };
+    variable = { name: "name", desc: "", pattern };
   } else {
     // 没有可用属性 → 文本类必须走 XPath（标准 CSS 按不了文本）。
-    // 建议阶段不猜 DOM 结构，保守用 `self`；取值在子孙上时要人改成 descendant。
     const cls = shared.locator.includes(".") ? shared.locator.split(".").slice(1).join(".") : "";
     const clsToken = cls.split(" ")[0] ?? "";
     const base = clsToken
       ? `//${tag}[contains(concat(" ",normalize-space(@class)," ")," ${clsToken} ")]`
       : `//${tag}`;
     expression = `${base}[normalize-space()="{{name}}"]`;
-    variable = {
-      name: "name", label: "", kind: "text", from: "self",
-      descendant: "", attribute: "", mode: "literal", expr: first.text,
-    };
+    variable = { name: "name", desc: "", pattern };
   }
 
   const check = composeTemplate(expression, variable);

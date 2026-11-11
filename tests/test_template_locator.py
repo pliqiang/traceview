@@ -101,13 +101,8 @@ def _tpl(**over) -> dict:  # noqa: ANN003
         "syntax": "xpath",
         "variable": {
             "name": "name",
-            "label": "文件名",
-            "kind": "text",
-            "from": "self",
-            "descendant": "",
-            "attribute": "",
-            "mode": "literal",
-            "expr": "V11",
+            "desc": "文件名",
+            "pattern": r"^V\d+$",
         },
     }
     t.update(over)
@@ -136,15 +131,18 @@ def _node(tag="a", text=""):  # noqa: ANN001
 # ---------------------------------------------------------------------------
 
 
-def test_valid_template_body_dumps_full_variable_by_alias():
-    """``from`` 是 Python 关键字 → 落盘必须还原成 ``from`` 而不是 ``from_``，
-    且带默认值的字段（expr/attribute/descendant）不能被 exclude_unset 吞掉。"""
+def test_template_body_dumps_every_variable_field():
+    """落盘时 ``variable`` 的每个字段都要在。
+
+    ★ 为什么这条重要：嵌套模型会继承外层的 ``exclude_unset``，把带默认值的
+      字段一起丢掉，落盘就成了一个缺字段的半截对象。去掉 ``from_`` 别名之后
+      不再需要 ``by_alias``，但「显式 dump 全字段」这条必须仍然成立。
+    """
     b = ElementPatchBody.model_validate({"template": _tpl()})
     patch = b.model_dump(exclude_unset=True, exclude={"template"})
-    patch["template"] = b.template.model_dump(by_alias=True, mode="json")
+    patch["template"] = b.template.model_dump(mode="json")
     v = patch["template"]["variable"]
-    assert v["from"] == "self" and "from_" not in v
-    assert v["expr"] == "V11" and v["attribute"] == "" and v["descendant"] == ""
+    assert v == {"name": "name", "desc": "文件名", "pattern": r"^V\d+$"}
 
 
 @pytest.mark.parametrize(
@@ -154,13 +152,15 @@ def test_valid_template_body_dumps_full_variable_by_alias():
         (lambda t: t.update(expression='//a[text()="V11"]'), "占位符缺失"),
         (lambda t: t.update(base='//a[text()="{{name}}"]'), "base 含占位符"),
         (lambda t: t.update(syntax="playwright"), "syntax 非法"),
-        (lambda t: t["variable"].update(mode="globby"), "mode 非法"),
-        (lambda t: t["variable"].update(kind="nope"), "kind 非法"),
-        (lambda t: t["variable"].update(label=""), "label 空"),
+        (lambda t: t["variable"].update(desc=""), "desc 空"),
+        (lambda t: t["variable"].update(pattern=""), "pattern 空"),
         (lambda t: t["variable"].update(name=""), "name 空"),
-        (lambda t: t["variable"].update(expr="x" * 201), "expr 超长"),
+        (lambda t: t["variable"].update(pattern="x" * 201), "pattern 超长"),
         (lambda t: t.update(expression="x" * 501), "expression 超长"),
-        (lambda t: t["variable"].update(**{"from": "child"}), "from 非法"),
+        # ★ 已删掉的字段必须仍然被拒：``extra="forbid"`` 是这里唯一能证明
+        #   "人填的属性名和表达式里比较的属性不是同一个"这类错误进不来的守卫。
+        (lambda t: t["variable"].update(kind="text"), "已删除的 kind 必须被拒"),
+        (lambda t: t["variable"].update(label="文件名"), "旧字段 label 必须被拒"),
     ],
 )
 def test_template_body_rejects_bad_shapes(mutate, why):  # noqa: ANN001
@@ -195,7 +195,8 @@ def test_patch_writes_template_and_can_clear_it(data_root):  # noqa: ANN001
 
     services_locators.update_locator(PAGE_KEY, "l1-aaaaaa", {"template": _tpl()})
     got = services_locators.read_locators(PAGE_KEY)["locators"][0]
-    assert got["template"]["variable"]["label"] == "文件名"
+    assert got["template"]["variable"]["desc"] == "文件名"
+    assert got["template"]["variable"]["pattern"] == r"^V\d+$"
     assert got["name"] == "" and got["selector"].startswith("div:")
 
     services_locators.update_locator(PAGE_KEY, "l1-aaaaaa", {"template": None})

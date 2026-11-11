@@ -119,71 +119,72 @@ def _run() -> int:
             ok(staged.count() > 0, "点开后出现「未保存」标记", f"count={staged.count()}")
 
             if staged.count() > 0:
-                print("== 3. 详情列的「模板 / 变量」节 ==")
+                print("== 3. 详情列的「模板 / 变量」节（四行布局）==")
                 tpl_toggle = page.locator("[data-tv-template-enable]")
                 ok(tpl_toggle.count() > 0, "出现「+ 加变量」入口")
 
                 if tpl_toggle.count() > 0:
                     tpl_toggle.first.click()
                     page.wait_for_timeout(600)
-                    ok(page.locator("[data-tv-template-expression]").count() > 0, "出现表达式输入框")
-                    ok(page.locator("[data-tv-var-label]").count() > 0, "出现「这个变量是什么」（必填）")
-                    ok(page.locator("[data-tv-template-probe]").count() > 0, "出现「验一遍」按钮")
 
-                    # ★ 常用字段必须**不用展开高级区**就能填完（用户明确嫌复杂）
-                    ok(page.locator("[data-tv-var-mode]").count() > 0, "绑定方式在常用区（不用展开）")
-                    ok(page.locator("[data-tv-var-expr]").count() > 0, "取值在常用区（不用展开）")
+                    # ★ 用户要求的四行：表达式 / 变量名+正则 / 验证按钮 / 验证结果。
+                    #   这四条**不用展开任何折叠区**就都得在。
+                    ok(page.locator("[data-tv-template-expression]").count() > 0,
+                       "① 元素定位表达式")
+                    ok(page.locator("[data-tv-var-desc]").count() > 0,
+                       "② 变量名称")
+                    ok(page.locator("[data-tv-var-pattern]").count() > 0,
+                       "② 正则表达式")
+                    ok(page.locator("[data-tv-template-probe]").count() > 0,
+                       "③ 验证按钮")
 
-                    # 下拉框必须可读：不能是"透明底 + 浅字"（白底白字）
-                    sel_style = page.evaluate(
+                    # ★ 删掉的那一堆字段不许再出现在界面上：它们的语义已经
+                    #   由表达式本身决定，留一个控件就多一份"选的和写的不一致"。
+                    stale = page.evaluate(
                         """() => {
-                            const s = document.querySelector('[data-tv-var-mode]');
-                            if (!s) return null;
-                            const cs = getComputedStyle(s);
-                            const opt = s.querySelector('option');
-                            const ocs = opt ? getComputedStyle(opt) : null;
+                            const t = document.body.innerText;
                             return {
-                                selBg: cs.backgroundColor,
-                                selColor: cs.color,
-                                optBg: ocs ? ocs.backgroundColor : null,
-                                optColor: ocs ? ocs.color : null,
+                                selectCount: document.querySelectorAll(
+                                    '[data-tv-template-advanced] select').length,
+                                hasBind: t.includes('绑定方式'),
+                                hasFrom: t.includes('从哪个节点取'),
+                                hasKind: t.includes('取什么'),
+                                hasBase: t.includes('集合选择器'),
+                                modeExists: !!document.querySelector('[data-tv-var-mode]'),
+                                literalExists: !!document.querySelector('[data-tv-var-expr]'),
                             };
                         }"""
                     )
-                    ok(bool(sel_style), "能读到下拉框样式")
-                    if sel_style:
-                        # 透明底会让系统默认白底 + 浅色字 → 看不见
-                        ok(sel_style["selBg"] not in ("rgba(0, 0, 0, 0)", "transparent"),
-                           "★ 下拉框背景不是透明的", str(sel_style["selBg"]))
-                        ok(sel_style["optBg"] not in ("rgba(0, 0, 0, 0)", "transparent", None),
-                           "★ 选项也带背景色（否则白底白字）", str(sel_style["optBg"]))
-                        print(f"       下拉样式：{sel_style}")
+                    ok(stale["selectCount"] == 0, "★ 模板区不再有下拉框", str(stale))
+                    ok(not stale["hasBind"], "★ 没有「绑定方式」（只保留正则）", str(stale))
+                    ok(not stale["hasFrom"], "★ 没有「从哪个节点取」", str(stale))
+                    ok(not stale["hasKind"], "★ 没有「取什么」", str(stale))
+                    ok(not stale["hasBase"], "★ 没有可编辑的「集合选择器」", str(stale))
+                    ok(not stale["modeExists"] and not stale["literalExists"],
+                       "★ 单值模式的下拉/输入框已删除", str(stale))
 
-                    # 填变量说明 + 表达式，然后验
-                    page.locator("[data-tv-var-label]").first.fill("文件名")
-                    # ★ 表达式在「高级」折叠区里：先展开，否则 fill 会等不到元素。
-                    adv = page.locator("[data-tv-template-advanced] summary")
-                    if adv.count() > 0:
-                        adv.first.click()
-                        page.wait_for_timeout(300)
+                    # 表达式必须**不用展开**就能直接填
                     expr = page.locator("[data-tv-template-expression]").first
                     # ★ 用**真实归档里实测存在**的锚点：div.file-name（11 个），
                     #   且 10 个带 title。不要用 a.display-name —— 那份归档里 0 个，
                     #   用它测出来的"empty"是测试假象，不是产品问题。
                     expr.fill('div.file-name[title="{{name}}"]')
-                    page.wait_for_timeout(500)
-                    base_txt = page.locator("[data-tv-template-base]").first.inner_text()
-                    ok("file-name" in base_txt, "集合选择器已按表达式派生", base_txt[:100])
-                    ok("title" not in base_txt, "派生时去掉了含变量的末尾谓词", base_txt[:100])
+                    page.wait_for_timeout(600)
 
-                    # 属性类 + 正则：选中一组真实存在的文件名
-                    mode = page.locator("[data-tv-var-mode]")
-                    if mode.count() > 0:
-                        mode.first.select_option("regex")
-                        page.wait_for_timeout(300)
+                    # ★ 取值位置必须由表达式**推出来**并显示在界面上。
+                    #   这是删掉 kind/from/descendant 之后唯一还说得清
+                    #   "正则拿哪个字符串去比"的地方。
+                    vex = page.locator("[data-tv-template-value-expr]")
+                    ok(vex.count() > 0, "界面显示推出来的取值位置")
+                    if vex.count() > 0:
+                        vtxt = vex.first.inner_text().strip()
+                        ok(vtxt == "title", "★ 取值位置推成 title", vtxt)
+
+                    # 变量名 + 正则
+                    page.locator("[data-tv-var-desc]").first.fill("文件名")
                     # 真实取值里有 V11 / V9 / V8 / V10 / V12，且有个表头「文件名」没有 title
-                    page.locator("[data-tv-var-expr]").first.fill("^V\\d+$")
-                    page.wait_for_timeout(300)
+                    page.locator("[data-tv-var-pattern]").first.fill("^V\\d+$")
+                    page.wait_for_timeout(400)
                     page.locator("[data-tv-template-probe]").first.click()
                     # ★ 探针是"按钮 → setTimeout(0) → 同步求值 → 回报 → 画布重画"
                     #   的链路，家族框比回执晚一拍。只等固定毫秒会在徽章出现前
@@ -196,8 +197,9 @@ def _run() -> int:
                         pass
                     page.wait_for_timeout(1200)
 
+                    print("== 3b. 验证结果 ==")
                     state = page.locator("[data-tv-template-probe-state]")
-                    ok(state.count() > 0, "探针给出回执")
+                    ok(state.count() > 0, "④ 验证结果有回执")
                     if state.count() > 0:
                         st = state.first.get_attribute("data-tv-template-probe-state")
                         txt = state.first.inner_text()
@@ -206,6 +208,17 @@ def _run() -> int:
                         ok(st != "unsupported", "在本快照上应当能算（不是 unsupported）", str(st))
                         # ★ 关键断言：真实归档里有 5 个 ^V\d+$ 的文件名
                         ok(st == "set", "★ 正则选中了一组（应当 set）", str(st))
+                        # ★ 标题只说一次"命中 N 个可见定位"，不许重复刷屏
+                        title_el = page.locator("[data-tv-template-probe-title]")
+                        ok(title_el.count() == 1, "主结论只出现一次")
+                        if title_el.count() == 1:
+                            ttext = title_el.first.inner_text()
+                            ok("命中" in ttext and "可见定位" in ttext,
+                               "主结论措辞是「命中 N 个可见定位」", ttext)
+                            whole = state.first.inner_text()
+                            ok(whole.count("命中") == 1,
+                               "★ 同一段话里「命中」只出现一次（不重复渲染）", whole[:160])
+
                         # ★ 家族框画在**归档 iframe 内部**（注入 outline 与徽章），
                         #   `page.locator` 只在主文档里找，必然为 0。
                         #   必须进 frame 里数 —— 这是脚本问题，不是产品问题。
@@ -279,10 +292,16 @@ def _run() -> int:
                                 "★ base 是 expression 的前缀（同一套派生）",
                                 f"base={base!r} expr={expr[:60]!r}",
                             )
+                            # ★ 变量只有三个字段，且没有已删除的旧字段
+                            var = tp["variable"]
                             ok(
-                                tp["variable"]["label"] != "",
-                                "落盘的变量说明非空（强制的语义字段）",
+                                set(var) == {"name", "desc", "pattern"},
+                                "★ 落盘的 variable 只有 name/desc/pattern",
+                                str(sorted(var)),
                             )
+                            ok(var["desc"] != "", "落盘的变量名称非空（强制的语义字段）")
+                            ok(var["pattern"] != "", "落盘的正则非空")
+
 
         print("== 5. 控制台无报错 ==")
         errors = [c for c in console if c.startswith("PAGEERROR") or c.startswith("error:")]

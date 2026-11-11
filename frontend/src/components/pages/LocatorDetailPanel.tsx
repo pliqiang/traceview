@@ -15,9 +15,7 @@ import { GrowTextarea } from "@/components/ui/grow-textarea";
 import { PanelShell } from "@/components/ui/panel";
 import { REGION_COLOR, REGION_LABEL } from "@/lib/regions";
 import {
-  buildBoundExpression,
   composeTemplate,
-  detectSyntax,
   probeTemplate,
   type TemplateProbe,
   type TemplateSuggestion,
@@ -216,40 +214,37 @@ function LocatorCandidates({
 // 模板 / 变量（已保存行与未保存行共用同一套）
 // ---------------------------------------------------------------------------
 
-/**
- * 原生 `<select>` 的样式。
- *
- * ★ `bg-card` + `text-foreground` 必须**显式**给，不能靠 `bg-transparent`：
- *   展开的选项列表由**操作系统/浏览器**绘制，它会用系统默认底色（浅色），
- *   而此时 `text-foreground` 是深色主题下的浅色文字 —— 结果就是
- *   白底白字，看起来"下拉是空白的"。用户报的就是这个。
- *   `<option>` 还要再单独给一次：部分浏览器（Chromium on Windows）不继承
- *   select 的背景到选项上。
- */
-const SELECT_CLS =
-  "mt-0.5 h-6 w-full rounded border border-input bg-card px-1 text-[10px] text-foreground " +
-  "focus-visible:border-primary disabled:opacity-60";
-const OPTION_CLS = "bg-card text-foreground";
+/*
+  ★ 这里原本有两个 `SELECT_CLS` / `OPTION_CLS` 常量，给模板区的两个 `<select>`
+    兜「深色主题下展开的选项白底白字」。取值位置改成从表达式推导之后，
+    模板区**不再有 select**，常量随之删除。
 
-/** 空的变量定义：label 故意留空，强制人填写语义。 */
+    但这个坑没有消失：展开的选项列表由操作系统绘制，会用系统默认底色（浅色），
+    而 `text-foreground` 在深色主题下是浅色字。以后在本文件里加回任何
+    `<select>`，必须**显式**给 `bg-card text-foreground`，并且 `<option>` 上
+    要再给一次（Chromium on Windows 不继承 select 的背景到选项上）。
+*/
+
+/**
+ * 变量标识固定是 `name`。
+ *
+ * ★ 为什么不做成可编辑：一个模板只支持**一个**变量（多变量的表达式推导、
+ *   绑定、探针会立刻变成另一套复杂度），而唯一那个变量叫什么名字，对表达式
+ *   求值毫无影响 —— 让人改它只会制造"表达式里写的和表头显示的不是同一个"
+ *   这类不可能自查的错误。界面上要区分的语义放在「变量名称」里。
+ */
+const VAR_TOKEN = "{{name}}";
+
+/** 空的变量定义：名称故意留空，强制人填写语义。 */
 function emptyVariable(): TemplateVariable {
-  return {
-    name: "name",
-    label: "",
-    kind: "text",
-    from: "self",
-    descendant: "",
-    attribute: "",
-    mode: "literal",
-    expr: "",
-  };
+  return { name: "name", desc: "", pattern: "" };
 }
 
 /** 空的模板：给一条 XPath 文本谓词起步（本归档文件名是纯文本节点）。 */
 function emptyTemplate(): TemplateFields {
   return {
-    expression: '//a[normalize-space()="{{name}}"]',
-    base: "//a",
+    expression: `//div[normalize-space()="${VAR_TOKEN}"]`,
+    base: "//div",
     syntax: "xpath",
     variable: emptyVariable(),
   };
@@ -267,10 +262,19 @@ function fromSuggestion(s: TemplateSuggestion): TemplateFields {
 /**
  * 「模板 / 变量」——把一批同模板、只有名字不同的元素沉淀成**一条**资产。
  *
+ * ★ 布局只有四行（用户明确要求的最小形态）：
+ *     ① 元素定位表达式  ② 变量名称 + 正则  ③ 验证按钮  ④ 验证结果
+ *   上一版铺了 8 个字段（绑定方式 / 取值 / 标识 / 从哪个节点取 / 取什么 /
+ *   属性名 / 取值节点选择器 / 派生 base），其中 6 个是**冗余**：
+ *   · 「文本还是属性」「从哪取」表达式自己已经说清楚了
+ *     （`[normalize-space()="{{name}}"]` vs `[@title="{{name}}"]`）；
+ *   · 唯一真源是表达式，把派生结果再摊成一堆可编辑字段只会互相打脸。
+ *   所以删掉它们，改成**由表达式反推取值位置**（`deriveValueExpr`）。
+ *
+ * ★ 只保留正则：这个功能就是用来匹配多个的。留一个"等于某个值"，等于给
+ *   "定位一个元素"开第二条路（已经有了 `selector`）。
+ *
  * ★ 已保存 / 未保存共用此节：两者填的是同样的字段，另写一份必然有一处漏改。
- * ★ 人只编辑结构化字段 + 一个 `expression` 字符串；`base`/`syntax` 由
- *   `composeTemplate` 派生（界面只读展示）。服务端不重算，所以这里显示什么，
- *   落盘就是什么 —— 不存在两份字符串漂移。
  * ★ 探针由**按钮触发**（不在每次按键上跑 6.8MB 文档），并标明验的是哪份快照。
  * ★ `readOnly`（对比视图）整节只读、不跑探针。
  */
@@ -302,7 +306,7 @@ function TemplateSection({
   // 换选中项 / 模板字段变了 → 清掉旧结论，绝不把上一条的结论挂到这一条上
   useEffect(() => {
     setLocalProbe(null);
-  }, [value?.expression, value?.variable.label, archiveKey]);
+  }, [value?.expression, value?.variable.desc, value?.variable.pattern, archiveKey]);
 
   const patch = (part: Partial<TemplateFields>) => {
     if (!value) return;
@@ -339,17 +343,12 @@ function TemplateSection({
     );
   }
 
-  const syntax = detectSyntax(value.expression);
-  const synLabel = syntax === "xpath" ? "XPath" : "标准 CSS";
-  const synWhy = syntax === "xpath"
-    ? "文件名是纯文本节点，标准 CSS 按不了文本 → XPath 文本谓词"
-    : "属性锚点，标准 CSS 更可移植（Selenium / Cypress 通用）";
-
   const runProbe = () => {
     if (!value || !doc) {
       setLocalProbe({
         state: "unsupported", visible: 0, total: 0, selected: 0, values: [],
-        unreadable: 0, why: "读不到这份快照的 iframe 文档（可能跨源）", concrete: [], capped: false,
+        unreadable: 0, why: "读不到这份快照的 iframe 文档（可能跨源）", concrete: [],
+        capped: false, valueExpr: "",
       });
       return;
     }
@@ -364,8 +363,6 @@ function TemplateSection({
           看起来像"这个模板不成立"，而真相是它拿错了选择器。
           实测踩到：把表达式改成 `div.file-name[title="{{name}}"]`，
           探针仍用旧的 base `//a`，于是只看见 2 个节点、0 个值。
-
-          UI 上那条「集合选择器（派生）」显示的是派生值，探针也必须用同一个。
       */
       const effective: TemplateFields =
         composed && composed.ok
@@ -378,15 +375,8 @@ function TemplateSection({
     }, 0);
   };
 
-  const boundPreview = (() => {
-    if (!value || !composed?.ok) return null;
-    if (value.variable.mode === "regex") {
-      return `正则 /${value.variable.expr}/ —— 对集合结果的 JS 过滤，不是单一可移植选择器`;
-    }
-    const one = localProbe?.values?.[0] ?? value.variable.expr;
-    if (!one) return null;
-    return buildBoundExpression(value.expression, value.variable, one);
-  })();
+  /** 正则 / 表达式只要有一个不成立，就禁用验证——别让人对着坏输入点按钮。 */
+  const canProbe = !!composed?.ok && !!value.variable.pattern.trim() && !probing;
 
   return (
     <div className="mb-2 rounded border border-primary/30 bg-primary/5 px-1.5 py-1.5">
@@ -407,189 +397,81 @@ function TemplateSection({
         )}
       </div>
 
-      {/* 变量说明：唯一强制人工填的语义字段 */}
-      <label className="mb-1.5 block text-2xs text-faint-foreground">
-        这个变量是什么？（必填）
-        <input
-          value={value.variable.label}
-          onChange={(e) => patchVar({ label: e.target.value })}
+      {/* ① 元素定位表达式 */}
+      <label className="block text-2xs text-faint-foreground">
+        元素定位表达式
+        <textarea
+          value={value.expression}
+          onChange={(e) => patch({ expression: e.target.value })}
           readOnly={readOnly}
-          placeholder="比如：文件名 / 版本号 / 日期"
-          data-tv-var-label="1"
-          className="mt-0.5 h-7 w-full rounded border border-input bg-transparent px-1.5 text-2xs text-foreground placeholder:text-faint-foreground focus-visible:border-primary read-only:opacity-70"
+          rows={2}
+          placeholder={`//div[normalize-space()="${VAR_TOKEN}"]`}
+          data-tv-template-expression="1"
+          className="mono mt-0.5 w-full resize-y rounded border border-input bg-transparent px-1.5 py-1 text-[10px] leading-relaxed text-foreground placeholder:text-faint-foreground/60 focus-visible:border-primary read-only:opacity-70"
         />
       </label>
 
-      {/* 取值：常用模式只填这一行 */}
-      <div className="mb-1.5 grid grid-cols-2 gap-1 text-2xs text-faint-foreground">
+      {/* ② 变量名称 + 正则（同一行，左侧语义 / 右侧匹配规则） */}
+      <div className="mt-1.5 grid grid-cols-[minmax(0,1fr)_minmax(0,1.35fr)] gap-1 text-2xs text-faint-foreground">
         <label className="block">
-          绑定方式
-          <select
-            value={value.variable.mode}
-            onChange={(e) => patchVar({ mode: e.target.value as TemplateVariable["mode"] })}
-            disabled={readOnly}
-            data-tv-var-mode="1"
-            className={SELECT_CLS}
-          >
-            <option value="literal" className={OPTION_CLS}>等于某个值（定位一行）</option>
-            <option value="regex" className={OPTION_CLS}>匹配一组（正则）</option>
-          </select>
+          变量名称
+          <input
+            value={value.variable.desc}
+            onChange={(e) => patchVar({ desc: e.target.value })}
+            readOnly={readOnly}
+            placeholder="文件名"
+            data-tv-var-desc="1"
+            className="mt-0.5 h-6 w-full rounded border border-input bg-transparent px-1 text-[10px] text-foreground placeholder:text-faint-foreground/60 focus-visible:border-primary read-only:opacity-70"
+          />
         </label>
         <label className="block">
-          取值
+          正则表达式
           <input
-            value={value.variable.expr}
-            onChange={(e) => patchVar({ expr: e.target.value })}
+            value={value.variable.pattern}
+            onChange={(e) => patchVar({ pattern: e.target.value })}
             readOnly={readOnly}
-            placeholder={value.variable.mode === "literal" ? "V11" : "^V\\d+$"}
-            data-tv-var-expr="1"
-            className="mono mt-0.5 h-6 w-full rounded border border-input bg-transparent px-1 text-[10px] text-foreground read-only:opacity-70"
+            placeholder="^V\d+$"
+            data-tv-var-pattern="1"
+            className="mono mt-0.5 h-6 w-full rounded border border-input bg-transparent px-1 text-[10px] text-foreground placeholder:text-faint-foreground/60 focus-visible:border-primary read-only:opacity-70"
           />
         </label>
       </div>
 
-      {/* 高级：默认折叠。绝大多数场景用不到，摊开会把"就三件事"变成"八个字段"。 */}
-      <details className="mb-1.5" data-tv-template-advanced="1">
-        <summary className="cursor-pointer list-none text-[10px] text-faint-foreground/80 hover:text-foreground">
-          高级（表达式 / 取值位置）▾
-        </summary>
-        <div className="mt-1 space-y-1.5">
-          {/* 表达式：唯一真源 */}
-          <label className="block text-2xs text-faint-foreground">
-            元素定位表达式（含且仅含一个{" "}
-            <span className="mono text-primary">{"{{"}{value.variable.name}{"}}"}</span>）
-            <textarea
-              value={value.expression}
-              onChange={(e) => patch({ expression: e.target.value })}
-              readOnly={readOnly}
-              rows={2}
-              data-tv-template-expression="1"
-              className="mono mt-0.5 w-full resize-y rounded border border-input bg-transparent px-1.5 py-1 text-[10px] leading-relaxed text-foreground focus-visible:border-primary read-only:opacity-70"
-            />
-          </label>
+      {/*
+        ★ 取值位置必须显示出来，但**不给可编辑控件**：它由表达式决定。
 
-          <div className="grid grid-cols-2 gap-1 text-2xs text-faint-foreground">
-            <label className="block">
-              标识
-              <input
-                value={value.variable.name}
-                onChange={(e) => patchVar({ name: e.target.value.replace(/[^\w-]/g, "") })}
-                readOnly={readOnly}
-                className="mono mt-0.5 h-6 w-full rounded border border-input bg-transparent px-1 text-[10px] text-foreground read-only:opacity-70"
-              />
-            </label>
-            <label className="block">
-              从哪个节点取
-              <select
-                value={value.variable.from}
-                onChange={(e) => patchVar({ from: e.target.value as TemplateVariable["from"] })}
-                disabled={readOnly}
-                className={SELECT_CLS}
-              >
-                <option value="self" className={OPTION_CLS}>命中节点自身</option>
-                <option value="descendant" className={OPTION_CLS}>子孙节点</option>
-              </select>
-            </label>
-            <label className="block">
-              取什么
-              <select
-                value={value.variable.kind}
-                onChange={(e) => patchVar({ kind: e.target.value as TemplateVariable["kind"] })}
-                disabled={readOnly}
-                className={SELECT_CLS}
-              >
-                <option value="text" className={OPTION_CLS}>文本</option>
-                <option value="attribute" className={OPTION_CLS}>属性</option>
-              </select>
-            </label>
-            {value.variable.kind === "attribute" ? (
-              <label className="block">
-                属性名
-                <input
-                  value={value.variable.attribute}
-                  onChange={(e) => patchVar({ attribute: e.target.value })}
-                  readOnly={readOnly}
-                  placeholder="title"
-                  className="mono mt-0.5 h-6 w-full rounded border border-input bg-transparent px-1 text-[10px] text-foreground read-only:opacity-70"
-                />
-              </label>
-            ) : null}
-            {value.variable.from === "descendant" ? (
-              <label className="col-span-2 block">
-                取值节点选择器（CSS）
-                <input
-                  value={value.variable.descendant}
-                  onChange={(e) => patchVar({ descendant: e.target.value })}
-                  readOnly={readOnly}
-                  placeholder="a.display-name"
-                  className="mono mt-0.5 h-6 w-full rounded border border-input bg-transparent px-1 text-[10px] text-foreground read-only:opacity-70"
-                />
-              </label>
-            ) : null}
-          </div>
-
-          {/* 派生的集合选择器（只读） */}
-          <div className="rounded border border-dashed border-border px-1.5 py-1">
-            <div className="flex items-baseline gap-1 text-[10px] text-faint-foreground/80">
-              <span>集合选择器（派生）</span>
-              <span className="flex-1" />
-              <span className="mono">{synLabel}</span>
-            </div>
-            <div
-              className="mono mt-0.5 break-all text-[10px] leading-relaxed text-muted-foreground select-all"
-              data-tv-template-base="1"
-            >
-              {composed?.ok ? composed.base : value.base}
-            </div>
-            <div className="mt-0.5 text-[10px] leading-snug text-faint-foreground/70">{synWhy}</div>
-            {composed && !composed.ok ? (
-              <div
-                data-tv-template-error="1"
-                className="mt-1 rounded bg-danger/10 px-1 py-0.5 text-[10px] text-danger"
-              >
-                {composed.error}
-              </div>
-            ) : null}
-            {composed?.ok && composed.base !== value.base ? (
-              <div className="mt-1 text-[10px] text-warning">已手动覆盖集合选择器（按你填的求值）</div>
-            ) : null}
-          </div>
-        </div>
-      </details>
-
-      {/* 绑定取值预览：可直接复制的具体表达式 */}
-      {boundPreview ? (
-        <div className="mb-1.5 rounded border border-border bg-background/40 px-1.5 py-1">
-          <div className="text-[10px] text-faint-foreground/80">
-            {value.variable.mode === "literal" ? "绑定后的具体表达式（可复制使用）" : "绑定方式说明"}
-          </div>
-          <div className="mono mt-0.5 break-all text-[10px] leading-relaxed text-foreground/90 select-all" data-tv-template-bound="1">
-            {boundPreview}
-          </div>
-          {value.variable.mode === "literal" ? (
-            <button
-              type="button"
-              onClick={() => void navigator.clipboard?.writeText(boundPreview)}
-              className="mt-1 rounded border border-border px-1 py-0.5 text-[10px] text-muted-foreground hover:bg-accent"
-            >
-              复制
-            </button>
-          ) : null}
+          删掉 kind/from/descendant 之后，"正则拿哪个字符串去比"完全由
+          `deriveValueExpr` 从表达式反推。不显示的话，人只能靠猜 ——
+          而猜错的表现是「验证通过但圈错了元素」，很难自查。
+      */}
+      {composed?.ok && composed.valueExpr ? (
+        <div className="mt-1 text-[10px] leading-snug text-faint-foreground/80">
+          正则匹配的是{" "}
+          <span className="mono text-foreground/90" data-tv-template-value-expr="1">
+            {composed.valueExpr}
+          </span>
+          <span className="text-faint-foreground/60">（从表达式谓词里推出来的，改了表达式它就跟着变）</span>
         </div>
       ) : null}
 
-      {/* 集合探针：按钮触发 + 回执 */}
+      {/* ③ 验证按钮 */}
       {readOnly ? null : (
-        <div className="flex items-center gap-1">
+        <div className="mt-1.5 flex items-center gap-1">
           <button
             type="button"
             data-tv-template-probe="1"
-            disabled={probing || !composed?.ok}
+            disabled={!canProbe}
             onClick={runProbe}
             className="rounded bg-primary px-2 py-1 text-2xs text-primary-foreground hover:opacity-90 disabled:opacity-40"
-            title={composed?.ok ? "在当前快照上验一遍：这一族到底命中了谁" : composed?.error}
+            title={
+              !composed?.ok
+                ? composed?.error
+                : !value.variable.pattern.trim()
+                  ? "先填正则"
+                  : "在当前快照上验一遍：这一族到底命中了谁"
+            }
           >
-            {probing ? "验算中…" : "验一遍"}
+            {probing ? "验证中…" : "验证"}
           </button>
           <span className="text-[10px] text-faint-foreground">
             {archiveKey ? `在 ${archiveKey.slice(0, 8)}… 上验` : "当前快照"}
@@ -597,6 +479,7 @@ function TemplateSection({
         </div>
       )}
 
+      {/* ④ 验证结果 */}
       {localProbe ? (
         <div
           data-tv-template-probe-state={localProbe.state}
@@ -623,19 +506,33 @@ function TemplateSection({
                 ? "判不了"
                 : "没选中任何实例"}
           </div>
-          <div className="mt-0.5 opacity-90">{localProbe.why}</div>
+          {localProbe.why ? <div className="mt-0.5 opacity-90">{localProbe.why}</div> : null}
           {localProbe.values.length > 0 ? (
             <div className="mono mt-0.5 break-all opacity-80">
               集合里的值：{localProbe.values.slice(0, 12).join(" · ")}
               {localProbe.values.length > 12 ? ` …（共 ${localProbe.values.length} 个）` : ""}
             </div>
           ) : null}
-          {localProbe.unreadable > 0 ? (
-            <div className="mt-0.5">{localProbe.unreadable} 个节点取不到变量值，已排除（没有静默丢弃）</div>
-          ) : null}
-          {localProbe.capped ? (
-            <div className="mt-0.5">超过 200 个，只展开前 200 个具体表达式</div>
-          ) : null}
+        </div>
+      ) : null}
+
+      {/* 表达式本身不成立 / 推不出取值位置时，如实说，并在保存前拦住 */}
+      {composed && !composed.ok ? (
+        <div
+          data-tv-template-error="1"
+          className="mt-1 rounded bg-danger/10 px-1.5 py-1 text-[10px] leading-snug text-danger"
+        >
+          {composed.error}
+        </div>
+      ) : null}
+      {composed?.ok && !composed.valueExpr ? (
+        <div
+          data-tv-template-no-value="1"
+          className="mt-1 rounded bg-warning/10 px-1.5 py-1 text-[10px] leading-snug text-warning"
+        >
+          从表达式里推不出变量取哪个值 —— 取值位置要写在命中节点自己的谓词里，
+          例如 <span className="mono">[normalize-space()="{VAR_TOKEN}"]</span> 或{" "}
+          <span className="mono">[@title="{VAR_TOKEN}"]</span>。现在能保存，但验证会判「判不了」。
         </div>
       ) : null}
 

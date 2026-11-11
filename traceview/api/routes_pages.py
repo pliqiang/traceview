@@ -448,23 +448,28 @@ class CollectBody(BaseModel):
 class TemplateVariableBody(BaseModel):
     """变量模板里的「变量」定义。
 
-    只做**最小不变量校验**：结构合法、占位符唯一、长度受限。
-    ★ 刻意**不**在这里重算 ``base`` / ``syntax`` / ``bind`` —— 那是前端
+    ★ 只有两个字段，因为**取值位置不再由人选择**：
+      「文本还是属性」「从哪个节点取」表达式自己已经说清楚了
+      （``[normalize-space()="{{name}}"]`` 取文本、``[@title="{{name}}"]``
+      取 title），多存一份就必然出现"人填的属性名和表达式里比较的属性不是
+      同一个"这种不可能自查的错误。前端 ``deriveValueExpr`` 从表达式反推，
+      推不出来就如实报"判不了"。
+
+    ★ ``pattern`` 只有正则，没有「等于某个值」：这个功能就是用来匹配多个的，
+      留一个单值模式等于给「定位一个元素」开第二条路（已经有了 ``selector``）。
+
+    ★ 刻意**不**在这里重算 ``base`` / ``syntax`` / ``valueExpr`` —— 那是前端
       ``composeTemplate`` 的唯一真源。服务端再实现一遍派生规则，就会出现
-      两套规则漂移（正是指纹层刻意避免的那个坑）。``base`` 由客户端派生并
-      持久化，服务端只校验「它不含占位符」，不一致会在集合探针里当场暴露。
+      两套规则漂移（正是指纹层刻意避免的那个坑）。
     """
 
     name: str = Field(min_length=1, max_length=32)
-    label: str = Field(min_length=1, max_length=80)
-    kind: str = Field(pattern=r"^(text|attribute)$")
-    from_: str = Field(alias="from", pattern=r"^(self|descendant)$")
-    descendant: str = Field(default="", max_length=200)
-    attribute: str = Field(default="", max_length=64)
-    mode: str = Field(pattern=r"^(literal|regex)$")
-    expr: str = Field(default="", max_length=200)
+    #: 取值来源的**语义说明**（原来叫 label）。人工必填。
+    desc: str = Field(min_length=1, max_length=80)
+    #: 正则源码（JS 语法）。前端用 ``new RegExp(pattern)`` 直接构造。
+    pattern: str = Field(min_length=1, max_length=200)
 
-    model_config = {"populate_by_name": True}
+    model_config = {"extra": "forbid"}
 
 
 class TemplateBody(BaseModel):
@@ -657,12 +662,12 @@ def patch_element(page_key: str, locator_id: str, body: ElementPatchBody):
     if "template" in body.model_fields_set:
         tpl = body.template
         # ★ 模板**整块替换**，不能用 exclude_unset：嵌套模型会继承外层的
-        #   exclude_unset，把带默认值的 expr/attribute/descendant 一起丢掉，
-        #   落盘就成了一个缺字段的半截对象。这里显式 dump 全字段 + by_alias，
-        #   保证 ``from``（而非 ``from_``）与全部变量字段都写进去。
-        payload["template"] = (
-            tpl.model_dump(by_alias=True, mode="json") if tpl is not None else None
-        )
+        #   exclude_unset，把带默认值的字段一起丢掉，落盘就成了一个缺字段的
+        #   半截对象。这里显式 dump 全部字段，保证 variable 的 name/desc/pattern
+        #   都写进去。
+        # ★ 不再需要 by_alias：去掉 ``from_``（它当时是为了 ``from`` 这个
+        #   Python 关键字）之后，模型里已经没有别名了。
+        payload["template"] = tpl.model_dump(mode="json") if tpl is not None else None
     return services_locators.update_locator(page_key, locator_id, payload)
 
 

@@ -75,10 +75,7 @@ TPL = {
     "expression": '//a[normalize-space()="{{name}}"]',
     "base": "//a",
     "syntax": "xpath",
-    "variable": {
-        "name": "name", "label": "文件名", "kind": "text", "from": "self",
-        "descendant": "", "attribute": "", "mode": "literal", "expr": "V11",
-    },
+    "variable": {"name": "name", "desc": "文件名", "pattern": r"^V\d+$"},
 }
 
 
@@ -88,8 +85,12 @@ def test_patch_stores_template_over_http(client):
     assert r.status_code == 200, r.text
     body = r.json()
     loc = next(l for l in body["locators"] if l["id"] == "l1-abcdef")
-    assert loc["template"]["variable"]["from"] == "self", "★ from 必须还原成 from（不是 from_）"
-    assert loc["template"]["variable"]["expr"] == "V11", "默认字段不能被吞掉"
+    # ★ 变量的**全部**字段都要落盘。嵌套模型会继承外层的 exclude_unset，
+    #   把带默认值的字段一起丢掉 —— 落盘就成了缺字段的半截对象。
+    assert loc["template"]["variable"] == {
+        "name": "name", "desc": "文件名", "pattern": r"^V\d+$"
+    }
+    assert loc["template"]["base"] == "//a"
     assert loc["name"] == "旧", "没传的字段不许被覆盖"
 
 
@@ -109,7 +110,7 @@ def test_patch_absent_template_keeps_it(client):
     r = client.patch(f"/api/pages/{PAGE}/elements/l1-abcdef", json={"name": "新名字"})
     loc = next(l for l in r.json()["locators"] if l["id"] == "l1-abcdef")
     assert loc["name"] == "新名字"
-    assert loc["template"]["variable"]["label"] == "文件名", "缺省 template 不能清掉已有模板"
+    assert loc["template"]["variable"]["desc"] == "文件名", "缺省 template 不能清掉已有模板"
 
 
 @pytest.mark.parametrize(
@@ -118,7 +119,10 @@ def test_patch_absent_template_keeps_it(client):
         lambda t: t.update(expression='//a[x="{{name}}"][y="{{name}}"]'),
         lambda t: t.update(base='//a[x="{{name}}"]'),
         lambda t: t.update(syntax="nope"),
-        lambda t: t["variable"].update(label=""),
+        lambda t: t["variable"].update(desc=""),
+        # ★ 已删除的字段必须被拒（extra=forbid）。删字段之后若放开 forbid，
+        #   "人填的属性名和表达式里比较的属性不是同一个"就会静默落盘。
+        lambda t: t["variable"].update(kind="text"),
     ],
 )
 def test_patch_rejects_bad_template_over_http(client, mutate):

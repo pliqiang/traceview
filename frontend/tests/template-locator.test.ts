@@ -36,15 +36,15 @@ function eq(actual: unknown, expect: unknown, name: string) {
   ok(a === e, name, `实际 ${a} / 期望 ${e}`);
 }
 
+/*
+  ★ 变量只有三个字段：name / desc / pattern。
+    「文本还是属性」「从哪个节点取」已经不在数据结构里了 ——
+    它们由表达式本身决定，由 `composeTemplate` 反推成 `valueExpr`。
+*/
 const v = (over: Partial<TemplateVariable> = {}): TemplateVariable => ({
   name: "name",
-  label: "文件名",
-  kind: "text",
-  from: "self",
-  descendant: "",
-  attribute: "",
-  mode: "literal",
-  expr: "V11",
+  desc: "文件名",
+  pattern: "^V\\d+$",
   ...over,
 });
 
@@ -91,13 +91,70 @@ for (const [expr, name] of rejects) {
   ok(!r.ok, "拒绝 · " + name, r.ok ? "竟然通过了 base=" + r.base : "");
 }
 
-console.log("== 4. CSS 转义 ==");
+/*
+  ★★ 这一节是本次改版的核心：**取值位置从表达式反推**。
+  上一版让人从两个下拉框里选「文本还是属性」「从哪个节点取」，
+  而这两件事表达式自己已经说清楚了 —— 多一份选择就多一份
+  "选的属性和表达式里比较的属性不是同一个"的可能。
+*/
+console.log("== 4. 从表达式反推取值位置（valueExpr）==");
+const valueExprCases: [string, string, string][] = [
+  ['//a[normalize-space()="{{name}}"]', "normalize-space()", "XPath 文本"],
+  ['//div[@title="{{name}}"]', "@title", "XPath 属性等值"],
+  ['//div[contains(@title,"{{name}}")]', "@title", "XPath contains"],
+  ['//div[starts-with(@class,"{{name}}")]', "@class", "XPath starts-with"],
+  ['//div[contains(@class,"file-name")][@title="{{name}}"]', "@title", "多组：看末尾那组"],
+  ['a.display-name[title="{{name}}"]', "title", "CSS 等值"],
+  ['a[href*="{{name}}"]', "href", "CSS 子串"],
+  ['a[href^="{{name}}"]', "href", "CSS 前缀"],
+  ['a[data-x$="{{name}}"]', "data-x", "CSS 后缀"],
+];
+for (const [expr, want, name] of valueExprCases) {
+  const r = composeTemplate(expr, v());
+  ok(r.ok, "compose 成功 · " + name, r.ok ? "" : r.error);
+  if (r.ok) eq(r.valueExpr, want, "valueExpr · " + name);
+}
+
+/*
+  ★ 推不出来时必须**如实返回空**，绝不能猜一个属性名。
+
+    为什么这两条比"支持它们"更值钱：`[.//span[contains(.,"{{name}}")]]`
+    里被比较的是 **span 的 `.`**，不是命中节点的 `.`。若用命中节点去求值，
+    会拿到外层文本 —— 正则照样能通过，于是 `×N` 与「谓词实际选中的元素」
+    不是同一批。那是一个只在正则一侧成立的假匹配。
+*/
+console.log("== 4b. 子孙谓词里的取值 → 拒绝推导（不猜）==");
+const noValueCases: [string, string][] = [
+  ['//div[.//span[contains(.,"{{name}}")]]', "取值在子孙 span 上"],
+  ['//div[.//a[@title="{{name}}"]]', "子孙里嵌套方括号"],
+  ['//div["{{name}}"]', "占位符是裸字符串，没有比较算子"],
+];
+for (const [expr, name] of noValueCases) {
+  const r = composeTemplate(expr, v());
+  if (!r.ok) {
+    // 有些写法本身就被结构约束拒了，那也算"不会编出值"
+    ok(true, "推出为空/被拒 · " + name);
+    continue;
+  }
+  eq(r.valueExpr, "", "valueExpr 必须为空 · " + name);
+}
+
+/*
+  ★ 反过来：`contains(., "x")` 里的 `.` **就是命中节点自己**的字符串值。
+    用命中节点对它求值，得到的是谓词实际比较的那个字符串 —— 完全一致。
+    所以这条要能推出来，不能一并拒掉（一度把它归到"子孙谓词"里，那是误判：
+    真正的边界是"谓词里出现了层级符号 / 嵌套方括号"，而不是出现 `.`）。
+*/
+const dotCase = composeTemplate('//div[contains(.,"{{name}}")]', v());
+ok(dotCase.ok && dotCase.valueExpr === ".", "contains(.,...) 能推出 `.`", dotCase.ok ? dotCase.valueExpr : "");
+
+console.log("== 5. CSS 转义 ==");
 const cssExpr = 'a.x[data-n="{{name}}"]';
 eq(buildBoundExpression(cssExpr, v(), 'a"b'), 'a.x[data-n="a\\"b"]', "含双引号");
 eq(buildBoundExpression(cssExpr, v(), "a'b"), "a.x[data-n=\"a'b\"]", "含单引号（不需转义）");
 eq(buildBoundExpression(cssExpr, v(), "a\\b"), 'a.x[data-n="a\\\\b"]', "含反斜杠");
 
-console.log("== 5. XPath 转义：换引号 / concat ==");
+console.log("== 6. XPath 转义：换引号 / concat ==");
 const xpExpr = '//a[normalize-space()="{{name}}"]';
 eq(buildBoundExpression(xpExpr, v(), 'a"b'), "//a[normalize-space()='a\"b']", "含双引号 → 换单引号包");
 eq(buildBoundExpression(xpExpr, v(), "a'b"), '//a[normalize-space()="a\'b"]', "含单引号 → 用双引号包");
@@ -123,19 +180,20 @@ function evalConcat(expr: string): string | null {
 eq(evalConcat(both ?? ""), `a"'b`, "concat 还原 == 原值");
 eq(evalConcat(buildBoundExpression(xpExpr, v(), `x'y"z`) ?? ""), `x'y"z`, "引号交错也要还原");
 
-console.log("== 6. 变量名参与占位符 ==");
+console.log("== 7. 变量名参与占位符 ==");
 ok(composeTemplate('//a[normalize-space()="{{file}}"]', v({ name: "file" })).ok, "按 variable.name 拼");
 
-console.log("== 6b. xpath= 前缀必须被剥掉（否则 base 里留两份语法信息）==");
+console.log("== 7b. xpath= 前缀必须被剥掉（否则 base 里留两份语法信息）==");
 const rPrefixed = composeTemplate('xpath=//a[normalize-space()="{{name}}"]', v());
 ok(rPrefixed.ok, "带 xpath= 前缀也能 compose");
 if (rPrefixed.ok) {
   eq(rPrefixed.syntax, "xpath", "判别为 xpath");
   eq(rPrefixed.base, "//a", "★ base 里不能再留 xpath= 前缀");
   ok(!rPrefixed.base.includes("xpath="), "base 干净");
+  eq(rPrefixed.valueExpr, "normalize-space()", "前缀不影响取值推导");
 }
 
-console.log("== 7. suggestTemplate：不该给建议时必须返回 null ==");
+console.log("== 8. suggestTemplate：不该给建议时必须返回 null ==");
 eq(suggestTemplate([]), null, "空列表");
 eq(
   suggestTemplate([{ tag: "a", text: "V11", locator_candidates: [{ locator: ".x", basis: "class" }] }]),
@@ -159,7 +217,7 @@ eq(
   "文本全同（不是'只有名字不同'那一族）",
 );
 
-console.log("== 8. suggestTemplate：正常一族 ==");
+console.log("== 9. suggestTemplate：正常一族 ==");
 const sug = suggestTemplate([
   { tag: "a", text: "V11", locator_candidates: [{ locator: "a.display-name", basis: "class" }] },
   { tag: "a", text: "V9", locator_candidates: [{ locator: "a.display-name", basis: "class" }] },
@@ -167,15 +225,26 @@ const sug = suggestTemplate([
 ]);
 ok(sug !== null, "给出建议");
 if (sug) {
-  eq(sug.variable.label, "", "★ label 必须留空（语义由人填）");
+  eq(sug.variable.desc, "", "★ desc 必须留空（语义由人填）");
   eq(sug.syntax, "xpath", "文本类 → XPath");
   ok(sug.expression.includes("{{name}}"), "表达式含占位符");
   const chk = composeTemplate(sug.expression, sug.variable);
   ok(chk.ok, "建议本身必须能过同一套结构校验", chk.ok ? "" : chk.error);
-  if (chk.ok) eq(chk.base, sug.base, "建议里的 base 与派生的 base 一致");
+  if (chk.ok) {
+    eq(chk.base, sug.base, "建议里的 base 与派生的 base 一致");
+    ok(!!chk.valueExpr, "★ 建议必须能推出取值位置，否则一生成就判不了", chk.valueExpr);
+  }
+  /*
+    ★ 正则必须真的选中这一族里的每一个（不多不少）。
+      只检查"非空"是不够的：`^.+$` 也非空，但它会把表头、操作列一起选进来，
+      界面上显示「命中 11 个」—— 看着像成功，实际多选了一堆。
+  */
+  const re = new RegExp(sug.variable.pattern);
+  ok(re.test("V11") && re.test("V9") && re.test("V8"), "正则选中族内值");
+  ok(!re.test("文件名") && !re.test(""), "正则不选表头/空串");
 }
 
-console.log("== 9. 属性类建议 → 标准 CSS（真实归档形态）==");
+console.log("== 10. 属性类建议 → 标准 CSS（真实归档形态）==");
 // 实测本仓库 4c9bc87e153fee76：11 个 div.file-name，其中 10 个 title == 文本
 const sugAttr = suggestTemplate([
   {
@@ -192,13 +261,14 @@ const sugAttr = suggestTemplate([
 ok(sugAttr !== null, "属性类给建议");
 if (sugAttr) {
   eq(sugAttr.syntax, "css", "★ 有 text_attribute → 走标准 CSS（更可移植）");
-  eq(sugAttr.variable.kind, "attribute", "变量来源是属性");
-  eq(sugAttr.variable.attribute, "title", "属性名是 title");
   eq(sugAttr.base, "div.file-name", "base = 共享锚点");
-  eq(sugAttr.variable.label, "", "★ label 仍必须留空");
+  eq(sugAttr.variable.desc, "", "★ desc 仍必须留空");
+  eq(sugAttr.expression, 'div.file-name[title="{{name}}"]', "表达式用 title 属性");
+  const chk = composeTemplate(sugAttr.expression, sugAttr.variable);
+  ok(chk.ok && chk.valueExpr === "title", "★ 取值位置必须推成 title", chk.ok ? chk.valueExpr : "");
 }
 
-console.log("== 9b. 没有属性可用 → 退回 XPath 文本谓词 ==");
+console.log("== 10b. 没有属性可用 → 退回 XPath 文本谓词 ==");
 const sugText = suggestTemplate([
   { tag: "div", text: "V11", locator_candidates: [{ locator: "div.file-name", basis: "class" }] },
   { tag: "div", text: "V9", locator_candidates: [{ locator: "div.file-name", basis: "class" }] },
@@ -206,10 +276,11 @@ const sugText = suggestTemplate([
 ok(sugText !== null, "文本类也能给建议");
 if (sugText) {
   eq(sugText.syntax, "xpath", "无属性 → XPath");
-  eq(sugText.variable.kind, "text", "变量来源是文本");
+  const chk = composeTemplate(sugText.expression, sugText.variable);
+  ok(chk.ok && chk.valueExpr === "normalize-space()", "取值位置推成文本归一化", chk.ok ? chk.valueExpr : "");
 }
 
-console.log("== 9c. 属性值只有一部分匹配 → 不能当属性类 ==");
+console.log("== 10c. 属性值只有一部分匹配 → 不能当属性类 ==");
 const sugPartial = suggestTemplate([
   {
     tag: "div", text: "V11",
@@ -223,6 +294,23 @@ const sugPartial = suggestTemplate([
   },
 ]);
 ok(sugPartial !== null && sugPartial.syntax === "xpath", "有一条缺属性 → 退回 XPath");
+
+/*
+  ★ 建议的正则不许"宽到能选中一切"。真实归档里 V11 / V9 / 信创V8 /
+    License平台 / 开放平台 混在一起，没有共同前缀 —— 泛化成 `^V\d+$`
+    会漏掉四个，泛化成 `.+` 会多选。如实列出来才对。
+*/
+console.log("== 10d. 建议正则不能宽到瞎选 ==");
+const sugMixed = suggestTemplate([
+  { tag: "div", text: "V11", locator_candidates: [{ locator: "div.file-name", basis: "class" }] },
+  { tag: "div", text: "信创V8", locator_candidates: [{ locator: "div.file-name", basis: "class" }] },
+]);
+ok(sugMixed !== null, "混合前缀也能给建议");
+if (sugMixed) {
+  const re = new RegExp(sugMixed.variable.pattern);
+  ok(re.test("V11") && re.test("信创V8"), "选中所观察到的两个值");
+  ok(!re.test("文件名") && !re.test("其他版本"), "★ 不能顺手把别的也选进来");
+}
 
 /*
   ★★ 导出 {value, expression} 给「真实浏览器求值」用。

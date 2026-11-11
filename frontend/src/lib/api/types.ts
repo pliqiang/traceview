@@ -599,15 +599,17 @@ export interface ArchiveList {
  */
 export interface TemplateVariable {
   name: string;
-  /** ★ 必填、人工：算法不知道它叫「文件名」还是「版本」还是「日期」。 */
-  label: string;
-  kind: "text" | "attribute";
-  from: "self" | "descendant";
-  /** `from === "descendant"` 时的取值节点选择器（CSS，两种语法统一）。 */
-  descendant: string;
-  attribute: string;
-  mode: "literal" | "regex";
-  expr: string;
+  /** ★ 取值来源说明（原来叫 label）。必填、人工：算法不知道它叫「文件名」
+   *  还是「版本」还是「日期」。 */
+  desc: string;
+  /**
+   * ★ 只保留正则：这个功能**就是**用来匹配多个的。
+   *
+   *   删掉 `literal`（等于某个值）不是偷懒 —— 定位一个元素本来就有 `selector`，
+   *   再留一条「等于某个值」的模板等于同一件事两条路，而两条路必然不一致
+   *   （用户原话：这个功能是专门匹配多个的就只保留正则就行）。
+   */
+  pattern: string;
 }
 
 export interface TemplateFields {
