@@ -128,24 +128,24 @@ def main() -> None:
             page.wait_for_selector("[data-tv-stage]", timeout=30000)
             page.wait_for_timeout(2800)
 
-            val = page.locator("[data-tv-whole-zoom-value]")
+            val = page.locator("[data-tv-zoom-value='whole']")
             check("整页视图有比例显示", val.count() == 1, f"{val.count()} 个")
             base = whole_scale(page)
-            shown0 = int(val.first.get_attribute("data-tv-whole-zoom-value") or "0")
+            shown0 = int((val.first.inner_text() or "0").strip().rstrip("%") or "0")
             check(
                 "比例显示与实际比例一致",
                 abs(shown0 - round(base * 100)) <= 1,
                 f"显示 {shown0}% 实际 {base*100:.1f}%",
             )
 
-            page.locator("[data-tv-whole-zoom-in]").click()
+            page.locator("[data-tv-zoom-in='whole']").click()
             page.wait_for_timeout(700)
             s_in = whole_scale(page)
-            shown1 = int(val.first.get_attribute("data-tv-whole-zoom-value") or "0")
+            shown1 = int((val.first.inner_text() or "0").strip().rstrip("%") or "0")
             check("点放大后比例变大", s_in > base + 0.01, f"{base*100:.0f}% → {s_in*100:.0f}%")
             check("放大后显示同步", abs(shown1 - round(s_in * 100)) <= 1, f"显示 {shown1}%")
 
-            page.locator("[data-tv-whole-zoom-fit]").click()
+            page.locator("[data-tv-zoom-fit='whole']").click()
             page.wait_for_timeout(800)
             s_fit = whole_scale(page)
             check(
@@ -160,8 +160,8 @@ def main() -> None:
             )
             check(
                 "「适应」按钮标记为已激活",
-                page.locator("[data-tv-whole-zoom-fit]").get_attribute(
-                    "data-tv-whole-zoom-fit"
+                page.locator("[data-tv-zoom-fit='whole']").get_attribute(
+                    "data-tv-zoom-fitted"
                 )
                 == "1",
             )
@@ -171,7 +171,7 @@ def main() -> None:
             base = whole_scale(page)
             # 先调到一个明显不同的比例
             for _ in range(3):
-                page.locator("[data-tv-whole-zoom-in]").click()
+                page.locator("[data-tv-zoom-in='whole']").click()
                 page.wait_for_timeout(280)
             s_before = whole_scale(page)
             check("已调到不同比例", abs(s_before - base) > 0.02, f"{base*100:.0f}% → {s_before*100:.0f}%")

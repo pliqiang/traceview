@@ -40,6 +40,7 @@ export function PanelShell({
   title,
   count,
   actions,
+  footer,
   children,
 }: {
   title: ReactNode;
@@ -47,6 +48,15 @@ export function PanelShell({
   count?: number | string;
   /** 标题栏右侧的操作按钮。 */
   actions?: ReactNode;
+  /**
+   * 钉在**面板底部**、不随内容滚动的一块（编辑表单这类）。
+   *
+   * ★ 必须由 `PanelShell` 自己接住，不能当成普通 `children`：
+   *   `children` 整块被包在 `overflow-auto` 里，放进去就等于"跟着内容滚" ——
+   *   实测表单会飘在列表中间（离面板底部 507px），点铅笔之后还得往下找它。
+   *   作为兄弟节点放在滚动区**外面**，才是"钉在底部"。
+   */
+  footer?: ReactNode;
   children: ReactNode;
 }) {
   const chrome = useContext(ChromeCtx);
@@ -107,6 +117,15 @@ export function PanelShell({
       <div data-tv-panel-body="1" className="scroll min-h-0 flex-1 overflow-auto">
         {children}
       </div>
+      {/*
+        ★ 底部固定区是 body 的**兄弟**，在滚动区外面 —— 这样它不跟着列表滚。
+          放在 body 里就是"跟着内容走"，那和"钉在底部"是相反的。
+      */}
+      {footer ? (
+        <div data-tv-panel-foot="1" className="shrink-0 border-t border-border bg-card/60 p-1">
+          {footer}
+        </div>
+      ) : null}
     </div>
   );
 }

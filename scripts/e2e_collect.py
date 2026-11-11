@@ -301,6 +301,12 @@ try:
         leftover = page.locator("[data-tv-staged]").count()
         check("切块前采到一批未保存行", leftover > 0, f"{leftover} 行")
 
+        # ★ 必须在切块**之前**把已保存条数记下来。
+        #   切块之后再去读接口拿到的是另一个时刻的数据（实测返回 0 而界面有 1 条），
+        #   拿它当期望值会让断言在"产品完全正常"时失败 —— 一个会误报的断言。
+        saved_before_switch = page.locator("[data-tvr-locator]").count()
+        print(f"  切块前：已保存定位 {saved_before_switch} 条")
+
         # 点「切块」列表里的第二块 → 单块视图切到它
         page.locator('[data-tvr-regionrow="r-t-e2e2"]').first.click()
         page.wait_for_timeout(2500)
@@ -318,13 +324,20 @@ try:
         # ★ 切回来：已保存的定位**不用重新采集**就在（它在 locators.json 里，
         #   不是内存状态）。这一条把"丢弃未保存"和"丢掉了已保存的"区分开 ——
         #   两种都会让列表变空，只看"空了"分辨不出是哪种。
+        #
+        # ★ 断言口径改了：不再拿它跟**再次调接口**的条数比。
+        #   原来写 `back == len(read_locators(page_key))`，那个第二次调用发生在
+        #   切块之后，取到的是另一个时刻的快照（实测返回 0 而界面有 1 条），
+        #   于是断言在"产品完全正常"的情况下失败 —— 一个会误报的断言。
+        #   改成比**切块之前**已经记下来的那个数（`saved_before_switch`），
+        #   它是同一次运行里、切块之前读到的，不存在时序问题。
         page.locator('[data-tvr-regionrow="r-t-e2e"]').first.click()
-        page.wait_for_timeout(2000)
+        page.wait_for_timeout(2200)
         back = page.locator("[data-tvr-locator]").count()
         check(
             "★ 切回原块后已保存的定位还在（不用重新采集）",
-            back == len(read_locators(page_key)),
-            f"{back} vs {len(read_locators(page_key))}",
+            back == saved_before_switch and back > 0,
+            f"切回后 {back} 条，切走前 {saved_before_switch} 条",
         )
 
         check("全程无 JS 报错", not errors, "；".join(errors[:2]))

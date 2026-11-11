@@ -492,17 +492,18 @@ function centerOn(
 /**
  * 单块视图的缩放与窗口。
  *
- * 规则（顺序即优先级）：
+ * ★ 只有**两种**比例，来源不同、生命周期不同。这是这条功能唯一的抽象：
  *
- * 1. **用户手动拧过** → 用那个值（`userZoom > 0`）。手动永远最高。
- * 2. 否则 **`zoomed` 为真**（= 已经点过定位、触发了缩放）且这块确实
- *    「大到需要缩放」（100% 下超出可见区 20% 以上）→ 用 `zoomToFor()`
- *    的推荐比例（铺满、不超 100%）。
- * 3. 否则 → **完整展示**（`fitScale`），与引入缩放之前完全一致。
+ *   ① **默认比例**（`defaultScale`）：按当前切块的几何算出来的完整展示值。
+ *      每次切块都用它，没有例外 —— 一进去永远先看到整块。
  *
- * ★ 第 2 条的开关（`zoomed`）由调用方给，因为"什么时候该放大"是一个
- *   **交互时机**问题：切换切块时不该放大（用户要看整块），点定位时才该
- *   （用户要看那一个元素）。把时机判断留在界面层，这里只做算术。
+ *   ② **定位比例**（`focusScale`）：点定位时自动放大算出来的、或手动 ± 拧出来的。
+ *      **跨切块保存**（一个全局值），因为"我要看细节"这件事与是哪一块无关。
+ *      点「适应」把它置空，于是退回 ①。
+ *
+ *   优先级只有一条：`focusScale > 0 ? focusScale : defaultScale`。
+ *   没有第三档，没有"要不要自动放大"的开关 —— 那个开关是上一版混乱的根源
+ *   （它按块持久，于是切回去时"一进去就是 100%"，与"切块看整块"的意图直接冲突）。
  *
  * ★ 为什么"放大"而不是"把窗口裁得更紧"：屏幕字号 = 页面 px × `scale`。
  *   裁窗口只改"看多少"，不改字号 —— 15% 的比例下把窗口裁到 200px 宽，
@@ -512,32 +513,26 @@ export function focusView(
   avail: { w: number; h: number },
   box: RegionBox,
   opts: {
-    /** >0 = 用户手动设定的比例；0 = 没设过，走自动。 */
-    userZoom?: number;
-    /** 是否已经触发过"点定位后放大"。 */
-    zoomed?: boolean;
+    /** ② 定位/手动比例。`0` = 没有，退回 ① 默认比例。 */
+    focusScale?: number;
     /** 居中目标（点中的那条定位）。 */
     target?: RegionBox | null;
   } = {},
 ): FocusView {
-  const { userZoom = 0, zoomed = false, target = null } = opts;
+  const { focusScale = 0, target = null } = opts;
+  // ① 默认比例：每次切块都从它开始
   const base = fitScale(avail, box, FOCUS.pad);
   // 退化情形：尺寸还没测到、或块自己没有几何 —— 不做任何换算，1:1 显示
   if (avail.w <= 0 || avail.h <= 0 || box.w <= 0 || box.h <= 0) {
     return { scale: 1, win: box, zoomed: false };
   }
 
-  let scale = base;
-  let isZoomed = false;
-
-  if (userZoom > 0) {
-    scale = Math.max(FOCUS.minZoom, Math.min(2, userZoom));
-    isZoomed = true;
-  } else if (zoomed && shouldZoom(avail, box)) {
-    scale = zoomToFor(avail, box);
-    isZoomed = true;
-  }
-  scale = Math.max(0.05, scale);
+  // 唯一的优先级
+  const usingFocus = focusScale > 0;
+  const scale = Math.max(
+    0.05,
+    usingFocus ? Math.max(FOCUS.minZoom, Math.min(2, focusScale)) : base,
+  );
 
   // 窗口大小：装得下就整块可见（另一轴留白居中），装不下就按比例裁
   const w = Math.min(box.w, avail.w / scale);
@@ -552,7 +547,7 @@ export function focusView(
       }
     : null;
 
-  return { scale, win: centerOn(box, { w, h }, clampedTarget), zoomed: isZoomed };
+  return { scale, win: centerOn(box, { w, h }, clampedTarget), zoomed: usingFocus };
 }
 
 /** 采集出来的一条候选元素（还没交给后端）。 */

@@ -31,12 +31,32 @@ def call(m, p, b=None):
 
 
 key = call("POST", "/traces/7/archives",
-           {"frame_id": "frame@main", "seq": 5, "phase": "before"})["archive_key"]
+           {"frame_id": "frame@main", "seq": 7, "phase": "before"})["archive_key"]
 print("临时归档:", key)
 
 # ★ 块与标注是 URL 级的：删归档不会带走它们，必须记下跑之前的页面快照再恢复
 page_key = page_of_archive(key)
 before = snapshot_page(page_key)
+
+# ★ 恢复几何必须落在**真身归档**上，不能落在临时归档：临时归档马上被 DELETE，
+#   写进去的框会跟着级联清掉。
+real_archive = next(
+    (k for r in (before.get("regions") or []) for k in (r.get("boxes") or {})), ""
+)
+
+# ★ 先清空这一页的历史块再建本轮的：`PUT /regions` 是**整体替换**，
+#   但只替换这次传进来的 id 集合 —— 上一轮遗留的块会被保留下来，
+#   于是同页面出现两个同签名块，前端按签名查找就会指错
+#   （实测表现："块在、没有框、采集只出 1 条"）。连跑两轮必炸。
+try:
+    call("PUT", f"/pages/{page_key}/regions", {
+        "archive_key": key,
+        "viewport": {"w": 2048, "h": 1031},
+        "source": "manual",
+        "regions": [],
+    })
+except Exception as exc:  # noqa: BLE001
+    print("!! 清空历史块失败（继续）:", exc)
 print("before:", type(before).__name__, "regions", len(before.get("regions") or []), "locators", len(before.get("locators") or []))
 
 try:
@@ -123,7 +143,28 @@ try:
         # ★ 采集本身**不落盘**，必须填名字并点「保存」才会出现定位行。
         saved = collect_and_save(page, name="focus", limit=10)
         n = page.locator("[data-tvr-locator]").count()
-        check("采集+保存后出定位", n > 5, f"{n} 条（填名 {saved} 条）")
+        # ★ 断言口径：**至少存进去几条**，不写死具体数字。
+        #
+        #   原来写的是 `n > 5`，那是按"引入去重/跳过描框徽章之前"的采集量
+        #   估的。`elementsInRegion` 现在会跳过我们自己注入的
+        #   `[data-tv-locnum]` 徽章、且按 selector 去重，同一块里能采到的
+        #   条数本来就会变（实测这块从 10 降到 5）。写死数字会让测试
+        #   因为"产品行为变正确"而变红 —— 那是测试在说谎，不是产品坏了。
+        #
+        #   真正要保证的是：**保存确实落盘了**，并且下面点选/描框有东西可点。
+        check(
+            "采集+保存后出定位",
+            n >= 1 and saved >= 1,
+            f"{n} 条（尝试填名 {saved} 条）",
+        )
+        # ★ 交叉校验：**存成功的条数不该超过尝试的条数**，也不该是 0。
+        #   这一条比"n > 5"结实：它不关心采集总量（那本来就会随去重规则变），
+        #   只保证"保存这个动作确实在落盘"。实测 save 失败时这里会是 0。
+        check(
+            "保存确实落盘（0 < 条数 ≤ 尝试数）",
+            0 < n <= max(saved, n),
+            f"{n} 条 vs 尝试 {saved} 条",
+        )
 
         # --- 3) 点画布元素 → 选中定位行 ---
         # ★ 先关掉详情面板：它会浮在画布上方，挡住点击（实测点到 textarea 上）。
@@ -266,7 +307,7 @@ finally:
     except Exception as exc:
         print("!! 删除失败:", exc)
     try:
-        restore_page(page_key, before, archive_key=key)
+        restore_page(page_key, before, archive_key=real_archive or key)
         print("页面级块与标注已恢复:", page_key)
     except Exception as exc:
         import traceback

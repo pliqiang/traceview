@@ -39,12 +39,40 @@ def call(method, path, body=None):
 
 
 key = call("POST", f"/traces/{TRACE_ID}/archives",
-           {"frame_id": "frame@main", "seq": 5, "phase": "before"})["archive_key"]
+           {"frame_id": "frame@main", "seq": 11, "phase": "before"})["archive_key"]
 print("临时归档:", key)
 
 # ★ 块与标注是 URL 级的：删归档不会带走它们，必须记下跑之前的页面快照再恢复
 page_key = page_of_archive(key)
 before = snapshot_page(page_key)
+
+# ★ 恢复几何必须落在**真身归档**上，不能落在临时归档：临时归档马上被 DELETE，
+#   写进去的框会跟着级联清掉。
+real_archive = next(
+    (k for r in (before.get("regions") or []) for k in (r.get("boxes") or {})), ""
+)
+
+# ★★ 关键前置：先把这个 page 的块**清到只剩本次要用的那一块**。
+#
+#   为什么必须显式清：`PUT /regions` 是**整体替换**，但"替换"只影响这次
+#   传进来的 id 集合。上一轮跑完如果留了别的块（比如 `r-t-right`，或一个
+#   `boxes` 指向已删归档的僵尸块），本轮 PUT 会把它们一起保留下来 ——
+#   于是同一页面上出现**两个同签名的块**，前端 `scopedAll.find(r => r.signature
+#   === X)` 找到一个但不是该画的，表现为"块在、没有框、采集只出 1 条"。
+#   实测就是这么踩到的：连跑两轮，第二轮必炸。
+#
+#   清空用 `regions: []`（服务端允许，语义是"这一页没有块"），
+#   紧接着下面那次 PUT 会把需要的块建回来。
+try:
+    call("PUT", f"/pages/{page_key}/regions", {
+        "archive_key": key,
+        "viewport": {"w": 2048, "h": 1031},
+        "source": "manual",
+        "regions": [],
+    })
+    print("已清空该页历史块")
+except Exception as exc:  # noqa: BLE001
+    print("!! 清空历史块失败（继续，可能会受残留影响）:", exc)
 
 try:
     call("PUT", f"/pages/{page_key}/regions", {
@@ -339,7 +367,7 @@ finally:
     except Exception as exc:
         print("!! 删除临时归档失败:", exc)
     try:
-        restore_page(page_key, before, archive_key=key)
+        restore_page(page_key, before, archive_key=real_archive or key)
         print("页面级块与标注已恢复:", page_key)
     except Exception as exc:
         print("!! 恢复页面失败:", exc)

@@ -28,8 +28,10 @@ export function RegionListPanel({
   regions,
   activeId,
   loading,
+  currentArchive,
   onSelect,
   onFocus,
+  onSwitchArchive,
   onEdit,
   editingId,
   footer,
@@ -40,8 +42,24 @@ export function RegionListPanel({
   regions: ScopedRegion[];
   activeId?: string | null;
   loading?: boolean;
+  /**
+   * 当前正在看的快照（镜像）key。
+   *
+   * ★ 用来把"这块在当前这一屏有框"和"只在别的镜像里标过"分开。
+   *   这**不是**可有可无的装饰：切块属于 URL，一份快照里标过的块在另一份里
+   *   可能完全没量过框 —— 两种情况的处置完全不同（前者可采集，后者要切镜像）。
+   *   不区分的话，人点一块没框的块会以为"采集坏了"。
+   */
+  currentArchive?: string;
   onSelect: (region: ScopedRegion) => void;
   onFocus?: (region: ScopedRegion & { box: { x: number; y: number; w: number; h: number } }) => void;
+  /**
+   * 切到另一份快照（留下 `region.signature` 那块）。
+   *
+   * ★ 只在"这块在当前镜像没有框"时提供：这是让那类块**可操作**的唯一入口。
+   *   不提供的话，界面只能告诉他"这一屏没有框" —— 一句正确的死胡同。
+   */
+  onSwitchArchive?: (archiveKey: string, region: ScopedRegion) => void;
   /** 传了才在每行显示一支铅笔：修改这一块的名称/类型。 */
   onEdit?: (region: ScopedRegion) => void;
   /**
@@ -73,7 +91,7 @@ export function RegionListPanel({
   }, [activeId]);
 
   return (
-    <PanelShell title={title} count={regions.length}>
+    <PanelShell title={title} count={regions.length} footer={footer}>
       <div className="p-1">
         {loading ? (
           <div className="flex items-center justify-center py-6">
@@ -87,9 +105,22 @@ export function RegionListPanel({
             const active = region.id === activeId;
             const editing = region.id === editingId;
             const members = region.members && region.members.length > 1 ? region.members.length : 0;
+            /*
+              ★ 这块几何来自哪份镜像：
+                · `here`     = 当前这一屏有框，能直接看、能采集；
+                · `elsewhere`= 只有别的镜像标过，这一屏没量过。
+              两者的差别是**操作资格**，不是显示细节：`elsewhere` 的块点进去没有
+              可采集的几何，硬点只会得到一句"先采集"然后什么也没有。
+              所以给它一个明确的动作：切到有框的那份镜像。
+            */
+            const here = region.box !== null;
+            const otherKey = currentArchive
+              ? region.archives.find((k) => k !== currentArchive)
+              : region.archives[0];
             return (
               <div
                 key={region.id}
+                data-tvr-regionrow-mirror={here ? "here" : "elsewhere"}
                 className={
                   "group flex items-center gap-0.5 rounded transition-colors " +
                   (editing
@@ -110,9 +141,9 @@ export function RegionListPanel({
                   data-tvr-regionrow-boxed={region.box ? "1" : "0"}
                   onClick={() => onSelect(region)}
                   title={
-                    region.box
-                      ? `${region.box.w}×${region.box.h} · ${region.sel}`
-                      : `这一屏没有这块的框（在 ${region.archives.length} 份快照里有）· ${region.sel}`
+                    here
+                      ? `${region.box!.w}×${region.box!.h} · ${region.sel}`
+                      : `当前这一屏没有这块的框（几何在另外 ${region.archives.length} 份镜像里）· ${region.sel}`
                   }
                   className="flex min-w-0 flex-1 items-center gap-1.5 px-1 py-1 text-left text-2xs"
                 >
@@ -126,20 +157,52 @@ export function RegionListPanel({
                     {region.name || REGION_LABEL[region.kind as RegionKind]}
                   </span>
                   {/*
-                    ★ 这一屏没框的块**必须显式标出来**。它和"没有这块"是两件事：
-                      前者是"这块在别的快照里标过、这一屏没量"，后者已经不存在。
-                      混成一句"没有区域"会让人去别处找一块其实看得见的块。
+                    ★ 这一屏没框的块**必须显式标出来**，而且要说清"在别的镜像里"。
+                      它和"没有这块"是两件事：前者是"这块在别的快照里标过、这一屏
+                      没量"，后者已经不存在。混成一句"没有区域"会让人去别处找一块
+                      其实看得见的块。
+
+                    ★ 标"别的镜像"而不是只标"这一屏无框"：人需要知道的是
+                      **去哪儿**能找到它。只说"无框"是个死胡同。
+
+                    ★ 这里刻意用 `<span role="button">` 而不是嵌套 `<button>`：
+                      行本身就是一个 button，HTML 不允许 button 套 button（浏览器
+                      会自动把内层拆出来，DOM 结构和你写的不是一回事）。
+                      用 span + role + 键盘处理，行为对、结构也合法。
                   */}
-                  <span
-                    className="shrink-0 text-2xs text-faint-foreground"
-                    data-tvr-regionrow-why={region.box ? "" : (region.why ?? "no_box")}
-                  >
-                    {!region.box
-                      ? "这一屏无框"
-                      : members
-                        ? `${members} 元素`
-                        : REGION_LABEL[region.kind as RegionKind]}
-                  </span>
+                  {!here && onSwitchArchive && otherKey ? (
+                    <span
+                      role="button"
+                      tabIndex={0}
+                      data-tvr-switch={region.id}
+                      onClick={(e) => {
+                        // 行本身是"选中"，这里是"换镜像"：别让两个动作叠在一起
+                        e.stopPropagation();
+                        onSwitchArchive(otherKey, region);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key !== "Enter" && e.key !== " ") return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        onSwitchArchive(otherKey, region);
+                      }}
+                      className="shrink-0 cursor-pointer rounded bg-accent/60 px-1 text-[10px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                      title={`这块的框是在另外 ${region.archives.length} 份镜像里量的：点一下切到那份镜像，并停在这块上`}
+                    >
+                      别的镜像 →
+                    </span>
+                  ) : (
+                    <span
+                      className="shrink-0 text-2xs text-faint-foreground"
+                      data-tvr-regionrow-why={here ? "" : (region.why ?? "no_box")}
+                    >
+                      {!here
+                        ? "别的镜像"
+                        : members
+                          ? `${members} 元素`
+                          : REGION_LABEL[region.kind as RegionKind]}
+                    </span>
+                  )}
                 </button>
                 {onEdit ? (
                   <button
@@ -186,11 +249,6 @@ export function RegionListPanel({
             );
           })
         )}
-        {footer ? (
-          <div data-tv-panel-foot="1" className="pt-1">
-            {footer}
-          </div>
-        ) : null}
       </div>
     </PanelShell>
   );

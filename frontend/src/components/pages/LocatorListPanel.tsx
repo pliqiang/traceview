@@ -230,6 +230,7 @@ export function LocatorListPanel({
   outlineAll,
   onToggleOutlineAll,
   outlineNote,
+  outlineNoteTone = "info",
   liveness,
   livenessLoading,
   onCheckLiveness,
@@ -275,6 +276,11 @@ export function LocatorListPanel({
    * 只报"标了 N 条"会让用户以为全都标上了。
    */
   outlineNote?: string | null;
+  /**
+   * 回执的"语气"。`warn` 只给**真的有问题**的情况（找不到元素 / 命中多个）；
+   * 正常结果用 `info` —— 把正常结果染成黄色会制造一个不存在的问题。
+   */
+  outlineNoteTone?: "warn" | "info";
   /**
    * 失效检测结论（这一页的已保存定位在**当前这份快照**上还指得准吗）。
    *
@@ -400,13 +406,39 @@ export function LocatorListPanel({
         </span>
       }
     >
-      {/* 描框结果：标了几条 / 几条没标上（必须说得出"没标上的"） */}
+      {/*
+        描框结果：标了几条 / 几条没标上。
+
+        ★ 配色必须跟着**内容**走，不能一律用 warning 黄色。
+
+          实测踩到的情形：在一个还没有任何已保存定位的块上点开「描框」，
+          回执是「已描框 0 条」—— 一条黄色警告条挂在面板顶上，看起来像
+          "出问题了 / 有一批异常数据"。而实际是**正常结果**：这块确实一条
+          已保存定位都没有（还没采集过），0 就是正确答案。
+
+          分组口径：
+          · `hasProblem`（有找不到 / 命中多个的）→ warning 黄 + 三角图标，
+            这是真的需要人处理的事；
+          · `marked === 0` 且没有 missing → 中性灰 + 信息图标，
+            只是"没有什么可描"，不是错；
+          · 其他 → 中性灰 + 信息图标，一条正常回执。
+      */}
       {outlineNote ? (
         <div
           data-tv-outline-note="1"
-          className="flex items-start gap-1 border-b border-warning/30 bg-warning/10 px-2 py-1 text-[10px] leading-snug text-warning"
+          data-tv-outline-note-tone={outlineNoteTone}
+          className={
+            "flex items-start gap-1 border-b px-2 py-1 text-[10px] leading-snug " +
+            (outlineNoteTone === "warn"
+              ? "border-warning/30 bg-warning/10 text-warning"
+              : "border-border bg-accent/40 text-muted-foreground")
+          }
         >
-          <AlertTriangle className="mt-px h-2.5 w-2.5 shrink-0" />
+          {outlineNoteTone === "warn" ? (
+            <AlertTriangle className="mt-px h-2.5 w-2.5 shrink-0" />
+          ) : (
+            <SquareDashed className="mt-px h-2.5 w-2.5 shrink-0" />
+          )}
           <span className="min-w-0 flex-1">{outlineNote}</span>
         </div>
       ) : null}

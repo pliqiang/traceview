@@ -34,12 +34,34 @@ def call(m, p, b=None):
 
 
 key = call("POST", "/traces/7/archives",
-           {"frame_id": "frame@main", "seq": 5, "phase": "before"})["archive_key"]
+           {"frame_id": "frame@main", "seq": 9, "phase": "before"})["archive_key"]
 print("临时归档:", key)
 
 # ★ 块与标注是 URL 级的：删归档不会带走它们，必须记下跑之前的页面快照再恢复
 page_key = page_of_archive(key)
 before = snapshot_page(page_key)
+
+# ★ 恢复几何必须落在**真身归档**上，不能落在临时归档：临时归档马上被 DELETE，
+#   写进去的框会跟着级联清掉 —— 实测让真实页面的块全部失去几何，而下一个
+#   脚本（e2e_diff 之类）会因此选中这一页再报"算不出位移"。
+#   `before` 里本来就有这些块真实几何所属的归档，取第一个即可。
+real_archive = next(
+    (k for r in (before.get("regions") or []) for k in (r.get("boxes") or {})), ""
+)
+
+# ★ 先清空这一页的历史块再建本轮的：`PUT /regions` 是**整体替换**，
+#   但只替换这次传进来的 id 集合 —— 上一轮遗留的块会被保留下来，
+#   于是同页面出现两个同签名块，前端按签名查找就会指错
+#   （实测表现："块在、没有框、采集只出 1 条"）。连跑两轮必炸。
+try:
+    call("PUT", f"/pages/{page_key}/regions", {
+        "archive_key": key,
+        "viewport": {"w": 2048, "h": 1031},
+        "source": "manual",
+        "regions": [],
+    })
+except Exception as exc:  # noqa: BLE001
+    print("!! 清空历史块失败（继续）:", exc)
 
 try:
     call("PUT", f"/pages/{page_key}/regions", {
@@ -66,7 +88,31 @@ try:
             const r = f.getBoundingClientRect();
             return { left: r.left, top: r.top, w: r.width, h: r.height }; }""")
         vw = frame.evaluate("() => window.innerWidth")
-        scale = box["w"] / vw
+
+        def read_view():
+            """读裁剪窗口与比例：页面坐标 -> 屏幕坐标必须带上 `win` 偏移。"""
+            return page.evaluate("""() => {
+                const el = document.querySelector('[data-tv-crop]');
+                const r = el.getBoundingClientRect();
+                const [x, y, w, h] = (el.getAttribute('data-tv-win') || '0,0,0,0')
+                    .split(',').map(Number);
+                return { left: r.left, top: r.top, winX: x, winY: y,
+                         scale: Number(el.getAttribute('data-tv-scale')) };
+            }""")
+
+        view = read_view()
+        scale = view["scale"] if view["scale"] else box["w"] / vw
+
+        def to_screen(px, py, v=None):
+            """页面坐标 -> 屏幕坐标。
+
+            ★ 公式是 `crop.left + (px - win.x) * scale`，不是 `crop.left + px * scale`。
+              后者只在 `win.x === 0 && win.y === 0` 时成立；点定位后窗口会被平移到
+              块的某一段，旧公式会点到相邻元素（实测：期望 l1 得到 l7）。
+            """
+            v = v or read_view()
+            return (v["left"] + (px - v["winX"]) * v["scale"],
+                    v["top"] + (py - v["winY"]) * v["scale"])
 
         # 造一个内部可滚动容器
         probe = frame.evaluate("""() => {
@@ -79,8 +125,7 @@ try:
             const r = d.getBoundingClientRect();
             return { x: r.left + r.width/2, y: r.top + r.height/2 };
         }""")
-        cx = box["left"] + probe["x"] * scale
-        cy = box["top"] + probe["y"] * scale
+        cx, cy = to_screen(probe["x"], probe["y"])
 
         # 非标注态基线
         page.mouse.move(cx, cy)
@@ -120,7 +165,8 @@ try:
             return { text:(el.innerText||'').trim().slice(0,10), w: r.width, h: r.height,
                      x: r.left + r.width/2, y: r.top + r.height/2 };
         }""")
-        page.mouse.click(box["left"] + tgt["x"] * scale, box["top"] + tgt["y"] * scale)
+        sx, sy = to_screen(tgt["x"], tgt["y"])
+        page.mouse.click(sx, sy)
         page.wait_for_timeout(800)
         pop = page.locator("[data-tvr-popover]")
         size_line = ""
@@ -134,9 +180,11 @@ try:
         # 拖框仍然能成组
         page.keyboard.press("Escape")
         page.wait_for_timeout(300)
-        page.mouse.move(box["left"] + 10 * scale, box["top"] + 60 * scale)
+        mx1, my1 = to_screen(10, 60)
+        page.mouse.move(mx1, my1)
         page.mouse.down()
-        page.mouse.move(box["left"] + 190 * scale, box["top"] + 400 * scale, steps=12)
+        mx2, my2 = to_screen(190, 400)
+        page.mouse.move(mx2, my2, steps=12)
         page.mouse.up()
         page.wait_for_timeout(800)
         grouped = page.locator("[data-tvr-popover]").count() > 0
@@ -176,9 +224,8 @@ try:
         check("能在 iframe 里定位到该 selector", pos is not None, first_sel[:40] if first_sel else "")
 
         if pos:
-            vw2 = frame2.evaluate("() => window.innerWidth")
-            s2 = box2["w"] / vw2
-            page.mouse.click(box2["left"] + pos["x"] * s2, box2["top"] + pos["y"] * s2)
+            sx2, sy2 = to_screen(pos["x"], pos["y"])
+            page.mouse.click(sx2, sy2)
             page.wait_for_timeout(900)
             active_rows = page.locator('[data-tv-float="1"] [data-tvr-locator]')
             # 选中行的 class 里有 bg-primary/15
@@ -214,7 +261,7 @@ finally:
     except Exception as exc:
         print("!! 删除失败:", exc)
     try:
-        restore_page(page_key, before, archive_key=key)
+        restore_page(page_key, before, archive_key=real_archive or key)
         print("页面级块与标注已恢复:", page_key)
     except Exception as exc:
         print("!! 恢复页面失败:", exc)

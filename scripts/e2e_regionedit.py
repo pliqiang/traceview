@@ -36,12 +36,32 @@ def call(m, p, b=None):
 
 
 key = call("POST", "/traces/7/archives",
-           {"frame_id": "frame@main", "seq": 5, "phase": "before"})["archive_key"]
+           {"frame_id": "frame@main", "seq": 10, "phase": "before"})["archive_key"]
 print("临时归档:", key)
 
 # ★ 块与标注是 URL 级的：删归档不会带走它们，必须记下跑之前的页面快照再恢复
 page_key = page_of_archive(key)
 before = snapshot_page(page_key)
+
+# ★ 先清空这一页的历史块再建本轮的：`PUT /regions` 是**整体替换**，
+#   但只替换这次传进来的 id 集合 —— 上一轮遗留的块会被保留下来，
+#   于是同页面出现两个同签名块，前端按签名查找就会指错
+#   （实测表现："块在、没有框、采集只出 1 条"）。连跑两轮必炸。
+try:
+    call("PUT", f"/pages/{page_key}/regions", {
+        "archive_key": key,
+        "viewport": {"w": 2048, "h": 1031},
+        "source": "manual",
+        "regions": [],
+    })
+except Exception as exc:  # noqa: BLE001
+    print("!! 清空历史块失败（继续）:", exc)
+
+# ★ 恢复几何必须落在**真身归档**上（同 e2e_panels）：临时归档马上被 DELETE，
+#   写进去的框会跟着级联清掉。
+real_archive = next(
+    (k for r in (before.get("regions") or []) for k in (r.get("boxes") or {})), ""
+)
 
 try:
     # ★ 块数必须是**真实量级**（5 块，不是 16 块）：块一多列表就撑满整列，
@@ -131,7 +151,7 @@ try:
         check("每行都有铅笔", page.locator("[data-tvr-regionedit]").count() == 5,
               f"{page.locator('[data-tvr-regionedit]').count()} 个")
 
-        # 点当前这一行的铅笔 → 表单出现在列表下方
+        # 点当前这一行的铅笔 → 表单出现在**面板底部**
         page.locator("[data-tvr-regionedit='r-t-left']").click()
         page.wait_for_timeout(400)
         check("出现表单", page.locator('[data-tvr-popover-mode="inline"]').count() == 1)
@@ -139,12 +159,31 @@ try:
               page.locator('[data-tv-panel-foot="1"] [data-tvr-popover="1"]').count() == 1)
 
         foot = page.locator('[data-tv-panel-foot="1"]').bounding_box()
-        last_row = page.locator("[data-tvr-regionrow]").last.bounding_box()
-        # ★ 只查"在行下方"是恒真的（559px 外也满足），那不是断言而是废话。
-        #   真正要守的是**间隔**：表单必须紧贴列表末尾，不能钉在列底部。
-        gap = foot["y"] - (last_row["y"] + last_row["height"])
-        check("表单紧接最后一行（不是钉在列底部）", 0 <= gap < 40,
-              f"行底 {last_row['y'] + last_row['height']:.0f} → 表单顶 {foot['y']:.0f}，间隔 {gap:.0f}px")
+        # ★ 契约变更：表单从"紧接最后一行"改成"钉在面板底部"。
+        #
+        #   原来的断言是"紧贴列表末尾、间隔 <40px"，理由是"表单属于列表，挨着
+        #   要改的那一行"。实际用起来更糟：块少时它浮在半空、块多时它在列表
+        #   250px 处而人眼睛停在点击位置，都像"点铅笔什么也没出现"。
+        #   现在钉底：出现位置恒定，而且编辑时列表还能滚（可以对照别的块）。
+        #
+        #   所以这里守 **两条新的**：
+        #   · 表单底边贴着面板底边（不是贴最后一行）；
+        #   · 它不在滚动区里（滚动列表不会把它滚走）。
+        panel_box = page.evaluate(
+            """() => {
+               const f = document.querySelector('[data-tv-panel-foot="1"]');
+               if (!f) return null;
+               let node = f.parentElement;
+               while (node && !node.querySelector('[data-tv-panel-head]')) node = node.parentElement;
+               if (!node) return null;
+               const r = node.getBoundingClientRect();
+               return { y: r.y, height: r.height };
+            }"""
+        )
+        if foot and panel_box:
+            bottom_gap = (panel_box["y"] + panel_box["height"]) - (foot["y"] + foot["height"])
+            check("表单钉在面板底部（离底 <60px）", abs(bottom_gap) < 60,
+                  f"离底 {bottom_gap:.0f}px")
 
         check("表单不抢焦点（不把列表滚走）",
               page.evaluate("() => document.activeElement.tagName") != "INPUT",
@@ -165,13 +204,17 @@ try:
         editing = page.locator("[data-tvr-regionrow-editing='1']").count()
         check("编辑中的行被标出", editing == 1, f"{editing} 行")
 
-        # 列表滚动后表单跟着列表末尾走；且不能跑出滚动区
-        check("表单在滚动区内（跟着列表末尾）",
-              page.evaluate("""() => {
-                  const foot = document.querySelector('[data-tv-panel-foot="1"]');
-                  const sc = foot && foot.closest('.scroll');
-                  return !!sc;
-              }"""))
+        # ★ 契约变更（同上）：表单现在**不在**滚动区里 —— 滚动列表不能把它滚走。
+        #   反过来验一条：滚到底之后它的屏幕位置不变。
+        foot_y_before = page.locator('[data-tv-panel-foot="1"]').bounding_box()["y"]
+        page.evaluate("""() => {
+            const b = document.querySelector('[data-tv-panel-body]');
+            if (b) b.scrollTop = b.scrollHeight;
+        }""")
+        page.wait_for_timeout(300)
+        foot_y_after = page.locator('[data-tv-panel-foot="1"]').bounding_box()["y"]
+        check("滚完列表后表单不动（钉底而非跟随）", abs(foot_y_after - foot_y_before) < 2,
+              f"{foot_y_before:.0f} → {foot_y_after:.0f}")
 
         # 改名并保存
         page.locator('[data-tvr-popover="1"] input').first.fill("改过的名字")
@@ -238,7 +281,7 @@ finally:
     except Exception as exc:
         print("!! 删除失败:", exc)
     try:
-        restore_page(page_key, before, archive_key=key)
+        restore_page(page_key, before, archive_key=real_archive or key)
         print("页面级块与标注已恢复:", page_key)
     except Exception as exc:
         print("!! 恢复页面失败:", exc)

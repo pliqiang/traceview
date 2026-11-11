@@ -55,18 +55,32 @@ real_archive = ""
 temp = ""
 before_page = None
 try:
-    # 找一页**真的有多屏**的（对比需要同一 URL 的两份快照）
+    # 找一页**真的能比**的：需要同一 URL 的至少两份快照，**而且**它已经有块
+    # 带着几何 —— 否则这个脚本后面那三条"算位移 / 显示 Δy / 标 same"的断言
+    # 一条都跑不到（没有基准几何，`statuses2` 永远是空数组），
+    # 表现为 8/11 通过而看起来像产品坏了。
+    #
+    # ★ 这条踩过：原判据是 `archive_count >= 2 or region_count > 0`，
+    #   `e2e_pick` 跑完会把页面留成"有块但没几何"，于是本脚本选中它，
+    #   三条断言直接落空。判据必须钉在**脚本自己需要的前提**上。
     tree = call("GET", "/pages/tree")
     target = None
     for host in tree["hosts"]:
         for p in host["patterns"]:
-            if p["archive_count"] >= 2 or p["region_count"] > 0:
+            if p["archive_count"] < 2:
+                continue
+            regions = call("GET", f"/pages/{p['page_key']}/regions").get("regions") or []
+            boxed = [
+                r for r in regions
+                if any((v or {}).get("w", 0) > 0 for v in (r.get("boxes") or {}).values())
+            ]
+            if boxed:
                 target = (p["page_key"], p["archives"][0]["archive_key"], p)
                 break
         if target:
             break
     if not target:
-        print("没有可比的页面，跳过")
+        print("没有「两份以上快照 + 已有带几何的块」的页面，跳过")
         sys.exit(0)
     page_key, real_archive, pattern = target
     print(f"页面 {page_key} · 基准 {real_archive}")

@@ -51,6 +51,33 @@ def call(method: str, path: str, body: dict | None = None):
         return json.loads(raw) if raw else None
 
 
+def delete_temp_archive(archive_key: str, *, owns: bool) -> None:
+    """删掉**这一次运行自己创建的**临时归档。
+
+    ★ 为什么要显式要一个 `owns` 参数，而不是"传了 key 就删"
+    ==========================================================
+
+    这个函数存在的唯一理由是给脚本省一行 assert，但它曾经**删掉了真实归档**：
+    某次运行里 `1ab734c6c7317cb7`（`/v/list/self/:id` 上唯一的那份、带 6 条
+    标注）没了，而它并不是任何脚本创建的 —— 是被人手动归档进来的数据。
+    代价是那个页面的块/标注全部变成"别的镜像"，界面看起来像"数据丢了"，
+    只能从 trace 7 的 `after@6` 重新物化一份（key 恰好还能复现，属于运气）。
+
+    所以这里强制调用方表明"这个 key 是我这次 POST 出来的"。**不是自己创建的，
+    一律拒绝删除** —— 少一次清理远好过一次误删：残留一个临时归档，
+    下次跑会看到多一份镜像；误删真实归档，那批人工判断就没了。
+
+    ★ 删除失败**必须抛**，不能只 print。上一版失败时打一行日志就过去了，
+      于是临时归档悄悄留在页面树里，把后续脚本的"这份快照有几块"断言顶翻。
+    """
+    if not owns:
+        raise RuntimeError(
+            f"拒绝删除 {archive_key}：调用方没有声明它是本次运行创建的。"
+            "（这是防误删真实归档的保护，不是可以绕过的检查）"
+        )
+    call("DELETE", f"/archives/{archive_key}")
+
+
 def page_of_archive(archive_key: str) -> str:
     """这个归档属于哪个页面。**派生**，不查表（与后端同一套规则）。"""
     tree = call("GET", "/pages/tree")
@@ -135,7 +162,51 @@ def restore_page(page_key: str, before: dict, *, archive_key: str = "") -> None:
     #   页面看起来根本没恢复。所以**无条件**按 `before` 写一次（幂等）。
     if not archive_key:
         raise RuntimeError("恢复块集合必须给 archive_key（几何只能落在某一份快照上）")
-    target = before.get("regions") or []
+
+    # ★ 传进来的 archive_key 可能是**刚被删掉的临时归档**。
+    #
+    #   实测踩到的坑：`e2e_outline` 在 finally 里先 `DELETE /archives/{临时key}`、
+    #   再 `restore_page(page_key, before, archive_key=临时key)`。于是恢复时
+    #   把一个**已不存在的归档**名写进 `boxes` —— 写成功了，但那份几何永远
+    #   读不出来（`view` 里 `box` 恒为 null），块看着"还在、没有框"。
+    #   更糟的是它会留在页面上，下一轮脚本因为"同签名的块已存在"而行为错乱。
+    #
+    #   所以：先确认这个归档还活着；不在了就退回页面现存的任一份快照。
+    #   几何本来是"按快照分记"的，退回别的一屏虽然坐标未必逐像素一致，
+    #   但比"写进一个不存在的快照"诚实得多 —— 而那正是要避免的。
+    alive = {a["archive_key"] for a in call("GET", "/archives").get("items") or []}
+    if archive_key not in alive:
+        tree = call("GET", "/pages/tree")
+        fallback = ""
+        for host in tree.get("hosts") or []:
+            for pat in host.get("patterns") or []:
+                if pat.get("page_key") != page_key:
+                    continue
+                for arch in pat.get("archives") or []:
+                    if arch.get("archive_key") in alive:
+                        fallback = arch["archive_key"]
+                        break
+                if fallback:
+                    break
+            if fallback:
+                break
+        if not fallback:
+            # 这一页没有任何存活归档：清掉脚本多建的块，然后**继续恢复标注**
+            # （标注是页面级的，不该因为没有归档就一起丢掉）。
+            print(f"  !! 恢复块时找不到存活归档（{archive_key} 已删），只清理块集合")
+            call(
+                "PUT",
+                f"/pages/{page_key}/regions",
+                {"archive_key": archive_key, "viewport": {"w": 2048, "h": 1031},
+                 "source": "manual", "regions": []},
+            )
+            target = []
+        else:
+            print(f"  恢复块：{archive_key} 已不存在，改用 {fallback}")
+            archive_key = fallback
+            target = before.get("regions") or []
+    else:
+        target = before.get("regions") or []
     call(
         "PUT",
         f"/pages/{page_key}/regions",

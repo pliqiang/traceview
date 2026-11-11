@@ -47,6 +47,26 @@ print("临时归档:", key)
 page_key = page_of_archive(key)
 before = snapshot_page(page_key)
 
+# ★ 恢复几何必须落在**真身归档**上，不能落在临时归档：临时归档马上被 DELETE，
+#   写进去的框会跟着级联清掉。
+real_archive = next(
+    (k for r in (before.get("regions") or []) for k in (r.get("boxes") or {})), ""
+)
+
+# ★ 先清空这一页的历史块再建本轮的：`PUT /regions` 是**整体替换**，
+#   但只替换这次传进来的 id 集合 —— 上一轮遗留的块会被保留下来，
+#   于是同页面出现两个同签名块，前端按签名查找就会指错
+#   （实测表现："块在、没有框、采集只出 1 条"）。连跑两轮必炸。
+try:
+    call("PUT", f"/pages/{page_key}/regions", {
+        "archive_key": key,
+        "viewport": {"w": 2048, "h": 1031},
+        "source": "manual",
+        "regions": [],
+    })
+except Exception as exc:  # noqa: BLE001
+    print("!! 清空历史块失败（继续）:", exc)
+
 try:
     call("PUT", f"/pages/{page_key}/regions", {
         "archive_key": key,
@@ -163,7 +183,7 @@ finally:
     except Exception as exc:  # noqa: BLE001
         print("!! 删除失败:", exc)
     try:
-        restore_page(page_key, before, archive_key=key)
+        restore_page(page_key, before, archive_key=real_archive or key)
         print("页面已恢复:", page_key)
     except Exception as exc:  # noqa: BLE001
         print("!! 恢复失败:", exc)

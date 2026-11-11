@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronLeft,
-  ChevronRight,
   Columns2,
   ExternalLink,
   Eye,
@@ -11,9 +10,8 @@ import {
   Link2,
   PencilRuler,
   Plus,
+  SquareDashed,
   Trash2,
-  ZoomIn,
-  ZoomOut,
 } from "lucide-react";
 
 import { Shell } from "@/components/Shell";
@@ -23,6 +21,7 @@ import { LocatorDetailPanel } from "@/components/pages/LocatorDetailPanel";
 import { LocatorOutline } from "@/components/pages/LocatorOutline";
 import { LocatorPick } from "@/components/pages/LocatorPick";
 import { LocatorListPanel, type StagedLocator } from "@/components/pages/LocatorListPanel";
+import { ZoomControl } from "@/components/pages/ZoomControl";
 import { CompareView } from "@/components/pages/CompareView";
 import { PageTreePane } from "@/components/pages/PageTreePane";
 import { RegionListPanel } from "@/components/pages/RegionListPanel";
@@ -58,7 +57,10 @@ import { num } from "@/lib/format";
 import {
   boxOf,
   elementsInRegion,
+  FOCUS,
   focusView,
+  shouldZoom,
+  zoomToFor,
   groupSignature,
   REGION_COLOR,
   REGION_LABEL,
@@ -208,38 +210,33 @@ export function Pages() {
     anchor: { x: number; y: number };
     existing?: PageRegion;
   } | null>(null);
-  /** "fit" = 整页缩进可见区；"1" = 1:1（标注用，靠外层滚动看局部）。 */
-  const [zoom, setZoom] = useState<"fit" | "1">("fit");
   /**
-   * 整页视图的手动缩放（0 = 用默认适配比例）。
+   * ★ 缩放：**两个值 + 一个开关**，这是这条功能全部的状态。
    *
-   * ★ **不落盘、不跨视图**。它是"这一次看整页调了多少"，退出对比、
-   *   换归档、换页面都回到默认 —— 用户报的问题正是"退出对比后没恢复
-   *   默认比例"。落盘会把这个临时意图变成长期设置。
+   * | 名称 | 是什么 | 什么时候用 |
+   * |---|---|---|
+   * | 默认比例 | 按当前切块几何现算（`fitScale`），**不存** | **切块后**一律用它 |
+   * | 定位比例 `focusScale` | 一个值。自动算的和手动 ± 写的**是同一个** | **点定位后**用它 |
+   * | 定位态 `focusing` | 现在是不是"在看某条定位" | 决定上面用哪个 |
+   *
+   * 规则原文：
+   *   · "切块总是默认比例，只有点定位时用定位比例"；
+   *   · "点 +/- 手动改的比例和自动算的比例最终保存是一个值"。
+   *
+   * ★ `focusScale` **不随切块清空**：切走再点定位，用的还是同一个比例
+   *   （"我要看细节"与是哪一块无关）。而切块这个动作把 `focusing` 关掉，
+   *   于是画面回到该块的完整展示 —— 两件事各归各的，不互相打架。
+   *
+   * 上一版有四个状态（`zoomByBlock` / `zoomedBlocks` / `zoom` / `wholeZoom`）
+   * 加一个三档 if/else，两个真 bug 都出在这里：
+   *   · `zoomedBlocks` 按块持久 → 切回去时"一进去就是 100%"；
+   *   · `zoomed` 只记布尔不记数值 → 每次重算，可见区一变就从 98% 变 100%。
    */
+  const [focusScale, setFocusScale] = useState(0);
+  /** 现在是不是"在看某条定位"（决定用定位比例还是默认比例）。 */
+  const [focusing, setFocusing] = useState(false);
+  /** 整页视图的比例（`0` = 按窗口适配）。与单块视图互不影响。 */
   const [wholeZoom, setWholeZoom] = useState(0);
-  /**
-   * 单块视图的缩放。
-   *
-   * ★ **比例按块分开存**（key 里带 `focused.signature`），而且**不跨会话记住**。
-   *
-   *   早先做成了全局一份 + 写 `localStorage`：调过 A 块之后切到 B 块还是那个
-   *   比例，而 B 块本来装得下，被强行放大后四周全是空白。用户报的现象是
-   *   "切换不同切块后默认和之前的展示一样，完整展示" —— 所以切块必须回到
-   *   完整展示，只有回到**原来那一块**才恢复你为它调过的比例。
-   *
-   *   `Map<signature, number>` 放内存（不落盘）：它是"这一次看这个块时我调过
-   *   多少"，不是一份需要跨会话保留的偏好。会话重开回到完整展示才是对的默认。
-   */
-  const [zoomByBlock, setZoomByBlock] = useState<Record<string, number>>({});
-  /**
-   * 「点过定位 → 该给这一块缩放了」的开关，也按块记。
-   *
-   * ★ 时机是关键：切换切块时**不该**放大（用户要看整块长什么样），
-   *   点定位时才该（用户要看那一个元素）。这个时机判断只在界面层，
-   *   `focusView` 只负责算术。
-   */
-  const [zoomedBlocks, setZoomedBlocks] = useState<Record<string, boolean>>({});
   /** 工具栏「区域 N」的下拉：存在的块太多、又互相重叠时，按编号找它/删它。 */
   const [regionMenu, setRegionMenu] = useState(false);
   /** 单块视图里"已复制链接"的瞬时反馈（1.5s 后自动收回）。 */
@@ -385,11 +382,11 @@ export function Pages() {
         原因就是 `wholeZoom` 是普通 state，退出对比只改了路由，
         没有任何东西把它复位 —— 于是停在对比时调过的比例上。
 
-        ★ 这里**只复位整页比例**，不动单块视图的比例：
-          单块那套按 `signature` 存，切块天然重置，不归这里管。
+      ★ 单块视图的 `focusScale` 是**故意跨切块保存**的（见它的声明处），
+        这里不动它：它是"我要看细节"这个意图，换归档才该清。
     */
     setWholeZoom(0);
-    setZoom("fit");
+    setFocusScale(0);
   }, [selectedKey]);
 
   // 点外面关掉区域下拉
@@ -443,9 +440,8 @@ export function Pages() {
    * 整页视图**实际生效**的比例。
    *
    * 优先级：手动调过 → 用它；否则用默认适配（`pageScale`）。
-   * `zoom === "1"` 那个 1:1 开关仍在（标注时更点得准），它等价于"手动 100%"。
    */
-  const wholeScale = wholeZoom > 0 ? wholeZoom : zoom === "1" ? 1 : pageScale;
+  const wholeScale = wholeZoom > 0 ? wholeZoom : pageScale;
   /** 整页比例的步进：与单块视图同一套规则（按十位取整）。 */
   const stepWholeZoom = (dir: 1 | -1) => {
     const pct = Math.round(wholeScale * 100);
@@ -516,7 +512,6 @@ export function Pages() {
    */
   useEffect(() => {
     setWholeZoom(0);
-    setZoom("fit");
   }, [cmpKey, selectedKey]);
   // 默认挑最近的那一屏（siblingArchives 是升序，所以取最后一个）
   useEffect(() => {
@@ -548,10 +543,6 @@ export function Pages() {
   /** 块在、但这屏没量过它的框：不能画，也不能采集。 */
   const focusNoBox = focused !== null && focusedBox === null;
   const focusIndex = focused ? saved.findIndex((r) => r.id === focused.id) : -1;
-  const gotoRegion = (i: number) => {
-    const next = saved[(i + saved.length) % saved.length];
-    if (next) navigate(`/pages?arch=${selectedKey}&region=${encodeURIComponent(next.signature)}`);
-  };
   const exitFocus = () => navigate(`/pages?arch=${selectedKey}`);
 
   // -------------------------------------------------------------------------
@@ -765,79 +756,58 @@ export function Pages() {
   }, [activeLocator, stagedItem, focusedBox, selectedKey]);
 
   /**
+   * 当前是否真的在用定位比例。
+   *
+   * 两个条件都要：`focusing`（进了定位态）**且** `focusScale > 0`（有值）。
+   * 只看 `focusing` 会在"这块不超标、没算出比例"时也去用 0，那是错的
+   * （0 的意思是"没有"，不是"缩到 0%"）。
+   */
+  const usingFocusScale = focusing && focusScale > 0;
+
+  /**
    * 单块视图的缩放与窗口（算法见 `lib/regions.ts` 的 `focusView`）。
    *
-   * 三条规则：
-   * 1. 这一块被手动调过比例 → 用那个值；
-   * 2. 否则点过定位、且这块确实"大到需要缩放"（100% 下超可见区 20% 以上）
-   *    → 用推荐比例（铺满，不超 100%）；
-   * 3. 否则**完整展示**（`fitScale`）—— 与引入缩放之前逐像素一致。
+   * 只有一条优先级：`focusing && focusScale > 0 ? focusScale : fitScale`。
    *
-   * ★ 切块一律从规则 3 开始：`zoomByBlock` / `zoomedBlocks` 都按 signature 存，
-   *   所以"切到别的块就回到完整展示，切回来才恢复你调过的值"是天然的。
+   *   · `focusing` = 现在在看某条定位（点定位 / 手动 ± 时打开）；
+   *   · **切块会把它关掉**，于是画面回到该块的完整展示 —— 这就是
+   *     "切块总是默认比例，只有点定位时用定位比例"的落地方式。
    */
-  const blockKey = focused?.signature ?? "";
   const view = useMemo(
     () =>
       focusedBox
         ? focusView({ w: stage.w, h: stage.h }, focusedBox, {
-            userZoom: zoomByBlock[blockKey] ?? 0,
-            zoomed: zoomedBlocks[blockKey] ?? false,
+            focusScale: usingFocusScale ? focusScale : 0,
             target: focusTarget,
           })
         : null,
-    [focusedBox, stage.w, stage.h, blockKey, zoomByBlock, zoomedBlocks, focusTarget],
+    [focusedBox, stage.w, stage.h, usingFocusScale, focusScale, focusTarget],
   );
   /** 单块模式下要显示的窗口；整页模式 = 整个视口。整页视口也用于"这屏无框"时。 */
   const win: RegionBox = view ? view.win : { x: 0, y: 0, w: vw, h: vh };
-  // 单块：上面那套；整页：手动比例 / 1:1 开关 / 默认适配
+  // 单块：上面那套；整页：手动比例 / 默认适配
   const scale = view ? view.scale : wholeScale;
-  /** 这一块当前手动设定的比例（0 = 没设过）。控件用它决定「适应」的状态。 */
-  const userZoom = zoomByBlock[blockKey] ?? 0;
 
   /**
-   * 写一块的比例。`0` = 清掉设定、回到自动。
+   * 改定位比例。**自动算的和手动 ± 写的是同一个值**，并且会打开定位态。
    *
-   * ★ 只写**这一块**的键：比例不跨块共享是这条功能的核心约束。
+   * `0` = 清掉（退回默认比例）。
    */
-  const setUserZoom = useCallback(
-    (v: number) => {
-      if (!blockKey) return;
-      setZoomByBlock((prev) => {
-        const next = { ...prev };
-        if (v === 0) delete next[blockKey];
-        else next[blockKey] = Math.max(0.2, Math.min(2, v));
-        return next;
-      });
-      // 手动调比例同时也算"要看细节"，把缩放开关一起打开
-      if (v > 0) setZoomedBlocks((prev) => ({ ...prev, [blockKey]: true }));
-    },
-    [blockKey],
-  );
+  const applyFocusScale = useCallback((v: number) => {
+    if (v <= 0) {
+      setFocusScale(0);
+      setFocusing(false);
+      return;
+    }
+    setFocusScale(Math.max(FOCUS.minZoom, Math.min(FOCUS.maxZoom * 2, v)));
+    setFocusing(true);
+  }, []);
 
-  /**
-   * 「适应」：回到这一块的**完整展示**。
-   *
-   * ★ 必须**同时清两样东西**：手动比例**和**缩放开关。
-   *
-   *   只清手动比例是不够的 —— `focusView` 里 `zoomed` 那个开关还在，
-   *   于是"自动放大"立刻又把比例推回 98%，按钮看起来像没反应
-   *   （实测：点「适应」后仍显示 97.9%，而期望 61%）。
-   *   "适应"的语义是"我要看整块"，那两样都得放下。
-   */
+  /** 「适应」：清掉定位比例 + 退出定位态，退回该块的默认比例。 */
   const fitBlock = useCallback(() => {
-    if (!blockKey) return;
-    setZoomByBlock((prev) => {
-      const next = { ...prev };
-      delete next[blockKey];
-      return next;
-    });
-    setZoomedBlocks((prev) => {
-      const next = { ...prev };
-      delete next[blockKey];
-      return next;
-    });
-  }, [blockKey]);
+    setFocusScale(0);
+    setFocusing(false);
+  }, []);
 
   /**
    * 缩放步进：**按当前生效比例的十位取整**，再进/退一档。
@@ -851,19 +821,29 @@ export function Pages() {
   const stepZoom = (dir: 1 | -1) => {
     const pct = Math.round(scale * 100);
     const next = dir > 0 ? Math.floor(pct / 10) * 10 + 10 : Math.ceil(pct / 10) * 10 - 10;
-    setUserZoom(next / 100);
+    applyFocusScale(next / 100);
   };
 
   /**
-   * 点了一条定位 → 打开这一块的"缩放到细节"开关。
+   * 点了一条定位 → 算一次「定位比例」并**存下来**，同时打开定位态。
    *
-   * ★ 触发时机是这里，不是渲染里：切换切块时也要"该不该放大"有答案，
-   *   而那时用户想看的是整块 —— 所以只在**点定位**这个动作上打标。
+   * ★ 关键在"算一次就存"：算出来的值（比如 98%）写进 `focusScale`，
+   *   之后点任何定位都用**这个数**，不再按当前可见区重算。
+   *   上一版只记一个布尔、每次渲染重算，于是窗口尺寸稍变就从 98% 变 100%，
+   *   看起来像"比例自己乱跳"。
+   *
+   * ★ 已经有值时**不重算**：人可能手动拧过（120%），再点一条定位不该把他
+   *   拧的值冲掉 —— 两种来源写的是同一个值，谁先写谁说了算。
+   * ★ 但定位态**无论如何都要打开**：点定位的语义就是"我要看这个元素"。
+   *   哪怕这块不超标、算出 0，也该进入定位态（用默认比例居中到目标）。
    */
-  const markZoomed = useCallback(() => {
-    if (!blockKey) return;
-    setZoomedBlocks((prev) => (prev[blockKey] ? prev : { ...prev, [blockKey]: true }));
-  }, [blockKey]);
+  const applyAutoFocusScale = useCallback(() => {
+    setFocusing(true);
+    if (focusScale > 0) return; // 已有值 → 沿用，不覆盖
+    if (!focusedBox) return;
+    if (!shouldZoom({ w: stage.w, h: stage.h }, focusedBox)) return;
+    setFocusScale(zoomToFor({ w: stage.w, h: stage.h }, focusedBox));
+  }, [focusedBox, focusScale, stage.w, stage.h]);
 
   /**
    * ★ 不要用 effect 去"重置" `markResult`。
@@ -885,7 +865,22 @@ export function Pages() {
     if (!markResult) return null;
     const { marked, missing } = markResult;
     if (missing.length === 0) {
-      return outlineAll ? `已描框 ${marked} 条` : null;
+      if (!outlineAll) return null;
+      /*
+        ★ 0 条时要说清"为什么是 0"，不能只丢一个数字。
+
+          实测踩到用户报的"异常数据"：在还没采集过的块上点开描框，
+          面板顶上挂着一条「已描框 0 条」，看起来像出错了。
+          而正确答案就是 0 —— 这块还没有已保存的定位。
+
+          把理由写出来，同一条回执就从"看不懂的警告"变成"一句解释"。
+      */
+      if (marked === 0) {
+        return regionLocators.length === 0
+          ? "这块还没有已保存的定位，所以没有框可描"
+          : `已描框 0 条（${regionLocators.length} 条定位在这份快照里都没找到元素）`;
+      }
+      return `已描框 ${marked} 条`;
     }
     const none = missing.filter((m) => m.reason === "none").length;
     const amb = missing.filter((m) => m.reason === "ambiguous").length;
@@ -896,7 +891,17 @@ export function Pages() {
   })();
 
   /**
-   * 换区域时清空选中 —— 只在**块 id 真的变了**时才清。
+   * 描框回执的"语气"：真问题才用警告色。
+   *
+   * ★ 分成两档，是因为把**正常结果**染成黄色会制造一个不存在的问题。
+   *   用户看到黄色 + 三角图标的第一反应是"有异常数据"，而实际可能只是
+   *   "这块还没采集过，所以没有框可描"。一个会说谎的配色和说谎的指标一样糟。
+   */
+  const outlineTone: "warn" | "info" =
+    markResult && markResult.missing.length > 0 ? "warn" : "info";
+
+  /**
+   * 换区域 / 换快照时清空选中 —— 只在**块 id 或快照真的变了**时才清。
    *
    * ★ 为什么不能只看 `focused?.id`：
    *   `focused` 是 `scopedAll.find(...)` 算出来的，`regionsQuery` 每次
@@ -905,28 +910,56 @@ export function Pages() {
    *   两者都会在"人刚点完采集"之后清空 `staged` —— 实测表现为
    *   "再点一次采集，条数从 37 变成 73"（草稿被清过，又加了一遍）。
    *   所以用 ref 记住上一次的块 id，只比较 id。
+   *
+   * ★ 还必须比 `selectedKey`（快照）。只看块 id 有个漏：块属于 URL，
+   *   **换快照时块 id 一个都不变**，于是这个 effect 永远不触发 ——
+   *   上一屏采集出来、还没保存的那批结果会跟到新快照上继续挂着。
+   *   实测后果不是"多几行"那么简单：新的采集会被老的 `staged` 挡住
+   *   （去重按 selector 判），表现为"点了采集什么都不出来"，
+   *   而界面上明明还列着上一屏的元素，人只能刷新页面。
+   *   几何是在上一屏量的，留在新快照里指向的是错的像素。
    */
   const lastFocusIdRef = useRef<string | null>(null);
+  const lastSnapKeyRef = useRef<string | null>(null);
   useEffect(() => {
     const cur = focused?.id ?? null;
-    if (lastFocusIdRef.current === cur) return;
+    const snap = selectedKey || null;
+    const blockChanged = lastFocusIdRef.current !== cur;
+    const snapChanged = lastSnapKeyRef.current !== null && lastSnapKeyRef.current !== snap;
+    if (!blockChanged && !snapChanged) return;
     lastFocusIdRef.current = cur;
+    lastSnapKeyRef.current = snap;
     setActiveLocatorId(null);
     setStagedActive(null);
     /**
-     * ★ 采集出来但没保存的条目**全部丢弃**：它们属于上一块，带过去保存会写进
-     *   错误的块（几何是在上一块的框里量的，`region_id` 却是新的）。
+     * ★ 切块 / 切快照 → **退出定位态**，画面回到该块的完整展示。
+     *
+     *   这就是用户口径里"切块总是默认比例"的**唯一**落地点：不靠"记得在
+     *   别处清掉某个值"，而是切块这个动作本身就关掉定位态。
+     *
+     *   `focusScale` **不清**：它是"我要看细节"的比例，与是哪一块无关，
+     *   下次点定位继续用它（"点 +/- 和自动算的最终保存是一个值"）。
+     *   两个变量各管一件事：一个管"用不用"，一个管"是多少"。
+     */
+    setFocusing(false);
+    /**
+     * ★ 采集出来但没保存的条目**全部丢弃**：它们属于上一块/上一屏，带过去保存
+     *   会写进错误的对象（几何是在上一块的框里量的，`region_id` 却是新的）。
      *   已保存的定位不受影响 —— 它们在 `locators.json` 里，按块过滤后照常显示，
      *   所以切回来时不需要"重新采集"。
      */
     setStaged((prev) => {
       if (prev.length > 0) {
-        setCollectNote(`丢下 ${prev.length} 条未保存的采集结果（它们属于上一块）`);
+        setCollectNote(
+          snapChanged
+            ? `丢下 ${prev.length} 条未保存的采集结果（它们是在上一份快照里量的）`
+            : `丢下 ${prev.length} 条未保存的采集结果（它们属于上一块）`,
+        );
         window.setTimeout(() => setCollectNote(null), 3500);
       }
       return [];
     });
-  }, [focused?.id]);
+  }, [focused?.id, selectedKey]);
 
   /**
    * 切块视图里**点击画布上的元素 → 选中它对应的定位行**。
@@ -1050,8 +1083,8 @@ export function Pages() {
   const selectStaged = (item: StagedLocator) => {
     setStagedActive(item.selector);
     setActiveLocatorId(null);
-    // ★ 点定位 = "我要看这一个元素" → 打开这块的缩放开关（见 `markZoomed`）
-    markZoomed();
+    // ★ 点定位 = "我要看这一个元素" → 算一次定位比例并存下来（见 `applyAutoFocusScale`）
+    applyAutoFocusScale();
     openDetailOnce();
     setShowDetail(true);
   };
@@ -1129,8 +1162,8 @@ export function Pages() {
   const selectLocator = (l: { id: string }) => {
     setActiveLocatorId(l.id);
     setStagedActive(null);
-    // ★ 点定位 = "我要看这一个元素" → 打开这块的缩放开关
-    markZoomed();
+    // ★ 点定位 = "我要看这一个元素" → 算一次定位比例并存下来
+    applyAutoFocusScale();
     openDetailOnce();
   };
 
@@ -1597,81 +1630,35 @@ export function Pages() {
                   ) : null}
                   <span className="flex-1" />
                   {/*
-                    ★ 缩放控件：照抄操作详情页（`components/inspector/Preview.tsx`）
-                      那一套 —— `ZoomOut` + 数字 + `ZoomIn`，外圈一个 `rounded border`。
-                      同一个交互在两处长得不一样是最典型的不一致来源，所以不另造。
+                    ★ 缩放控件：与整页视图**同一个组件**（`ZoomControl`）。
 
-                    ★ 数字显示的是**当前生效比例**（含自动放大），不是"用户设定值"。
-                      自动放大到 100% 时这里必须写 100%，否则人看到的数字和看到的
-                      大小对不上，那个数字就成了摆设。
+                      抽成组件不是为了少写几个字，是为了让两处的步进规则不可能分叉 ——
+                      "按当前比例的十位取整"这条规则一旦在两处各写一遍，
+                      迟早有一处变成 `+10 个百分点`（71% → 81%），
+                      而那种偏移只有在恰好从非整十比例起步时才看得出来。
+
+                    ★ 数字显示**当前生效比例**（含点定位后的自动放大），
+                      不是"用户设定值"。自动放大到 98% 时这里必须写 98%，
+                      否则人看到的数字和看到的大小对不上，那个数字就成了摆设。
                   */}
-                  <div
-                    className="flex shrink-0 items-center rounded border border-border p-0.5"
-                    data-tv-zoom-control="1"
-                  >
-                    <button
-                      type="button"
-                      data-tv-zoom-out="1"
-                      onClick={() => stepZoom(-1)}
-                      className="rounded p-0.5 text-faint-foreground hover:bg-accent hover:text-foreground"
-                      title="缩小 10%"
-                    >
-                      <ZoomOut className="h-3 w-3" />
-                    </button>
-                    <span
-                      data-tv-zoom-value={Math.round(scale * 100)}
-                      className="mono w-9 text-center text-2xs text-foreground"
-                      title={
-                        view?.zoomed
-                          ? "这块太小（有一轴占比不到 25%），已自动放大到原始大小"
-                          : userZoom > 0
-                            ? "这是你设定的比例，切换页面和切块都会沿用它"
-                            : "按这一块的大小自动适配"
-                      }
-                    >
-                      {Math.round(scale * 100)}%
-                    </span>
-                    <button
-                      type="button"
-                      data-tv-zoom-in="1"
-                      onClick={() => stepZoom(1)}
-                      className="rounded p-0.5 text-faint-foreground hover:bg-accent hover:text-foreground"
-                      title="放大 10%（最高 200%）"
-                    >
-                      <ZoomIn className="h-3 w-3" />
-                    </button>
-                  </div>
-                  {/*
-                    ★ 「适应」回到这一块的**完整展示**。
-
-                      它的激活态判据是"当前不是完整展示"：
-                      `userZoom > 0`（手动调过）**或** `view.zoomed`（点定位触发了
-                      自动放大）都算"不在完整展示"。只看 `userZoom` 的话，
-                      自动放大到 98% 时按钮会显示成"已是自动适配"，而实际不是。
-
-                      没有这个按钮的话，"我想回默认"就只能靠手数档位去猜
-                      原来的值是多少 —— 而那个值随窗口大小变，猜不出来。
-                  */}
-                  <button
-                    type="button"
-                    data-tv-zoom-fit={userZoom > 0 || view?.zoomed ? "0" : "1"}
-                    onClick={fitBlock}
-                    className={
-                      "shrink-0 rounded px-1 py-0.5 text-2xs transition-colors " +
-                      (userZoom > 0 || view?.zoomed
-                        ? "text-faint-foreground hover:bg-accent hover:text-foreground"
-                        : "bg-accent text-foreground")
+                  <ZoomControl
+                    prefix="block"
+                    scale={scale}
+                    /*
+                      「适应」的激活态 = 当前是否在看某条定位。
+                      只有一个判据（`usingFocusScale`），不再像上一版那样
+                      让两个状态各答一半 —— 那种写法会出现"按钮显示已是完整展示，
+                      画面却不是"。
+                    */
+                    fitted={!usingFocusScale}
+                    onStep={stepZoom}
+                    onFit={fitBlock}
+                    fitTitle={
+                      usingFocusScale
+                        ? "回到默认比例（完整展示这一块）"
+                        : "当前就是默认比例（完整展示）"
                     }
-                    title={
-                      userZoom > 0
-                        ? "回到完整展示（忘掉你为这块设定的比例）"
-                        : view?.zoomed
-                          ? "回到完整展示（当前是点定位后自动放大的）"
-                          : "当前就是完整展示"
-                    }
-                  >
-                    适应
-                  </button>
+                  />
                   {/* 三列开关：窄窗口下把画布让出来 */}
                   <div className="flex shrink-0 items-center gap-0.5">
                     {(
@@ -1701,27 +1688,43 @@ export function Pages() {
                       </button>
                     ))}
                   </div>
-                  <div className="flex shrink-0 items-center rounded border border-border">
-                    <button
-                      type="button"
-                      onClick={() => gotoRegion(focusIndex - 1)}
-                      className="rounded-l p-0.5 text-faint-foreground hover:bg-accent hover:text-foreground"
-                      title="上一块"
-                    >
-                      <ChevronLeft className="h-3 w-3" />
-                    </button>
-                    <span className="mono px-1 text-2xs text-faint-foreground">
+                  {/*
+                    ★ 区块指示器整块是一个**跳转入口**，不再是翻页器。
+
+                      原来的 `‹ 2/5 ›` 只是"这一块在列表里排第几"，点箭头翻下一条。
+                      问题在于：这个数字本身没表达任何信息（第几块不说明这块是什么），
+                      而人真正想做的动作是"去切块页看看这一屏都有哪些块"。
+                      翻页能力在左边那列切块列表里已经有了，重复一套只会让人以为
+                      这两个控件是一回事。
+
+                      现在：点一下 → 进切块页并**默认选中第一块**。
+                      数字仍然显示（`2/5` 说明当前这块在列表里的位置），但它不再
+                      可点，避免"点数字翻页 / 点箭头跳转"这种同一控件两种语义。
+                  */}
+                  <button
+                    type="button"
+                    data-tv-goto-blocks="1"
+                    onClick={() => {
+                      const first = saved[0];
+                      if (!first) return;
+                      navigate(
+                        `/pages?arch=${selectedKey}&region=${encodeURIComponent(first.signature)}`,
+                      );
+                    }}
+                    disabled={saved.length === 0}
+                    className="flex shrink-0 items-center gap-1 rounded border border-border px-1.5 py-0.5 text-2xs text-faint-foreground transition-colors hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
+                    title={
+                      saved.length === 0
+                        ? "这一屏还没有切块"
+                        : "去切块页面（默认选中第一块）—— 看这一屏都有哪些块、逐块标注"
+                    }
+                  >
+                    <SquareDashed className="h-3 w-3" />
+                    切块
+                    <span className="mono tabular-nums">
                       {focusIndex + 1}/{saved.length}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => gotoRegion(focusIndex + 1)}
-                      className="rounded-r p-0.5 text-faint-foreground hover:bg-accent hover:text-foreground"
-                      title="下一块"
-                    >
-                      <ChevronRight className="h-3 w-3" />
-                    </button>
-                  </div>
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
@@ -1757,6 +1760,25 @@ export function Pages() {
                 <span className="shrink-0 text-2xs text-faint-foreground">
                   {num(selected.manifest.element_count)} 元素
                 </span>
+                {/*
+                  ★ 整页视图的比例控件放在**这条工具栏**（URL 那一行），不再埋在
+                    底部状态栏里。
+
+                    用户的原话是"这个比例和按钮也放在上面吧" —— 底部那条是状态栏，
+                    本来只放"这一屏是什么"，把可点的控件混进去，人得先找到它才敢点。
+                    而且整页视图的顶部工具栏本来就有「区域 N / 标注 / 对比」这一排
+                    操作，缩放属于同一类，放一起才是一组。
+
+                  ★ 整页的比例**不落盘、不跨视图**：退出对比 / 切页都回到默认适配。
+                */}
+                <ZoomControl
+                  prefix="whole"
+                  scale={wholeScale}
+                  fitted={wholeZoom === 0}
+                  onStep={stepWholeZoom}
+                  onFit={() => setWholeZoom(0)}
+                  fitTitle="回到默认比例（按窗口完整展示这一屏）"
+                />
                 {selected.manifest.missing_resource_count > 0 ? (
                   <span
                     className="shrink-0 rounded bg-warning/15 px-1 text-2xs text-warning"
@@ -1989,11 +2011,24 @@ export function Pages() {
                       regions={scopedAll}
                       activeId={focused.id}
                       loading={regionsQuery.isLoading}
+                      currentArchive={selectedKey}
                       onSelect={(r) =>
                         navigate(`/pages?arch=${selectedKey}&region=${encodeURIComponent(r.signature)}`)
                       }
                       onFocus={(r) =>
                         navigate(`/pages?arch=${selectedKey}&region=${encodeURIComponent(r.signature)}`)
+                      }
+                      /*
+                        ★ 切到有框的那份镜像，并**停在这块上**（`region=` 一起带过去）。
+
+                          为什么不只切 `arch=`：那会回到整页视图，"我刚才点的是哪块"
+                          又要重新找一遍。而人点"别的镜像"的动机恰恰是"我要看这块"。
+                          切过去直接进单块视图，动作才有终点。
+                      */
+                      onSwitchArchive={(ak, r) =>
+                        navigate(
+                          `/pages?arch=${ak}&region=${encodeURIComponent(r.signature)}`,
+                        )
                       }
                       onEdit={openRegionEditor}
                       /*
@@ -2052,7 +2087,7 @@ export function Pages() {
                         加动画会让人以为页面在动，而实际上什么都没发生。
                     */
                     anim={!!view?.zoomed}
-                    scroll={!focused && zoom === "1"}
+                    scroll={!focused && wholeZoom > 0 && scale > pageScale}
                     interactive
                   >
                     {/*
@@ -2187,6 +2222,7 @@ export function Pages() {
                       outlineAll={outlineAll}
                       onToggleOutlineAll={toggleOutlineAll}
                       outlineNote={outlineNote}
+                      outlineNoteTone={outlineTone}
                       liveness={livenessQuery.data ?? null}
                       livenessLoading={livenessOn && livenessQuery.isFetching}
                       onCheckLiveness={handleCheckLiveness}
@@ -2228,6 +2264,7 @@ export function Pages() {
                       outlineAll={outlineAll}
                       onToggleOutlineAll={toggleOutlineAll}
                       outlineNote={outlineNote}
+                      outlineNoteTone={outlineTone}
                       liveness={livenessQuery.data ?? null}
                       livenessLoading={livenessOn && livenessQuery.isFetching}
                       onCheckLiveness={handleCheckLiveness}
@@ -2333,68 +2370,6 @@ export function Pages() {
                     <span>
                       {vw}×{vh}
                     </span>
-                    {/*
-                      ★ 整页视图也有比例显示 + 缩放 + 「适应」。
-
-                        上一版这里只有一个「1:1 / 适应」开关，比例只写在
-                        前面那串 `{vw}×{vh} · {pct}%` 里，人看得见数字却没有
-                        可操作的控件；而且那个数字是**整页适配**的值，
-                        和"我调过多少"毫无关系 —— 调完再看它没有任何反馈。
-
-                        现在与单块视图用**同一套** `stepZoom` 与「适应」：
-                        同一个交互在两处长得不一样，是最典型的不一致来源。
-
-                      ★ 整页的比例**不跨视图、不落盘**：它是"这一次看整页调了多少"，
-                        退出对比/切页面都应回到默认适配 —— 用户报的就是这个
-                        "退出对比后没恢复默认比例"。
-                    */}
-                    <div
-                      className="mono flex shrink-0 items-center rounded border border-border px-1 text-2xs"
-                      data-tv-whole-zoom="1"
-                    >
-                      <button
-                        type="button"
-                        data-tv-whole-zoom-out="1"
-                        onClick={() => stepWholeZoom(-1)}
-                        className="rounded p-0.5 text-faint-foreground hover:bg-accent hover:text-foreground"
-                        title="缩小 10%"
-                      >
-                        <ZoomOut className="h-2.5 w-2.5" />
-                      </button>
-                      <span
-                        data-tv-whole-zoom-value={Math.round(scale * 100)}
-                        className="w-8 text-center tabular-nums text-foreground"
-                      >
-                        {Math.round(scale * 100)}%
-                      </span>
-                      <button
-                        type="button"
-                        data-tv-whole-zoom-in="1"
-                        onClick={() => stepWholeZoom(1)}
-                        className="rounded p-0.5 text-faint-foreground hover:bg-accent hover:text-foreground"
-                        title="放大 10%（最高 200%）"
-                      >
-                        <ZoomIn className="h-2.5 w-2.5" />
-                      </button>
-                    </div>
-                    <button
-                      type="button"
-                      data-tv-whole-zoom-fit={wholeZoom > 0 ? "0" : "1"}
-                      onClick={() => setWholeZoom(0)}
-                      className={
-                        "shrink-0 rounded px-1 text-2xs transition-colors " +
-                        (wholeZoom > 0
-                          ? "text-faint-foreground hover:bg-accent hover:text-foreground"
-                          : "bg-accent text-foreground")
-                      }
-                      title={
-                        wholeZoom > 0
-                          ? "回到默认比例（按窗口完整展示这一屏）"
-                          : "当前就是默认比例"
-                      }
-                    >
-                      适应
-                    </button>
                     <span className="mono">{selected.manifest.archive_key}</span>
                     <span className="flex-1" />
                     <span>渲染器 {selected.manifest.render_version}</span>

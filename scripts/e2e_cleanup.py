@@ -36,11 +36,17 @@ def call(m, p, b=None):
 
 
 key = call("POST", "/traces/7/archives",
-           {"frame_id": "frame@main", "seq": 5, "phase": "before"})["archive_key"]
+           {"frame_id": "frame@main", "seq": 6, "phase": "before"})["archive_key"]
 print("临时归档:", key)
 
 page_key = page_of_archive(key)
 before = snapshot_page(page_key)
+
+# ★ 恢复几何必须落在**真身归档**上，不能落在临时归档：临时归档马上被 DELETE，
+#   写进去的框会跟着级联清掉。
+real_archive = next(
+    (k for r in (before.get("regions") or []) for k in (r.get("boxes") or {})), ""
+)
 
 try:
     call("PUT", f"/pages/{page_key}/regions", {
@@ -168,7 +174,7 @@ finally:
     except Exception as exc:
         print("!! 删除失败:", exc)
     try:
-        restore_page(page_key, before, archive_key=key)
+        restore_page(page_key, before, archive_key=real_archive or key)
         print("页面级块与标注已恢复:", page_key)
     except Exception as exc:
         print("!! 恢复页面失败:", exc)

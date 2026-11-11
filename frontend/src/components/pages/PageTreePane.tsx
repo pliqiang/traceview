@@ -223,6 +223,29 @@ function PatternNode({
   onPick?: () => void;
 }) {
   const [open, setOpen] = useState(true);
+
+  /**
+   * 进这个 URL 的切块页面。
+   *
+   * ★ 挑**有框的、最新的**那一份归档，而不是"最新那一份"。
+   *   块属于 URL、几何属于快照：最新的一份很可能一个框都没有（只在别的快照标过），
+   *   切进去会看到整列"别的镜像" —— 那看起来像"块全丢了"，而实际都在。
+   *   优先有框的那份，点"5 块"就能真的看到那 5 块。
+   * ★ 一份有框的都没有时，退回最新那份：那里至少能看"别的镜像"并切过去，
+   *   比什么都不发生好（按钮已经点了，必须有下文）。
+   * ★ 带上 `region=`（第一块的签名）—— 直接进单块视图。只给 `arch=` 会停在
+   *   整页，"我要看的是块"这件事又得多点一步。
+   */
+  const openBlocks = (p: PagePatternNode) => {
+    const archives = p.archives ?? [];
+    if (archives.length === 0) return;
+    const boxed = archives.filter((a) => (a.box_count ?? 0) > 0);
+    const pool = boxed.length > 0 ? boxed : archives;
+    // 归档按升序返回，最后一条是最新的
+    const target = pool[pool.length - 1];
+    if (!target) return;
+    navigate(`/pages?arch=${target.archive_key}`);
+  };
   return (
     <div>
       <button
@@ -242,12 +265,38 @@ function PatternNode({
           ★ 块/标注的计数属于 **URL**，所以显示在这个节点上，不显示在归档行上。
             归档行显示的是"这一屏标了几块"（`box_count`）—— 两个数不一样，
             各自放在它成立的那一层。
+
+          ★ 这枚徽章**可点**：点它 = 进切块页面（这个 URL 下最新一份**有框**的
+            归档，并停在第 1 块）。
+
+            为什么值得做成入口：看到"5 块"之后，人下一步想问的几乎必然是
+            "是哪 5 块"。在那之前只能先点某个归档、再去找切块列表 —— 而如果
+            点中的归档恰好没有框（`box_count` 为 0），进到切块页会看到一排
+            "别的镜像"，很像"块丢了"。从计数直接进来，就落在**有框**的那一份上。
+
+          ★ 用 `<span role="button">` 而不是嵌套 `<button>`：外层节点本身是
+            button，HTML 不允许 button 套 button（浏览器会把内层拆出去，
+            实际 DOM 和写下来的不是一回事）。
         */}
         {pattern.region_count > 0 ? (
           <span
+            role="button"
+            tabIndex={0}
             data-tv-page-regioncount={pattern.region_count}
-            className="mono shrink-0 rounded bg-primary/10 px-1 text-[10px] text-primary"
-            title={`这个 URL 共 ${pattern.region_count} 块、${pattern.locator_count} 条标注（跨快照共用一份）`}
+            onClick={(e) => {
+              e.stopPropagation();
+              openBlocks(pattern);
+              onPick?.();
+            }}
+            onKeyDown={(e) => {
+              if (e.key !== "Enter" && e.key !== " ") return;
+              e.preventDefault();
+              e.stopPropagation();
+              openBlocks(pattern);
+              onPick?.();
+            }}
+            className="mono shrink-0 cursor-pointer rounded bg-primary/10 px-1 text-[10px] text-primary transition-colors hover:bg-primary/25"
+            title={`这个 URL 共 ${pattern.region_count} 块、${pattern.locator_count} 条标注（跨快照共用一份）· 点开去切块页面`}
           >
             {pattern.region_count} 块
           </span>
