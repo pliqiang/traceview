@@ -128,15 +128,48 @@ def _run() -> int:
                     page.wait_for_timeout(600)
 
                     # ★ 用户要求的四行：表达式 / 变量名+正则 / 验证按钮 / 验证结果。
-                    #   这四条**不用展开任何折叠区**就都得在。
-                    ok(page.locator("[data-tv-template-expression]").count() > 0,
-                       "① 元素定位表达式")
+                    #   表达式现在在**候选卡片里**（选中时可就地编辑），
+                    #   不再另起一个 textarea —— 默认展示态给的是「改表达式」按钮。
+                    ok(page.locator(
+                        "[data-tv-template-expression], [data-tv-template-expression-edit]"
+                    ).count() > 0, "① 元素定位表达式（在候选卡片里）")
                     ok(page.locator("[data-tv-var-desc]").count() > 0,
                        "② 变量名称")
                     ok(page.locator("[data-tv-var-pattern]").count() > 0,
                        "② 正则表达式")
                     ok(page.locator("[data-tv-template-probe]").count() > 0,
                        "③ 验证按钮")
+
+                    # ---------------------------------------------------------
+                    # ★★ 用户第 3 点：变量名称和正则**必须有默认值**，
+                    #   否则人一打开就是两个空框、验证按钮还点不动。
+                    # ---------------------------------------------------------
+                    print("== 3d. 变量名称 / 正则的默认值 ==")
+                    dv = page.locator("[data-tv-var-desc]").first.input_value()
+                    pv = page.locator("[data-tv-var-pattern]").first.input_value()
+                    ok(dv != "", "★ 变量名称有默认值", repr(dv))
+                    ok(pv != "", "★ 正则表达式有默认值", repr(pv))
+                    probe_disabled = page.locator(
+                        "[data-tv-template-probe]").first.get_attribute("disabled")
+                    ok(probe_disabled is None,
+                       "★★ 一打开就能点验证（默认值齐全，按钮不灰）",
+                       f"disabled={probe_disabled}")
+
+                    # ---------------------------------------------------------
+                    # ★★ 用户第 1 点：模板编辑和候选卡片**合成一块**，
+                    #   表达式不允许在界面上出现两遍。
+                    # ---------------------------------------------------------
+                    print("== 3e. 模板编辑与候选卡片合并（表达式只出现一处）==")
+                    dup = page.evaluate(
+                        """() => ({
+                            editor: document.querySelectorAll('[data-tv-template-editor]').length,
+                            area: document.querySelectorAll('textarea[data-tv-template-expression]').length,
+                            buttons: document.querySelectorAll('[data-tv-template-expression-edit]').length,
+                        })"""
+                    )
+                    ok(dup["editor"] == 1, "模板编辑器只有一处", str(dup))
+                    ok(dup["area"] + dup["buttons"] == 1,
+                       "★★ 表达式只有**一个**编辑入口（不再有第二份副本）", str(dup))
 
                     # ★ 删掉的那一堆字段不许再出现在界面上：它们的语义已经
                     #   由表达式本身决定，留一个控件就多一份"选的和写的不一致"。
@@ -176,7 +209,7 @@ def _run() -> int:
                            "★ 新建变量后默认就选中模板那一行（用户确认的默认）")
                         ok(page.locator("[data-tv-candidate-template-badge]").count() == 1,
                            "模板候选带「整族」标记（不冒充 CSS 候选的绿勾）")
-                        # ★ 互斥：选别的候选后，模板区必须明确显示「未选用」
+                        # ★ 互斥：选别的候选后，模板卡片收起（不再显示编辑器）
                         others = page.locator(
                             '[data-tv-candidate][data-tv-candidate-template="0"]')
                         ok(others.count() > 0, "还有普通 CSS 候选可以切过去",
@@ -184,26 +217,47 @@ def _run() -> int:
                         if others.count() > 0:
                             others.first.click()
                             page.wait_for_timeout(500)
-                            ok(page.locator("[data-tv-template-inactive]").count() == 1,
-                               "★ 选中普通候选后模板显示「未选用」（互斥可见）")
+                            ok(page.locator("[data-tv-template-editor]").count() == 0,
+                               "★ 选中普通候选后模板编辑器收起（互斥可见）")
                             ok(tpl_cand.first.get_attribute(
                                 "data-tv-candidate-active") == "0",
                                "★ 模板那一行不再处于选中态")
+                            # ★★ 用户第 2 点：没选中**不许亮蓝边框**。
+                            #   上一版模板行即使没选中也是 primary 色调，
+                            #   和选中态几乎一样，人分不清"当前用的是哪一条"。
+                            border = page.evaluate(
+                                """() => {
+                                    const el = document.querySelector('[data-tv-candidate-template="1"]');
+                                    if (!el) return null;
+                                    const cs = getComputedStyle(el);
+                                    return { bc: cs.borderTopColor, bg: cs.backgroundColor };
+                                }"""
+                            )
+                            ok(bool(border), "读到未选中模板行的样式")
+                            if border:
+                                # 未选中时不应是 primary 蓝（rgb 里蓝分量不应显著高于红）
+                                ok("123, 116" not in border["bc"] and "59, 130" not in border["bc"],
+                                   "★★ 未选中的模板行不是亮蓝色边框", str(border))
                             # 切回模板，后续按模板路径保存
-                            # ★ 必须重新取一次定位器：上面填过表达式，
-                            #   旧 ElementHandle 已经指向被 React 替换掉的节点，
-                            #   点它是"点了没反应"（实测就在这里踩到）。
+                            # ★ 必须重新取一次定位器：旧 ElementHandle 已经指向
+                            #   被 React 替换掉的节点，点它是"点了没反应"。
                             page.locator('[data-tv-candidate-template="1"]').first.click()
                             page.wait_for_timeout(500)
-                            ok(page.locator("[data-tv-template-inactive]").count() == 0,
-                               "切回模板后「未选用」消失")
 
-                    # 表达式必须**不用展开**就能直接填
-                    expr = page.locator("[data-tv-template-expression]").first
+                    # 表达式在卡片里：先点「改表达式」进入编辑态再填
+                    page.locator('[data-tv-candidate-template="1"]').first.click()
+                    page.wait_for_timeout(300)
+                    edit_btn = page.locator("[data-tv-template-expression-edit]")
+                    if edit_btn.count() > 0:
+                        edit_btn.first.click()
+                        page.wait_for_timeout(300)
+                    expr = page.locator("textarea[data-tv-template-expression]").first
                     # ★ 用**真实归档里实测存在**的锚点：div.file-name（11 个），
                     #   且 10 个带 title。不要用 a.display-name —— 那份归档里 0 个，
                     #   用它测出来的"empty"是测试假象，不是产品问题。
                     expr.fill('div.file-name[title="{{name}}"]')
+                    # 失焦提交（草稿 → 真值）
+                    expr.blur()
                     page.wait_for_timeout(600)
 
                     # ★ 取值位置必须由表达式**推出来**并显示在界面上。
@@ -220,11 +274,21 @@ def _run() -> int:
                     #   不再是必填项（它曾因后端 min_length=1 直接阻断保存）。
                     # ---------------------------------------------------------
                     print("== 3c. 变量名称默认跟随 {{}} 里的变量名 ==")
+                    # 把变量名清空 → 展示值必须回退成 `{{}}` 里的变量名
+                    page.locator("[data-tv-var-desc]").first.fill("")
+                    page.wait_for_timeout(300)
                     desc_ph = page.locator("[data-tv-var-desc]").first.get_attribute(
                         "placeholder")
-                    ok(desc_ph == "name", "★ 空着时占位符显示 {{name}} 里的 name", str(desc_ph))
-                    # 把表达式里的变量名改成 {{file}} → 占位符必须跟着变
+                    ok(desc_ph == "name", "★ 清空后回退显示 {{name}} 里的 name", str(desc_ph))
+                    # 把表达式里的变量名改成 {{file}} → 回退值必须跟着变
+                    page.locator('[data-tv-candidate-template="1"]').first.click()
+                    page.wait_for_timeout(200)
+                    if page.locator("[data-tv-template-expression-edit]").count() > 0:
+                        page.locator("[data-tv-template-expression-edit]").first.click()
+                        page.wait_for_timeout(200)
+                    expr = page.locator("textarea[data-tv-template-expression]").first
                     expr.fill('div.file-name[title="{{file}}"]')
+                    expr.blur()
                     page.wait_for_timeout(600)
                     desc_ph2 = page.locator("[data-tv-var-desc]").first.get_attribute(
                         "placeholder")
@@ -237,10 +301,15 @@ def _run() -> int:
                     ok(page.locator('[data-tv-candidate-template="1"]').first.get_attribute(
                         "data-tv-candidate-active") == "1",
                        "★ 改完表达式，模板仍是选中态（标识与内容无关）")
-                    ok(page.locator("[data-tv-template-inactive]").count() == 0,
-                       "★ 改完表达式不出现「未选用」")
                     # 改回 name，后续按已知形态走
+                    page.locator('[data-tv-candidate-template="1"]').first.click()
+                    page.wait_for_timeout(200)
+                    if page.locator("[data-tv-template-expression-edit]").count() > 0:
+                        page.locator("[data-tv-template-expression-edit]").first.click()
+                        page.wait_for_timeout(200)
+                    expr = page.locator("textarea[data-tv-template-expression]").first
                     expr.fill('div.file-name[title="{{name}}"]')
+                    expr.blur()
                     page.wait_for_timeout(500)
 
                     # 变量名（留空）+ 正则

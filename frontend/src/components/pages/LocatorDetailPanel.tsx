@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Check, Eye, EyeOff, Loader2, Trash2, X } from "lucide-react";
 
 import type {
@@ -79,6 +79,11 @@ function LocatorCandidates({
   onPickCandidate,
   identitySelector,
   emptyNote,
+  renderTemplateEditor,
+  templateExprDraft,
+  onTemplateExprChange,
+  onTemplateExprCommit,
+  onTemplateExprEdit,
 }: {
   cands: LocatorCandidate[];
   picked: string;
@@ -86,10 +91,100 @@ function LocatorCandidates({
   onPickCandidate?: (locator: string) => void;
   identitySelector: string;
   emptyNote: string;
+  /**
+   * 模板**选中后**就地展开的编辑器。
+   *
+   * ★ 为什么把它塞进候选卡片里（用户指出的问题：「这俩是不是可以合在一起？」）：
+   *   上一版模板编辑是候选列表**下面**独立的一块，于是同一串表达式在界面上
+   *   出现两遍（候选卡一行 + 编辑区一个 textarea），人得先判断"这两个说的是
+   *   不是同一件事"。它们本来就是同一件事：**这条定位就是这个表达式**。
+   *   合在一起之后，选中模板 = 卡片原地展开成可编辑，没有第二处副本。
+   */
+  renderTemplateEditor?: () => ReactNode;
+  /**
+   * 模板卡片里那行表达式的**编辑态**（`null` = 只读展示）。
+   *
+   * ★ 放这里而不是在编辑器里再放一个 textarea：表达式就是这张卡片的
+   *   `locator`，它的编辑入口必须在同一处，否则又变成两份。
+   */
+  templateExprDraft?: string | null;
+  onTemplateExprChange?: (v: string) => void;
+  onTemplateExprCommit?: () => void;
+  onTemplateExprEdit?: () => void;
 }) {
   /** 探针结论查找表。`null` = 还没验，界面不显示任何结论。 */
   const probeOf = (locator: string): ProbeResult | null =>
     probeResults?.find((r) => r.locator === locator) ?? null;
+
+  /**
+   * 卡片里那一行摘要。模板行和普通候选共用，避免两处各画一份而漏改。
+   *
+   * ★ 选中态才用 primary 色。用户指出「没有选中边框就不要显示亮蓝色了」：
+   *   上一版模板行**即使没选中**也是 `border-primary/30 bg-primary/5`，
+   *   看上去和选中态几乎一样，人分不清"我现在用的是哪一条"。
+   *   现在没选中的模板行是中性边框，只有「整族」小徽章保留一点点颜色提示。
+   */
+  const rowBody = (c: LocatorCandidate, on: boolean, isTpl: boolean, pr: ProbeResult | null) => (
+    <>
+      <span className="flex items-center gap-1">
+        {/*
+          置信度用三位数字（不是图标条）：这个面板很窄，
+          条状图在这里只能表达 3 档，反而丢失信息。
+          数字能直接比较"95 和 25 差多少"。
+        */}
+        <span
+          data-tv-confidence={c.confidence}
+          className={
+            "mono shrink-0 rounded px-1 text-[10px] font-semibold tabular-nums " +
+            (c.confidence >= 80
+              ? "bg-primary/20 text-primary"
+              : c.confidence >= 55
+                ? "bg-accent text-muted-foreground"
+                : "bg-warning/20 text-warning")
+          }
+        >
+          {c.confidence}
+        </span>
+        <span className="min-w-0 flex-1 truncate text-[10px] text-faint-foreground">
+          {c.why}
+        </span>
+        {/*
+          模板那一行不显示 CSS 探针结论：探针验的是"这条 CSS 能不能
+          唯一命中这个元素"，而模板的命运由它自己的「验证」按钮决定
+          （集合命中数 + 正则过滤）。把两套结论混在一行，
+          会让人以为"绿勾 = 模板可用"。
+        */}
+        {isTpl ? (
+          <span
+            data-tv-candidate-template-badge="1"
+            className={
+              "shrink-0 rounded px-1 text-[10px] font-medium " +
+              // 没选中时也用中性色，别抢"当前选中"的视觉权重
+              (on ? "bg-primary/20 text-primary" : "bg-accent text-muted-foreground")
+            }
+            title="集合定位：一条表达式覆盖整族，按变量绑定后逐实例验"
+          >
+            整族
+          </span>
+        ) : pr ? (
+          <span
+            data-tv-probe={pr.state}
+            className={
+              "shrink-0 rounded px-1 text-[10px] font-medium " + PROBE_LABEL[pr.state].cls
+            }
+            title={PROBE_LABEL[pr.state].hint}
+          >
+            {PROBE_LABEL[pr.state].text}
+          </span>
+        ) : null}
+        {on ? <Check className="h-2.5 w-2.5 shrink-0 text-primary" /> : null}
+      </span>
+      <span className="mono mt-0.5 block break-all text-[10px] leading-relaxed text-foreground/90 select-all">
+        {/* ★ 模板行显示的是**表达式**，不是它的稳定标识（标识是内部用的）。 */}
+        {isTpl ? (c as { display?: string }).display ?? c.locator : c.locator}
+      </span>
+    </>
+  );
 
   return (
     <div className="mb-2">
@@ -114,83 +209,92 @@ function LocatorCandidates({
             const on = c.locator === picked;
             const pr = probeOf(c.locator);
             const isTpl = c.basis === "template";
+
+            /*
+              ★ 模板行**不能**整体是个 `<button>`：选中后它要在原地展开
+                编辑器（input/textarea/按钮）。`<button>` 里套 `<input>`
+                是非法嵌套，浏览器会把 DOM 拆开、事件也会乱。
+                所以模板行是 div，标题区才是 button。
+            */
+            if (isTpl) {
+              return (
+                <div
+                  key={c.locator}
+                  data-tv-candidate={i}
+                  data-tv-candidate-active={on ? "1" : "0"}
+                  data-tv-candidate-template="1"
+                  className={
+                    "rounded border transition-colors " +
+                    (on ? "border-primary/60 bg-primary/10" : "border-border bg-background/40")
+                  }
+                >
+                  <button
+                    type="button"
+                    onClick={() => onPickCandidate?.(c.locator)}
+                    title={on ? "当前使用的就是这一条" : "改用这一条（集合定位）"}
+                    className="block w-full px-1.5 py-1 text-left hover:bg-primary/5"
+                  >
+                    {rowBody(c, on, true, null)}
+                  </button>
+                  {/*
+                    ★ 表达式的编辑入口就在**这行字下面**，不再另起一个 textarea。
+
+                      用户的原话是「这俩是不是可以合在一起？」—— 那张卡片上的
+                      表达式和下面编辑区里的表达式是同一条。现在只在选中时
+                      原地变成输入框，取消选中就退回只读展示。
+                  */}
+                  {on ? (
+                    <div className="px-1.5 pb-1.5">
+                      {templateExprDraft !== null && templateExprDraft !== undefined ? (
+                        <textarea
+                          autoFocus
+                          value={templateExprDraft}
+                          onChange={(e) => onTemplateExprChange?.(e.target.value)}
+                          onBlur={() => onTemplateExprCommit?.()}
+                          rows={2}
+                          data-tv-template-expression="1"
+                          className="mono w-full resize-y rounded border border-input bg-background/60 px-1.5 py-1 text-[10px] leading-relaxed text-foreground focus-visible:border-primary"
+                        />
+                      ) : (
+                        <button
+                          type="button"
+                          data-tv-template-expression-edit="1"
+                          onClick={() => onTemplateExprEdit?.()}
+                          className="rounded border border-border px-1 py-0.5 text-[10px] text-muted-foreground hover:bg-accent"
+                          title="改这条表达式"
+                        >
+                          改表达式
+                        </button>
+                      )}
+                    </div>
+                  ) : null}
+                  {on && renderTemplateEditor ? (
+                    <div className="border-t border-primary/20 px-1.5 pt-1.5 pb-1.5">
+                      {renderTemplateEditor()}
+                    </div>
+                  ) : null}
+                </div>
+              );
+            }
+
             return (
               <button
                 key={c.locator}
                 type="button"
                 data-tv-candidate={i}
                 data-tv-candidate-active={on ? "1" : "0"}
+                data-tv-candidate-template="0"
                 data-tv-candidate-probe={pr?.state ?? ""}
-                // ★ 模板那一行单独标出来：它的求值方式和 CSS 候选不同
-                //   （集合 + 变量绑定），界面上要能区分，否则人以为拿到的是
-                //   "一条可移植选择器"。
-                data-tv-candidate-template={isTpl ? "1" : "0"}
                 onClick={() => onPickCandidate?.(c.locator)}
                 title={pr ? PROBE_LABEL[pr.state].hint : c.why}
                 className={
                   "block w-full rounded border px-1.5 py-1 text-left transition-colors " +
                   (on
-                    ? isTpl
-                      ? "border-primary/60 bg-primary/10 ring-1 ring-primary/30"
-                      : "border-primary/60 bg-primary/10"
-                    : isTpl
-                      ? "border-primary/30 bg-primary/5 hover:bg-primary/10"
-                      : "border-border bg-background/40 hover:bg-accent/60")
+                    ? "border-primary/60 bg-primary/10"
+                    : "border-border bg-background/40 hover:bg-accent/60")
                 }
               >
-                <span className="flex items-center gap-1">
-                  {/*
-                    置信度用三位数字（不是图标条）：这个面板很窄，
-                    条状图在这里只能表达 3 档，反而丢失信息。
-                    数字能直接比较"95 和 25 差多少"。
-                  */}
-                  <span
-                    data-tv-confidence={c.confidence}
-                    className={
-                      "mono shrink-0 rounded px-1 text-[10px] font-semibold tabular-nums " +
-                      (c.confidence >= 80
-                        ? "bg-primary/20 text-primary"
-                        : c.confidence >= 55
-                          ? "bg-accent text-muted-foreground"
-                          : "bg-warning/20 text-warning")
-                    }
-                  >
-                    {c.confidence}
-                  </span>
-                  <span className="min-w-0 flex-1 truncate text-[10px] text-faint-foreground">
-                    {c.why}
-                  </span>
-                  {/*
-                    模板那一行不显示 CSS 探针结论：探针验的是"这条 CSS 能不能
-                    唯一命中这个元素"，而模板的命运由它自己的「验证」按钮决定
-                    （集合命中数 + 正则过滤）。把两套结论混在一行，
-                    会让人以为"绿勾 = 模板可用"。
-                  */}
-                  {isTpl ? (
-                    <span
-                      data-tv-candidate-template-badge="1"
-                      className="shrink-0 rounded bg-primary/20 px-1 text-[10px] font-medium text-primary"
-                      title="集合定位：一条表达式覆盖整族，按变量绑定后逐实例验"
-                    >
-                      整族
-                    </span>
-                  ) : pr ? (
-                    <span
-                      data-tv-probe={pr.state}
-                      className={
-                        "shrink-0 rounded px-1 text-[10px] font-medium " + PROBE_LABEL[pr.state].cls
-                      }
-                      title={PROBE_LABEL[pr.state].hint}
-                    >
-                      {PROBE_LABEL[pr.state].text}
-                    </span>
-                  ) : null}
-                  {on ? <Check className="h-2.5 w-2.5 shrink-0 text-primary" /> : null}
-                </span>
-                <span className="mono mt-0.5 block break-all text-[10px] leading-relaxed text-foreground/90 select-all">
-                  {/* ★ 模板行显示的是**表达式**，不是它的稳定标识（标识是内部用的）。 */}
-                  {isTpl ? (c as { display?: string }).display ?? c.locator : c.locator}
-                </span>
+                {rowBody(c, on, false, pr)}
               </button>
             );
           })}
@@ -260,12 +364,21 @@ const VAR_TOKEN = "{{name}}";
 /**
  * 空的变量定义。
  *
- * ★ `desc` 留空但**不再是"必填"**：展示时用 `varDesc()` 回退到
- *   `{{}}` 里那个变量名（用户明确要求）。留空只是"我没想法，就用变量名"，
- *   不是一个需要人补的窟窿 —— 它曾经是必填，结果默认空串直接让保存 422。
+ * ★ `desc` / `pattern` **必须有默认值**（用户要求：「我期望的是有默认值呀，
+ *   我可以点击验证直接进行验证」）。
+ *
+ *   上一版两者都是空串：
+ *   · `desc` 空 → 展示时回退成变量名，算能用；
+ *   · `pattern` 空 → 虽然"留空 = 整族都算命中"是合法的，但**界面上那个输入框
+ *     看起来像没填完**，而当时验证按钮还要求正则非空 → 按钮永远灰着，
+ *     人根本点不动验证。用户报的就是这个。
+ *
+ *   现在给一个**真的能用**的起点：`desc` = 变量名 `name`；
+ *   `pattern` = `.+`（匹配任何非空值）。这不是敷衍 —— 整族定位本来就该先
+ *   圈出一族再看要不要收紧，`.+` 是那个语义的最小写法。人想筛具体值改掉即可。
  */
 function emptyVariable(): TemplateVariable {
-  return { name: "name", desc: "", pattern: "" };
+  return { name: "name", desc: "name", pattern: ".+" };
 }
 
 /** 空的模板：给一条 XPath 文本谓词起步（本归档文件名是纯文本节点）。 */
@@ -283,7 +396,14 @@ function fromSuggestion(s: TemplateSuggestion): TemplateFields {
     expression: s.expression,
     base: s.base,
     syntax: s.syntax,
-    variable: { ...s.variable },
+    variable: {
+      ...s.variable,
+      // 建议器刻意不给 desc/pattern（它不知道该叫什么、该筛什么），
+      // 但**界面要有默认值**，否则人一打开就是两个空框、点不动验证。
+      // 变量名默认就是 `{{}}` 里那个名字；正则默认 `.+`（先圈族，再收紧）。
+      desc: s.variable.desc || s.variable.name,
+      pattern: s.variable.pattern || ".+",
+    },
   };
 }
 
@@ -313,8 +433,6 @@ function TemplateSection({
   archiveKey,
   doc,
   onProbe,
-  active,
-  onActivate,
 }: {
   value: TemplateFields | null;
   onChange: (v: TemplateFields | null) => void;
@@ -324,15 +442,6 @@ function TemplateSection({
   doc?: Document | null;
   /** 集合探针回执（画家族框用），由调用方按同一份 doc 现算。 */
   onProbe?: (r: { fields: TemplateFields; probe: TemplateProbe }) => void;
-  /**
-   * 「候选列表里选中的是模板那一行」。
-   *
-   * ★ 模板和普通候选**互斥**（用户指出的问题：不选的话会同时保留两套定位）。
-   *   这一节仍然是编辑模板的地方（表达式/正则只在这里填），但**只有它被选中时
-   *   才会随保存提交**。没选中时顶部给一个「用这条」按钮，一键切过去。
-   */
-  active?: boolean;
-  onActivate?: () => void;
 }) {
   const [probing, setProbing] = useState(false);
   const [localProbe, setLocalProbe] = useState<TemplateProbe | null>(null);
@@ -414,61 +523,43 @@ function TemplateSection({
     }, 0);
   };
 
-  /** 正则 / 表达式只要有一个不成立，就禁用验证——别让人对着坏输入点按钮。 */
-  const canProbe = !!composed?.ok && !!value.variable.pattern.trim() && !probing;
+  /**
+   * 正则 / 表达式只要有一个不成立，就禁用验证。
+   *
+   * ★ 不再要求「正则非空」：正则留空是**合法状态**（不额外过滤、整族都算
+   *   命中）。上一版这里要求非空，而新建模板的正则默认是空的 ——
+   *   于是按钮永远灰着，用户的原话是「我点击不了验证」。
+   *   现在只要表达式成立就能验。
+   */
+  const canProbe = !!composed?.ok && !probing;
 
   return (
-    <div className="mb-2 rounded border border-primary/30 bg-primary/5 px-1.5 py-1.5">
+    <div data-tv-template-editor="1">
       <div className="mb-1.5 flex items-center gap-1">
-        <span className="text-2xs font-medium text-primary">模板 / 变量</span>
+        <span className="text-2xs font-medium text-primary">变量</span>
         <span data-tv-template-badge="1" className="rounded bg-primary/15 px-1 text-[10px] text-primary">模板</span>
-        {active === false ? (
-          <span
-            data-tv-template-inactive="1"
-            className="rounded bg-accent px-1 text-[10px] text-muted-foreground"
-            title="现在选中的是别的候选。只有选中模板那一行，保存时才会带上模板"
-          >
-            未选用
-          </span>
-        ) : null}
         <span className="flex-1" />
-        {readOnly || active !== false ? null : (
-          <button
-            type="button"
-            data-tv-template-activate="1"
-            onClick={onActivate}
-            className="rounded bg-primary/15 px-1 py-0.5 text-[10px] text-primary hover:bg-primary/25"
-            title="改用这一条（同时取消单元素候选的选择）"
-          >
-            用这条
-          </button>
-        )}
         {readOnly ? null : (
           <button
             type="button"
             data-tv-template-clear="1"
             onClick={() => onChange(null)}
             className="rounded px-1 py-0.5 text-[10px] text-faint-foreground hover:bg-accent hover:text-danger"
-            title="去掉模板，这条退回只代表一个元素"
+            title="去掉变量，这条退回只代表一个元素"
           >
             移除
           </button>
         )}
       </div>
 
-      {/* ① 元素定位表达式 */}
-      <label className="block text-2xs text-faint-foreground">
-        元素定位表达式
-        <textarea
-          value={value.expression}
-          onChange={(e) => patch({ expression: e.target.value })}
-          readOnly={readOnly}
-          rows={2}
-          placeholder={`//div[normalize-space()="${VAR_TOKEN}"]`}
-          data-tv-template-expression="1"
-          className="mono mt-0.5 w-full resize-y rounded border border-input bg-transparent px-1.5 py-1 text-[10px] leading-relaxed text-foreground placeholder:text-faint-foreground/60 focus-visible:border-primary read-only:opacity-70"
-        />
-      </label>
+      {/*
+        ★ 这里**不再有**「元素定位表达式」输入框。
+
+          它就在上面这张候选卡片里（同一行就在头顶），再放一个 textarea 等于
+          同一串表达式在界面上出现两遍，人得先判断"这两个说的是不是同一件事"。
+          用户的原话是「这俩是不是可以合在一起？」—— 它们本来就是同一件事。
+          表达式改成在卡片标题里直接点「改」进入编辑（见 `LocatorCandidates`）。
+      */}
 
       {/* ② 变量名称 + 正则（同一行，左侧语义 / 右侧匹配规则） */}
       <div className="mt-1.5 grid grid-cols-[minmax(0,1fr)_minmax(0,1.35fr)] gap-1 text-2xs text-faint-foreground">
@@ -792,8 +883,33 @@ export function LocatorDetailPanel({
    *   用表达式当标识时，改一次表达式就会让选中值失配 → 模板被静默判成
    *   「未选用」，保存时凭空丢失（实测踩到，UI 端到端报 `tplActive: '0'`）。
    */
-  const tplRowLocator = TEMPLATE_CANDIDATE_KEY;
   const tplActive = !!template && picked === TEMPLATE_CANDIDATE_KEY;
+
+  /**
+   * 表达式的**编辑草稿**：`null` = 只读展示（默认），非 null = 正在改。
+   *
+   * ★ 为什么要一个独立草稿：表达式是这条定位的身份，边打字边生效会让
+   *   `cands[0]` 在每次按键时重算、卡片行数跳动（很容易误点到别的候选）。
+   *   所以点「改表达式」才进入编辑，失焦/回车时提交。
+   */
+  const [exprDraft, setExprDraft] = useState<string | null>(null);
+  // 换选中项 / 模板被移除时清掉编辑态，避免把上一条的草稿留在新对象上
+  useEffect(() => {
+    setExprDraft(null);
+  }, [locator?.id, staged?.selector]);
+
+  /** 卡片里那个表达式的编辑区（两处调用点共用，避免各写一份）。 */
+  const tplExprProps = {
+    templateExprDraft: exprDraft,
+    onTemplateExprChange: setExprDraft,
+    onTemplateExprCommit: () => {
+      if (exprDraft !== null && template) {
+        setTemplate({ ...template, expression: exprDraft });
+      }
+      setExprDraft(null);
+    },
+    onTemplateExprEdit: () => setExprDraft(template ? template.expression : ""),
+  };
 
   // 换选中项时重置草稿；同一项被外部更新（比如重新采集）也跟着刷新
   useEffect(() => {
@@ -942,18 +1058,36 @@ export function LocatorDetailPanel({
             onPickCandidate={onPickCandidate}
             identitySelector={staged.selector}
             emptyNote="这条没有候选：采集那一刻没算出可用的标准 CSS（只能靠下面的身份 selector 描框）"
+            {...tplExprProps}
+            // ★ 模板编辑**就地展开在这张卡片里**，不再是下面独立的一块。
+            renderTemplateEditor={() =>
+              template ? (
+                <TemplateSection
+                  value={template}
+                  onChange={setTemplate}
+                  readOnly={readOnly}
+                  archiveKey={archiveKey}
+                  doc={templateDoc}
+                  onProbe={onTemplateProbe}
+                />
+              ) : null
+            }
           />
 
-          <TemplateSection
-            value={template}
-            onChange={setTemplate}
-            readOnly={readOnly}
-            archiveKey={archiveKey}
-            doc={templateDoc}
-            onProbe={onTemplateProbe}
-            active={tplActive}
-            onActivate={() => onPickCandidate?.(tplRowLocator)}
-          />
+          {/*
+            「+ 加变量」入口在模板**不存在**时才有意义；它留在候选列表下面，
+            因为加完变量后那张卡片会出现在列表里（不是在这里原地变）。
+          */}
+          {template ? null : (
+            <TemplateSection
+              value={null}
+              onChange={setTemplate}
+              readOnly={readOnly}
+              archiveKey={archiveKey}
+              doc={templateDoc}
+              onProbe={onTemplateProbe}
+            />
+          )}
 
           <div className="flex items-center gap-1">
             <button
@@ -1089,6 +1223,19 @@ export function LocatorDetailPanel({
           onPickCandidate={onPickCandidate}
           identitySelector={locator.selector}
           emptyNote="这条是旧数据：只存了身份 selector。这份快照里没算出可用的标准 CSS（元素可能已经不在了）"
+          {...tplExprProps}
+          renderTemplateEditor={() =>
+            template ? (
+              <TemplateSection
+                value={template}
+                onChange={setTemplate}
+                readOnly={readOnly}
+                archiveKey={archiveKey}
+                doc={templateDoc}
+                onProbe={onTemplateProbe}
+              />
+            ) : null
+          }
         />
 
         {/* 存量升级：不改多选交互，一个按钮从本块同形状行生成预填建议 */}
@@ -1109,16 +1256,16 @@ export function LocatorDetailPanel({
           </div>
         ) : null}
 
-        <TemplateSection
-          value={template}
-          onChange={setTemplate}
-          readOnly={readOnly}
-          archiveKey={archiveKey}
-          doc={templateDoc}
-          onProbe={onTemplateProbe}
-          active={tplActive}
-          onActivate={() => onPickCandidate?.(tplRowLocator)}
-        />
+        {template ? null : (
+          <TemplateSection
+            value={null}
+            onChange={setTemplate}
+            readOnly={readOnly}
+            archiveKey={archiveKey}
+            doc={templateDoc}
+            onProbe={onTemplateProbe}
+          />
+        )}
 
         <div className="mb-2 grid grid-cols-2 gap-1 text-2xs text-faint-foreground">
           <div className="min-w-0">
