@@ -142,6 +142,26 @@ export function tokenOf(expression: string, fallback = "name"): string {
 }
 
 /**
+ * 表达式里出现的**所有**变量名（去重、按出现顺序）。
+ *
+ * ★ 为什么需要它：`tokenOf` 只回答"第一个是谁"。而用户实测在表达式里
+ *   又加了一个 `{{name2}}`（`... and text()="{{name2}}"`），
+ *   上一版的报错是「{{name}} 必须位于末尾方括号组内」—— 那句话把人指向
+ *   **位置**问题，而真实错误是**多了一个变量**。一个指向错方向的报错，
+ *   比没有报错更费时间。
+ */
+export function tokensIn(expression: string): string[] {
+  const out: string[] = [];
+  const re = /\{\{\s*([A-Za-z_][\w-]*)\s*\}\}/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(expression)) !== null) {
+    const t = m[1]!;
+    if (!out.includes(t)) out.push(t);
+  }
+  return out;
+}
+
+/**
  * 「变量名称」的**实际展示值**。
  *
  * ★ 默认就是 `{{}}` 里那个变量名（用户的原话：「既然是使用 `{{}}` 拼凑的，
@@ -262,15 +282,80 @@ function delimiterQuote(expression: string, token: string): string | null {
 // ---------------------------------------------------------------------------
 
 /**
+ * 按**顶层** `and` 切分（括号、引号里的 `and` 不算）。
+ *
+ * ★ 为什么不能 `s.split(/\s+and\s+/)`：
+ *   括号与引号里也可能出现 ` and `，例如
+ *   `contains(@class,"a and b")` 或 `concat(" and ", @x)`。
+ *   按字面切会把函数调用切成两半，得到一个语法坏掉的表达式 ——
+ *   而坏掉的失败形态是"求值报错/恒为空"，看不出是切错了。
+ *
+ * ★ 只切 `and`、不切 `or`：`and` 的每一项都是**收窄条件**，拆开/取子集
+ *   仍然是一个有意义的集合；`or` 的每一项是**并列分支**，取子集等于改写
+ *   人的查询意图，不能悄悄做。
+ */
+function splitTopLevelAnd(content: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let quote = "";
+  let start = 0;
+  for (let i = 0; i < content.length; i += 1) {
+    const ch = content[i]!;
+    if (quote) {
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(" || ch === "[") {
+      depth += 1;
+      continue;
+    }
+    if (ch === ")" || ch === "]") {
+      depth = Math.max(0, depth - 1);
+      continue;
+    }
+    if (depth !== 0) continue;
+    const m = /^\s+and\s+/i.exec(content.slice(i));
+    if (m) {
+      parts.push(content.slice(start, i).trim());
+      i += m[0].length - 1;
+      start = i + 1;
+    }
+  }
+  const tail = content.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts.filter(Boolean);
+}
+
+/**
+ * 从含占位符的 `and` 链里取出**最后一个带占位符的比较项**的左侧。
+ *
+ * ★ 为什么需要它：`and` 连接的谓词是一个**布尔表达式**，
+ *   拿整段去求值只会得到 `"true"`/`"false"` —— 正则就在跟 "true" 比。
+ *   真正能拿去匹配的是**那个比较项**的左侧。
+ */
+function lastComparisonOperand(left: string): string {
+  const parts = splitTopLevelAnd(left);
+  return parts.length ? parts[parts.length - 1]!.trim() : left.trim();
+}
+
+/**
  * 从末尾方括号组的内容里推出**取值表达式**。推不出来返回空串。
  *
- * 规则只有三条，都是"表达式本来就这么写"的直接读法：
+ * 规则都是"表达式本来就这么写"的直接读法：
  *
- * | 表达式谓词                              | 取值表达式        |
- * | --------------------------------------- | ----------------- |
+ * | 表达式谓词                              | 取值表达式          |
+ * | --------------------------------------- | ------------------- |
  * | `normalize-space()="{{name}}"`          | `normalize-space()` |
- * | `contains(@title,"{{name}}")`           | `@title`          |
- * | `[title="{{name}}"]`（CSS）             | `title`           |
+ * | `contains(@title,"{{name}}")`           | `@title`            |
+ * | `[title="{{name}}"]`（CSS）             | `title`             |
+ * | `[@class="x" and normalize-space(text())=…]` | `normalize-space(text())` |
+ *
+ * ★ 最后一行是实测补上的（用户截图）：`and` 连接的谓词里，**整段是布尔表达式**，
+ *   只能用最后那个比较项的左侧去取值。
  *
  * ★ 嵌套在子孙谓词里的（`[.//span[contains(.,"{{name}}")]]`）**故意不支持**：
  *   那个值属于 span、不属于命中节点，用当前节点的 `.` 去求值会得到**另一个
@@ -287,6 +372,34 @@ function deriveValueExpr(groupContent: string, token: string, syntax: TemplateSy
   if (last !== '"' && last !== "'") return "";
   left = left.slice(0, -1).trim();
   if (!left) return "";
+  /*
+    ★★ 关键：只保留**最后一个比较项**，把前面的 `and` / `or` 连接项全部丢掉。
+
+      实测（真实归档，用户截图那条表达式）：
+        `//div[@class="file-name" and normalize-space(text())="{{name}}"]`
+
+      `left` = `@class="file-name" and normalize-space(text())`。
+      上一版把**整段**当成取值表达式，于是在真实 XPath 引擎里求值得到
+
+        `@class="file-name" and normalize-space(text())` → **"true"**
+
+      因为 `and` 连接的是一个**布尔表达式**，`STRING_TYPE` 求值只能给
+      "true"/"false"。于是正则永远在跟 "true" 比 —— 界面上那一列取值
+      全是 `true`，看着就不对（用户的原话：「这个取值为啥是这样的？
+      我看着无法正常匹配呀」）。
+
+      正确做法是把连接项切开，只取**真正包含占位符的那一项**的左侧：
+        `normalize-space(text())` → 求值 → `V11` / `V9` / …
+
+      ★ 这一条也顺带修正了另一种写法（`[A][B="{{name}}"]` 两组分离）：
+        那种情况下 groupContent 本来就不含 `and`，行为不变。
+      ★ 切分必须**括号/引号感知**：`concat(" ", …)`、`contains(@class,"a and b")`
+        里也可能出现 ` and `，按字面切会把它切断。
+  */
+  if (syntax === "xpath") {
+    left = lastComparisonOperand(left);
+    if (!left) return "";
+  }
 
   if (syntax === "css") {
     // `title=` / `title*=` / `title^=` / `title$=` / `title~=` / `title|=`
@@ -348,6 +461,36 @@ export function composeTemplate(
       时兜底，好让错误消息能说清"你缺了占位符"而不是拿错 token 去找。
   */
   const resolved = tokenOf(expression, variable.name);
+
+  /*
+    ★★ 多变量必须**当场、明确**拒绝，而不是让它掉进下面的位置检查。
+
+      实测（用户截图）：表达式写成
+        `//div[normalize-space()="{{name}}"] and text()="{{name2}}"`
+      上一版报的是「{{name}} 必须位于表达式末尾的最后一个方括号组内」——
+      那句话把人的注意力引向**位置**（他会去挪方括号），而真正的错误是
+      **多了一个变量**：一个模板只支持一个变量，第二个 `{{name2}}` 永远
+      不会有输入框，也永远不会被绑定。
+
+      更糟的是这条错误在另一条路上是"看起来成功"：`tokensIn` 只取第一个，
+      于是 `{{name2}}` 被当成普通文本留在 base 里，探针按 `{{name}}` 取值、
+      按一个拼着 `{{name2}}` 字面量的表达式去命中 —— 结果是"命中 0 个"
+      或者更坏："命中若干、但谓词里那个 `{{name2}}` 是字面量"。
+      两种都让人以为是自己写错了。
+
+      所以先判变量个数，再判位置。报错必须说出**是哪几个**变量。
+  */
+  const tokens = tokensIn(expression);
+  if (tokens.length > 1) {
+    return {
+      ok: false,
+      error:
+        `表达式里有 ${tokens.length} 个变量（${tokens.map((t) => `{{${t}}}`).join("、")}），` +
+        `但一个模板只支持一个变量 —— 第二个变量既没有输入框也不会被绑定。` +
+        `请把多出来那个改成固定值，或拆成两条定位。`,
+    };
+  }
+
   const token = `{{${resolved}}}`;
   const count = expression.split(token).length - 1;
   /*
@@ -380,14 +523,42 @@ export function composeTemplate(
   //   不剥的话，持久化的 base 会变成 `xpath=//a`，而 `parsedFor` 又要再剥一次 ——
   //   两处都能剥，就一定会有一处漏剥（漏了就是"求值恒为空"）。
   const rawBase = expression.slice(0, group.start).trim();
-  const base = rawBase.replace(/^xpath=/i, "").trim();
-  if (!base) {
+  const prefix = rawBase.replace(/^xpath=/i, "").trim();
+  if (!prefix) {
     return { ok: false, error: "去掉末尾的变量谓词后，集合选择器（base）为空" };
   }
-  if (base.includes("{{") || base.includes("}}")) {
+  if (prefix.includes("{{") || prefix.includes("}}")) {
     return { ok: false, error: "集合选择器（base）里不能含 {{...}} 占位符" };
   }
   const groupContent = expression.slice(group.start + 1, group.end - 1);
+
+  /*
+    ★★ `[@class="x" and normalize-space(text())="{{name}}"]` 这种写法：
+       整组都丢掉的话，base 会退化成 `//div` —— 集合从「11 个文件名」
+       变成「333 个 div」，探针的取值里就混进了「返回」「更新时间」「-」，
+       用户看到的那一列取值会像坏了（实测就是这样）。
+
+       所以：把**不含变量**的那几个 `and` 条件**留在 base 里**，只丢含变量的那个。
+
+       ★ 只处理 `and`，不处理 `or`：`and` 的每一项都是收窄条件，去掉一项
+         集合只会变大、语义仍然成立（`//div[@class="file-name"]` 就是正确的
+         集合）；`or` 的每一项是并列分支，去掉一项等于换个查询条件 ——
+         那不是"派生"，是**改写人的表达式**，不能悄悄做。
+  */
+  const conjuncts = splitTopLevelAnd(groupContent);
+  let base = prefix;
+  if (conjuncts.length > 1) {
+    const keep = conjuncts.filter((c) => !c.includes(token));
+    // 只有一个变量谓词（已由上游保证），所以 keep 就是"其余全部条件"
+    if (keep.length > 0) {
+      const joiner = syntax === "xpath" ? " and " : "";
+      // CSS 不支持组内 and：那种情况保持原样（base 只用前缀）
+      if (syntax === "xpath") {
+        base = `${prefix}[${keep.join(joiner)}]`;
+      }
+    }
+  }
+
   const valueExpr = deriveValueExpr(groupContent, token, syntax);
 
   return { ok: true, base, syntax, valueExpr, token: resolved };
@@ -749,6 +920,71 @@ export function diagnoseBase(base: string, values: string[]): {
       `里面会包含整页容器。给 base 加 class / 属性锚点再验。`;
   }
   return { tooWide, hugeValues: huge.length, hint };
+}
+
+/**
+ * 正则**一个都没选中**时的诊断 —— 用户第 5 点就是这一种。
+ *
+ * 实测（真实归档 `4c9bc87e153fee76`，base 是用户给的那条 class 锚点）：
+ *
+ * | base                                                    | 集合里 11 个取值                          | `>([^<]*)` 命中 |
+ * | ------------------------------------------------------- | ----------------------------------------- | --------------: |
+ * | `//div[contains(concat(…," file-name "))]`（用户给的）    | 文件名 / V11 / V9 / …（**纯文本，无标签**） |         **0**   |
+ * | `//div`（用户截图里原来那条）                             | 含 62 万字符的整页容器拼接文本              |         **8**   |
+ *
+ * 两行合起来才是真相：`>([^<]*)` 这个正则**只在"整棵子树拼出来的 HTML"上
+ * 才有意义**（它匹配的是标签之间的内容），而我们取的取值是 `normalize-space()`
+ * —— 一个**纯文本**，里面永远不会有 `<` 或 `>`。所以：
+ *
+ * · 换成正确的 base 之后，它命中 0 个 —— 不是 base 没匹配到元素，
+ *   而是**正则和取值口径不匹配**；
+ * · 之前那 8 个能"命中"，恰恰是因为 base 错得离谱（取到了容器拼接文本）。
+ *
+ * 一个笼统的「没选中任何实例」会让人以为是元素找不到，然后去改 base ——
+ * 改对了反而更糟（0 个），于是彻底迷惑。必须把这一层说穿。
+ */
+export function diagnosePattern(pattern: string, values: string[]): {
+  matched: number;
+  hasAngle: boolean;
+  hint: string;
+} {
+  if (!pattern.trim() || values.length === 0) {
+    return { matched: 0, hasAngle: false, hint: "" };
+  }
+  let re: RegExp | null = null;
+  try {
+    re = new RegExp(pattern);
+  } catch {
+    return { matched: 0, hasAngle: false, hint: "" };
+  }
+  const matched = values.filter((v) => re!.test(v)).length;
+  if (matched > 0) return { matched, hasAngle: false, hint: "" };
+
+  /*
+    ★ 只在正则里**明显含标签相关字符**时才说这段话。
+
+      不这么做的话，任何一条没命中的正则都会被归因到"你在匹配 HTML"，
+      包括那些只是数字写错了的（`^X\d+$`）—— 那是另一种瞎猜。
+      `>` / `<` / `[^<]` / `\/` 这几个token 足够把"匹配 HTML 片段"这一类
+      意图识别出来，且不会误伤普通值正则。
+  */
+  const htmlish = /[<>]|\[\^<\]|<\//.test(pattern);
+  const hasAngle = values.some((v) => v.includes("<") || v.includes(">"));
+  let hint = "";
+  if (htmlish) {
+    hint =
+      `正则 /${pattern}/ 在这 ${values.length} 个取值里一个也没匹配到。` +
+      `它看起来是想匹配「标签之间的内容」（含 < 或 >），但变量取值是**纯文本**` +
+      `（如 normalize-space() 的结果），里面永远没有标签字符 —— ` +
+      `所以要匹配的是文本本身，例如 ` +
+      `^V\\d+$ 或 ^V\\d+ 这类形态，而不是 >([^<]*)。`;
+  } else {
+    hint =
+      `正则 /${pattern}/ 在这 ${values.length} 个取值里一个也没匹配到。` +
+      `集合本身是命中了的（能取到 ${values.length} 个值），问题出在正则上。` +
+      `可以点「按本页取值生成」看这批值真实的形态再改。`;
+  }
+  return { matched, hasAngle, hint };
 }
 
 

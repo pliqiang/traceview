@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { Check, Eye, EyeOff, Loader2, Trash2, X } from "lucide-react";
+import { Check, Eye, EyeOff, Loader2, Pencil, Trash2, X } from "lucide-react";
 
 import type {
   PageElement,
@@ -17,6 +17,7 @@ import { REGION_COLOR, REGION_LABEL } from "@/lib/regions";
 import {
   composeTemplate,
   diagnoseBase,
+  diagnosePattern,
   isLiteralOnly,
   probeTemplate,
   suggestPatternFor,
@@ -89,6 +90,7 @@ function LocatorCandidates({
   onTemplateExprEdit,
   templateEditorOpen = true,
   onToggleTemplateEditor,
+  onClearTemplate,
 }: {
   cands: LocatorCandidate[];
   picked: string;
@@ -105,6 +107,15 @@ function LocatorCandidates({
    */
   templateEditorOpen?: boolean;
   onToggleTemplateEditor?: () => void;
+  /**
+   * 删掉这条模板（卡片的右上角）。
+   *
+   * ★ 为什么把它从变量区里搬上来：用户原话是「修改表达式按钮和移除按钮不明显,
+   *   有时候找不到」。原来「移除」在变量区标题行右侧，字小、色淡、还在卡片
+   *   下半部分；而卡片右上角最显眼的位置摆着一个只做提示、不能点的「整族」。
+   *   现在右上角就是删除，一次点击回到"只代表一个元素"。
+   */
+  onClearTemplate?: () => void;
   /**
    * 模板**选中后**就地展开的编辑器。
    *
@@ -138,7 +149,21 @@ function LocatorCandidates({
    *   看上去和选中态几乎一样，人分不清"我现在用的是哪一条"。
    *   现在没选中的模板行是中性边框，只有「整族」小徽章保留一点点颜色提示。
    */
-  const rowBody = (c: LocatorCandidate, on: boolean, isTpl: boolean, pr: ProbeResult | null) => (
+  const rowBody = (
+    c: LocatorCandidate,
+    on: boolean,
+    isTpl: boolean,
+    pr: ProbeResult | null,
+    /**
+     * 要不要在这里画表达式那一行。
+     *
+     * ★ 模板行传 `false`：它的表达式由卡片自己渲染，因为**编辑态的 textarea
+     *   必须在同一个位置**替换掉展示文本。两边都画的话，一进入编辑
+     *   同一串表达式就同时以"只读文本 + 输入框"出现两遍 ——
+     *   用户的原话是「这样就不需要显示两遍了？」。
+     */
+    showExpression = true,
+  ) => (
     <>
       <span className="flex items-center gap-1">
         {/*
@@ -169,17 +194,14 @@ function LocatorCandidates({
           会让人以为"绿勾 = 模板可用"。
         */}
         {isTpl ? (
-          <span
-            data-tv-candidate-template-badge="1"
-            className={
-              "shrink-0 rounded px-1 text-[10px] font-medium " +
-              // 没选中时也用中性色，别抢"当前选中"的视觉权重
-              (on ? "bg-primary/20 text-primary" : "bg-accent text-muted-foreground")
-            }
-            title="集合定位：一条表达式覆盖整族，按变量绑定后逐实例验"
-          >
-            整族
-          </span>
+          /*
+            ★ 这里原来是一个「整族」小徽章，用户要求**去掉**：
+              它跟"是不是选中"没有关系，却占着右上角最显眼的位置，
+              而真正找不到的按钮（改表达式 / 移除）反而缩在下面。
+              现在这个位置留给「删除」，身份提示交给标题行的 `why`
+              （`模板 · 覆盖整族（…）`）和选中边框。
+          */
+          null
         ) : pr ? (
           <span
             data-tv-probe={pr.state}
@@ -193,10 +215,12 @@ function LocatorCandidates({
         ) : null}
         {on ? <Check className="h-2.5 w-2.5 shrink-0 text-primary" /> : null}
       </span>
-      <span className="mono mt-0.5 block break-all text-[10px] leading-relaxed text-foreground/90 select-all">
-        {/* ★ 模板行显示的是**表达式**，不是它的稳定标识（标识是内部用的）。 */}
-        {isTpl ? (c as { display?: string }).display ?? c.locator : c.locator}
-      </span>
+      {showExpression ? (
+        <span className="mono mt-0.5 block break-all text-[10px] leading-relaxed text-foreground/90 select-all">
+          {/* ★ 模板行显示的是**表达式**，不是它的稳定标识（标识是内部用的）。 */}
+          {isTpl ? ((c as { display?: string }).display ?? c.locator) : c.locator}
+        </span>
+      ) : null}
     </>
   );
 
@@ -231,6 +255,8 @@ function LocatorCandidates({
                 所以模板行是 div，标题区才是 button。
             */
             if (isTpl) {
+              const editing =
+                templateExprDraft !== null && templateExprDraft !== undefined;
               return (
                 <div
                   key={c.locator}
@@ -242,20 +268,103 @@ function LocatorCandidates({
                     (on ? "border-primary/60 bg-primary/10" : "border-border bg-background/40")
                   }
                 >
-                  <button
-                    type="button"
-                    onClick={() => onPickCandidate?.(c.locator)}
-                    title={on ? "当前使用的就是这一条" : "改用这一条（集合定位）"}
-                    className="block w-full px-1.5 py-1 text-left hover:bg-primary/5"
-                  >
-                    {rowBody(c, on, true, null)}
-                  </button>
                   {/*
-                    ★ 收起 / 展开是**独立开关**，不随选中变化（用户第 1 点）。
-                      单独放一行，避免和"选中这张卡"抢点击区域。
+                    ★ 卡片顶部：标题行 + 右上角操作。
+                      · 右上角 = 「删除」（用户要求：**替掉**那个「整族」徽章）。
+                        原来删除按钮在变量区标题行里，和「改表达式」一起
+                        又小又深，用户的原话是「不明显，有时候找不到」。
+                      · 「整族」身份提示去掉后，靠 `why` 文本
+                        （`模板 · 覆盖整族（…）`）和选中边框区分。
+                  */}
+                  <div className="flex items-start gap-1">
+                    <button
+                      type="button"
+                      onClick={() => onPickCandidate?.(c.locator)}
+                      title={on ? "当前使用的就是这一条" : "改用这一条（集合定位）"}
+                      className="min-w-0 flex-1 px-1.5 py-1 text-left hover:bg-primary/5"
+                    >
+                      {rowBody(c, on, true, null, false)}
+                    </button>
+                    {onClearTemplate ? (
+                      <button
+                        type="button"
+                        data-tv-template-clear="1"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onClearTemplate?.();
+                        }}
+                        title="删除这条模板（退回只代表一个元素）"
+                        className="mt-1 mr-1 shrink-0 rounded border border-border px-1 py-0.5 text-[10px] text-muted-foreground hover:border-danger/60 hover:bg-danger/10 hover:text-danger"
+                      >
+                        删除
+                      </button>
+                    ) : null}
+                  </div>
+
+                  {/*
+                    ★★ 表达式区：**展示态与编辑态在同一个位置**（用户第 3 点）。
+
+                      上一版是：上面只读显示表达式，下面再放一个「改表达式」
+                      按钮；点下去才在**下面另起**一个 textarea。于是同一串
+                      表达式在屏幕上同时以两种形态出现两遍，人还得自己比对
+                      "我改的是不是上面那条"。用户的原话：
+                      「点击修改表达式是不是应该将 收起变量上方的文本区域
+                        修改为 输入框样式？？这样就不需要显示两遍了？」
+
+                      现在：不在编辑 → 这里就是那行表达式（可点，进入编辑）；
+                      在编辑 → 这里就是 textarea。同一个位置，只有一份。
+                  */}
+                  <div className="flex items-start gap-1 px-1.5 pb-1" data-tv-template-expression="1">
+                    {editing ? (
+                      <textarea
+                        autoFocus
+                        value={templateExprDraft}
+                        onChange={(e) => onTemplateExprChange?.(e.target.value)}
+                        onBlur={() => onTemplateExprCommit?.()}
+                        rows={2}
+                        data-tv-template-expression-input="1"
+                        className="mono w-full resize-y rounded border border-input bg-background/60 px-1.5 py-1 text-[10px] leading-relaxed text-foreground focus-visible:border-primary"
+                      />
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          data-tv-template-expression-edit="1"
+                          onClick={() => onTemplateExprEdit?.()}
+                          title="点一下改这条表达式"
+                          className="mono min-w-0 flex-1 break-all rounded border border-transparent px-0.5 py-0.5 text-left text-[10px] leading-relaxed text-foreground/90 select-all hover:border-border hover:bg-accent/60"
+                        >
+                          {(c as { display?: string }).display ?? c.locator}
+                        </button>
+                        {/*
+                          ★ 光靠"表达式本身可点"是不够的 —— 它长得像一行只读文本，
+                            用户的原话正是「修改表达式按钮不明显，有时候找不到」。
+                            所以在行尾常驻一个小铅笔：它**也是**进入编辑的入口，
+                            但作用是让"这里能改"这件事看得见。
+                        */}
+                        <button
+                          type="button"
+                          data-tv-template-expression-pencil="1"
+                          onClick={() => onTemplateExprEdit?.()}
+                          title="改这条表达式"
+                          aria-label="改表达式"
+                          className="mt-0.5 shrink-0 rounded border border-border px-1 py-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                        >
+                          <Pencil className="h-2.5 w-2.5" />
+                        </button>
+                      </>
+                    )}
+                  </div>
+
+                  {/*
+                    ★ 用户第 1 点：这里要有一条**横线**。
+
+                      「收起变量」按钮原来光秃秃地贴在卡片边缘，看着像一段
+                      普通文字而不是按钮。加一条上边框把它和上面的表达式区
+                      分开，它才看得出是一个可点条目。
                   */}
                   {onToggleTemplateEditor ? (
-                    <div className="px-1.5">
+                    <div className="border-t border-border/60 px-1.5">
                       <button
                         type="button"
                         data-tv-template-collapse="1"
@@ -264,19 +373,13 @@ function LocatorCandidates({
                           e.stopPropagation();
                           onToggleTemplateEditor();
                         }}
-                        className="text-[10px] text-faint-foreground hover:text-foreground"
+                        className="flex w-full items-center gap-1 py-1 text-[10px] text-faint-foreground hover:text-foreground"
                         title={templateEditorOpen ? "收起变量区（不影响这条定位）" : "展开变量区"}
                       >
                         {templateEditorOpen ? "收起变量 ▴" : "展开变量 ▾"}
                       </button>
                     </div>
                   ) : null}
-                  {/*
-                    ★ 表达式的编辑入口就在**这行字下面**，不再另起一个 textarea。
-
-                      用户的原话是「这俩是不是可以合在一起？」—— 那张卡片上的
-                      表达式和下面编辑区里的表达式是同一条。
-                  */}
                   {/*
                     ★★ 展开与否 = **独立状态**，不跟"是否选中"绑定。
 
@@ -288,37 +391,10 @@ function LocatorCandidates({
                       现在默认展开、切走也不收；只有点「收起/展开」才变。
                       候选被选中只影响**高亮与保存提交**，不影响这块的可见性。
                   */}
-                  {templateEditorOpen ? (
-                    <>
-                      <div className="px-1.5 pb-1.5">
-                        {templateExprDraft !== null && templateExprDraft !== undefined ? (
-                          <textarea
-                            autoFocus
-                            value={templateExprDraft}
-                            onChange={(e) => onTemplateExprChange?.(e.target.value)}
-                            onBlur={() => onTemplateExprCommit?.()}
-                            rows={2}
-                            data-tv-template-expression="1"
-                            className="mono w-full resize-y rounded border border-input bg-background/60 px-1.5 py-1 text-[10px] leading-relaxed text-foreground focus-visible:border-primary"
-                          />
-                        ) : (
-                          <button
-                            type="button"
-                            data-tv-template-expression-edit="1"
-                            onClick={() => onTemplateExprEdit?.()}
-                            className="rounded border border-border px-1 py-0.5 text-[10px] text-muted-foreground hover:bg-accent"
-                            title="改这条表达式"
-                          >
-                            改表达式
-                          </button>
-                        )}
-                      </div>
-                      {renderTemplateEditor ? (
-                        <div className="border-t border-border/60 px-1.5 pt-1.5 pb-1.5">
-                          {renderTemplateEditor()}
-                        </div>
-                      ) : null}
-                    </>
+                  {templateEditorOpen && renderTemplateEditor ? (
+                    <div className="border-t border-border/60 px-1.5 pt-1.5 pb-1.5">
+                      {renderTemplateEditor()}
+                    </div>
                   ) : null}
                 </div>
               );
@@ -593,6 +669,20 @@ function TemplateSection({
   }, [localProbe, composed?.ok, composed?.ok ? composed.base : ""]);
 
   /**
+   * 「一个都没选中」到底是**集合**的问题还是**正则**的问题。
+   *
+   * ★ 用户第 5 点就是这个：换成正确的 class 锚点之后报「没选中任何实例」，
+   *   看上去像"表达式没有匹配到元素"。实测两件事分别是：
+   *   · 集合是好的 —— 取到了 11 个纯文本取值（文件名 / V11 / V9 …）；
+   *   · 正则 `>([^<]*)` 想匹配"标签之间的内容"，而取值是纯文本，永远没有 `<`/`>`。
+   *   笼统地说「没选中任何实例」会把人指向 base，改对了反而更糊涂。
+   */
+  const patternDiag = useMemo(() => {
+    if (!localProbe) return null;
+    return diagnosePattern(value?.variable.pattern ?? "", localProbe.values);
+  }, [localProbe, value?.variable.pattern]);
+
+  /**
    * 「按本页取值生成」：从这一族在**当前快照**上的真实取值推一条正则。
    *
    * ★ 为什么不自动填：用户明确禁止 `.+`。自动填一条"看起来能筛"的正则比
@@ -647,18 +737,6 @@ function TemplateSection({
       <div className="mb-1.5 flex items-center gap-1">
         <span className="text-2xs font-medium text-primary">变量</span>
         <span data-tv-template-badge="1" className="rounded bg-primary/15 px-1 text-[10px] text-primary">模板</span>
-        <span className="flex-1" />
-        {readOnly ? null : (
-          <button
-            type="button"
-            data-tv-template-clear="1"
-            onClick={() => onChange(null)}
-            className="rounded px-1 py-0.5 text-[10px] text-faint-foreground hover:bg-accent hover:text-danger"
-            title="去掉变量，这条退回只代表一个元素"
-          >
-            移除
-          </button>
-        )}
       </div>
 
       {/*
@@ -833,6 +911,25 @@ function TemplateSection({
               className="mt-1 rounded bg-warning/15 px-1 py-0.5 text-[10px] leading-snug text-warning"
             >
               {baseDiag.hint}
+            </div>
+          ) : null}
+          {/*
+            ★★ 用户第 5 点：「按照你给的这条 base 没有匹配到元素」。
+
+              实测结论和那种读法**相反**：base 是好的（这一族 11 个元素都取到了
+              纯文本取值），真正不匹配的是那条正则 —— `>([^<]*)` 匹配的是
+              "标签之间的内容"，而取值是 `normalize-space()` 的**纯文本**，
+              里面永远没有 `<`/`>`。
+
+              只说「没选中任何实例」，人会去改 base；改成正确的反而更糟（还是 0），
+              于是彻底迷惑。所以这里必须把「集合没问题、是正则口径不对」说穿。
+          */}
+          {localProbe.state === "empty" && patternDiag?.hint ? (
+            <div
+              data-tv-template-pattern-miss="1"
+              className="mt-1 rounded bg-warning/15 px-1 py-0.5 text-[10px] leading-snug text-warning"
+            >
+              {patternDiag.hint}
             </div>
           ) : null}
           {/*
@@ -1265,6 +1362,8 @@ export function LocatorDetailPanel({
             identitySelector={staged.selector}
             emptyNote="这条没有候选：采集那一刻没算出可用的标准 CSS（只能靠下面的身份 selector 描框）"
             {...tplExprProps}
+            // ★ 只读（对比视图）不提供删除：那里是看资产，不是改资产。
+            onClearTemplate={readOnly ? undefined : () => setTemplate(null)}
             // ★ 模板编辑**就地展开在这张卡片里**，不再是下面独立的一块。
             renderTemplateEditor={() =>
               template ? (
@@ -1430,6 +1529,7 @@ export function LocatorDetailPanel({
           identitySelector={locator.selector}
           emptyNote="这条是旧数据：只存了身份 selector。这份快照里没算出可用的标准 CSS（元素可能已经不在了）"
           {...tplExprProps}
+          onClearTemplate={readOnly ? undefined : () => setTemplate(null)}
           renderTemplateEditor={() =>
             template ? (
               <TemplateSection

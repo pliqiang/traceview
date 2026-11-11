@@ -109,6 +109,37 @@ def main() -> int:
         )
         ok(threw_css, "非法 CSS 会抛错")
 
+        print("\n== `and` 连接的谓词：取值必须取到真值，不是布尔串 ==")
+        # ★★ 用户实测反馈：`//div[@class="file-name" and normalize-space(text())="{{name}}"]`
+        #   界面那列取值全是 true。根因是 `and` 连接的整段是**布尔表达式**，
+        #   STRING_TYPE 求值只会给 "true"/"false"。
+        #
+        #   这一段的期望值**不手写**：先用引擎求出 at-val / bool-expr 两个值，
+        #   再断言"两者不同、且 bool 是 true"。手写期望已经错过两轮。
+        and_probe = page.evaluate(
+            """() => {
+                const d = document.createElement('div');
+                d.className = 'file-name';
+                d.textContent = 'V11';
+                document.body.appendChild(d);
+                const val = document.evaluate('normalize-space(text())', d, null,
+                    XPathResult.STRING_TYPE, null).stringValue;
+                const bool = document.evaluate(
+                    '@class="file-name" and normalize-space(text())', d, null,
+                    XPathResult.STRING_TYPE, null).stringValue;
+                d.remove();
+                return { val, bool };
+            }"""
+        )
+        ok(and_probe["val"] == "V11",
+           "★ 单项取值求到真值", repr(and_probe["val"]))
+        ok(and_probe["bool"] == "true",
+           "★★ 整段布尔表达式求值就是 \"true\"（这就是那个坑的正身）",
+           repr(and_probe["bool"]))
+        ok(and_probe["val"] != and_probe["bool"],
+           "★★ 两者必须不同 —— 拿错一个就永远匹配不上",
+           f"val={and_probe['val']!r} bool={and_probe['bool']!r}")
+
         print("\n== 可见性口径：隐藏节点计入 total 但不计入 visible ==")
         vis = page.evaluate(
             """() => {

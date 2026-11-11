@@ -19,9 +19,11 @@ import {
   suggestPatternFor,
   isLiteralOnly,
   diagnoseBase,
+  diagnosePattern,
   templateAsCandidate,
   TEMPLATE_CANDIDATE_KEY,
   tokenOf,
+  tokensIn,
   varDesc,
   type TemplateVariable,
 } from "../src/lib/template-locator";
@@ -120,6 +122,72 @@ for (const [expr, want, name] of valueExprCases) {
   ok(r.ok, "compose 成功 · " + name, r.ok ? "" : r.error);
   if (r.ok) eq(r.valueExpr, want, "valueExpr · " + name);
 }
+
+/*
+  ★ 推不出来时必须**如实返回空**，绝不能猜一个属性名。
+
+    为什么这两条比"支持它们"更值钱：`[.//span[contains(.,"{{name}}")]]`
+    里被比较的是 **span 的 `.`**，不是命中节点的 `.`。若用命中节点去求值，
+    会拿到外层文本 —— 正则照样能通过，于是 `×N` 与「谓词实际选中的元素」
+    不是同一批。那是一个只在正则一侧成立的假匹配。
+*/
+console.log("== 4a. `and` 连接的谓词：取值和 base 都必须对 ==");
+/*
+  ★★ 用户第 5 点（第二次）：`//div[@class="file-name" and normalize-space(text())="{{name}}"]`
+    界面上那列取值全是 `true`，看着完全无法匹配。
+
+    真实浏览器实测（`scripts/_probe_and.py`，真实归档 4c9bc87e153fee76）：
+
+      `@class="file-name" and normalize-space(text())`  → **"true"**   ← 上一版拿它比正则
+      `normalize-space(text())`                        → "V11" / "V9" ← 应该用这个
+
+    根因：`and` 连接的整段是**布尔表达式**，STRING_TYPE 求值只能给 true/false。
+    这不是正则生成的问题，是取值推导的问题。
+
+  ★★ 同一组还暴露了第二个问题：整组丢掉之后 base 退化成 `//div`
+    （11 个文件名 → 333 个 div），取值里混进「返回」「更新时间」「-」。
+    所以**不含变量的 and 条件必须留在 base 里**。
+*/
+const AND_EXPR = '//div[@class="file-name" and normalize-space(text())="{{name}}"]';
+const rAnd = composeTemplate(AND_EXPR, v());
+ok(rAnd.ok, "and 单组能成立", rAnd.ok ? "" : rAnd.error);
+if (rAnd.ok) {
+  eq(rAnd.valueExpr, "normalize-space(text())",
+     "★★ 取值只取含变量那一项的左侧（不是整段布尔表达式）");
+  ok(!rAnd.valueExpr.includes(" and "),
+     "★★ 取值里绝不能留着整段 and 链（求值只会得到 \"true\"）", rAnd.valueExpr);
+  eq(rAnd.base, '//div[@class="file-name"]',
+     "★★ 不含变量的 and 条件必须留在 base 里（否则集合退化成 //div）");
+  ok(rAnd.base !== "//div",
+     "★★ base 不许退化成裸 //div（实测会混进 333 个 div 的取值）", rAnd.base);
+}
+/* 等价写法：两组分离 —— 行为必须一致（同一个语义不能有两种结果） */
+const rTwoGroup = composeTemplate(
+  '//div[@class="file-name"][normalize-space(text())="{{name}}"]',
+  v(),
+);
+ok(rTwoGroup.ok, "两组分离能成立");
+if (rAnd.ok && rTwoGroup.ok) {
+  eq(rTwoGroup.valueExpr, rAnd.valueExpr,
+     "★★ 两种等价写法的取值推导必须一致");
+}
+/* 括号/引号里的 ` and ` 不能被当成顶层连接符 */
+const rQuotedAnd = composeTemplate('//div[contains(@class,"a and b")][@title="{{name}}"]', v());
+ok(rQuotedAnd.ok, "引号内含 and 也能成立");
+if (rQuotedAnd.ok) {
+  eq(rQuotedAnd.valueExpr, "@title", "★ 引号里的 and 不参与切分");
+  eq(rQuotedAnd.base, '//div[contains(@class,"a and b")]', "★ base 保留原条件");
+}
+/* 顶层 and + 函数参数里的 and：切分只能切顶层那一个 */
+const rMixedAnd = composeTemplate(
+  '//div[@class="x and y" and normalize-space(text())="{{name}}"]', v(),
+);
+ok(rMixedAnd.ok, "顶层 and + 引号内 and");
+if (rMixedAnd.ok) {
+  eq(rMixedAnd.valueExpr, "normalize-space(text())", "★ 只切顶层，不切引号里的");
+  eq(rMixedAnd.base, '//div[@class="x and y"]', "★ base 保留引号内原样");
+}
+
 
 /*
   ★ 推不出来时必须**如实返回空**，绝不能猜一个属性名。
@@ -272,6 +340,47 @@ for (const vals of [realValues, ["a", "b"], ["x.y", "x*z"], ["a+b", "c(d)"]]) {
   ok(okSyntax, "生成结果可被 RegExp 构造 · " + JSON.stringify(vals).slice(0, 40), p);
 }
 
+console.log("== 11d. 「没选中任何实例」要分清是集合的问题还是正则的问题 ==");
+/*
+  ★★ 用户第 5 点：「按照你给的这条 base 没有匹配到元素」。
+
+    真实归档 `4c9bc87e153fee76` 上实测（`scripts/_probe_bound.py`）：
+
+      base = `//div[contains(concat(" ",normalize-space(@class)," ")," file-name ")]`
+        集合取值 = 文件名 / V11 / V9 / V8 / 信创V8 / V10 / 开放平台 / V12 /
+                   License平台 / 服务平台 / 其他版本   （11 个，全是纯文本）
+        逐个绑回谓词求值 → 每个都恰好命中 1 个  ← **base 完全正确**
+        `>([^<]*)` 在这 11 个值上命中 → **0 个**
+        `^V\d+$`   在这 11 个值上命中 → 5 个（V11 / V9 / V8 / V10 / V12）
+
+    也就是说：`>([^<]*)` 匹配的是"标签之间的内容"，而变量取值是
+    `normalize-space()` 的**纯文本**，里面永远没有 `<` 或 `>`。
+    之前那"命中 8 个"恰恰是因为 base 错成了 `//div`（取到 62 万字符的
+    整页容器拼接文本）。**改对 base 之后它必然 0 个**，这不是回归。
+*/
+const REAL_VALUES = [
+  "文件名", "V11", "V9", "V8", "信创V8", "V10",
+  "开放平台", "V12", "License平台", "服务平台", "其他版本",
+];
+const dHtml = diagnosePattern(">([^<]*)", REAL_VALUES);
+eq(dHtml.matched, 0, "★ 实测：>([^<]*) 在真实取值上命中 0 个");
+ok(dHtml.hint.includes("纯文本"),
+   "★★ 必须说清「取值是纯文本」，否则人会去改 base", dHtml.hint);
+ok(dHtml.hint.includes("标签"), "★ 必须点出它在匹配标签间内容", dHtml.hint);
+ok(!dHtml.hint.includes("集合选择器没有任何锚点"),
+   "★★ 不能把它误诊成「集合太宽」（那是上一个坑，方向相反）", dHtml.hint);
+eq(diagnosePattern("^V\\d+$", REAL_VALUES).matched, 5,
+   "★ 对照：^V\\d+$ 命中 5 个（说明集合本身是好的）");
+eq(diagnosePattern("^V\\d+$", REAL_VALUES).hint, "", "命中了就不报诊断");
+/* 只是数字写错（不含标签字符）→ 不能说成"你在匹配 HTML"，那是另一种瞎猜 */
+const dNum = diagnosePattern("^X\\d+$", REAL_VALUES);
+eq(dNum.matched, 0, "写错前缀 → 0 个");
+ok(!dNum.hint.includes("标签之间"),
+   "★★ 普通正则没命中时不许归因到「匹配 HTML」（不瞎猜）", dNum.hint);
+ok(dNum.hint.includes("正则"), "但要说清问题在正则上", dNum.hint);
+eq(diagnosePattern("", REAL_VALUES).hint, "", "空正则不诊断（留空 = 不筛，不是错误）");
+eq(diagnosePattern("[", REAL_VALUES).hint, "", "非法正则不在这里诊断（探针另有 unsupported）");
+
 console.log("== 7. 变量名参与占位符 ==");
 ok(composeTemplate('//a[normalize-space()="{{file}}"]', v({ name: "file" })).ok, "按 variable.name 拼");
 
@@ -326,6 +435,36 @@ if (rPrefixed.ok) {
   ok(!rPrefixed.base.includes("xpath="), "base 干净");
   eq(rPrefixed.valueExpr, "normalize-space()", "前缀不影响取值推导");
 }
+
+console.log("== 7c. 多变量必须当场拒绝，且报错要说清是哪几个 ==");
+/*
+  ★ 实测（用户截图）：表达式写成
+      `//div[normalize-space()="{{name}}"] and text()="{{name2}}"`
+    上一版报的是「{{name}} 必须位于末尾方括号组内」—— 把人引向**位置**，
+    而真实错误是**多了一个变量**：第二个变量永远没有输入框、也不会被绑定。
+
+    更坏的一种是"看起来成功"：`{{name2}}` 被当成普通文本留在 base 里，
+    探针按 `{{name}}` 取值、按含 `{{name2}}` 字面量的表达式去命中 ——
+    结果要么 0 个，要么命中但谓词里那个变量是字面量。两种都让人以为
+    是自己写错了。
+*/
+const rTwo = composeTemplate(
+  '//div[normalize-space()="{{name}}"] and text()="{{name2}}"',
+  v(),
+);
+ok(!rTwo.ok, "★ 两个变量必须被拒", rTwo.ok ? "竟然通过了 base=" + rTwo.base : "");
+if (!rTwo.ok) {
+  ok(rTwo.error.includes("{{name2}}"),
+     "★★ 报错要说清多出来的是哪个变量（不是喊「位置不对」）", rTwo.error);
+  ok(rTwo.error.includes("一个模板只支持一个变量"),
+     "★ 报错要说明「只支持一个」这条规则本身", rTwo.error);
+  ok(!rTwo.error.includes("末尾"),
+     "★★ 不许把多变量误报成「位置」问题（会把人引向改方括号）", rTwo.error);
+}
+eq(tokensIn('//a["{{name}}"]'), ["name"], "tokensIn：单个");
+eq(tokensIn('//a["{{name}}"][x="{{name2}}"]'), ["name", "name2"], "tokensIn：两个按出现顺序");
+eq(tokensIn('//a["{{name}}"][x="{{name}}"]'), ["name"], "tokensIn：同名重复只算一个");
+eq(tokensIn("//a"), [], "tokensIn：没有占位符");
 
 console.log("== 8. suggestTemplate：不该给建议时必须返回 null ==");
 eq(suggestTemplate([]), null, "空列表");

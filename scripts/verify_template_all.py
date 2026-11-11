@@ -88,6 +88,19 @@ def main() -> int:
             ui_ok = run("verify_template_ui",
                         [sys.executable, "scripts/verify_template_ui.py"], ROOT)
             results.append(("前端 UI 端到端", ui_ok))
+            # ★★ UI 断言自己也要反向验证：本轮改的全是**界面**
+            #   （横线 / 删除按钮 / 铅笔 / 同一位置换成输入框 / 正则口径提示），
+            #   纯函数层的 18 条反向守卫覆盖不到它们。
+            #   实测踩到过一条"改坏了也不变红"的假断言（铅笔那条，
+            #   原因是选择器按属性**存在性**判，只改值照样命中）。
+            # ★ 它很慢（每条要跑一遍完整 UI），所以只在 UI 通过后才跑。
+            if ui_ok:
+                results.append(("UI 断言反向验证（改坏界面必须变红）",
+                                run("verify_template_ui_reverse",
+                                    [sys.executable, "scripts/verify_template_ui_reverse.py"],
+                                    ROOT)))
+            else:
+                results.append(("UI 断言反向验证（跳过：UI 未通过）", False))
 
     results.append(("tsc --noEmit",
                     run("tsc", ["node", "node_modules/typescript/bin/tsc", "--noEmit"], FE)))

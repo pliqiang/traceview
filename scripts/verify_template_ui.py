@@ -128,11 +128,10 @@ def _run() -> int:
                     page.wait_for_timeout(600)
 
                     # ★ 用户要求的四行：表达式 / 变量名+正则 / 验证按钮 / 验证结果。
-                    #   表达式现在在**候选卡片里**（选中时可就地编辑），
-                    #   不再另起一个 textarea —— 默认展示态给的是「改表达式」按钮。
-                    ok(page.locator(
-                        "[data-tv-template-expression], [data-tv-template-expression-edit]"
-                    ).count() > 0, "① 元素定位表达式（在候选卡片里）")
+                    #   表达式在**候选卡片里**，且展示态与编辑态是**同一个位置**
+                    #   的两个面貌（用户第 3 点）—— 不再"上面只读、下面另起一个框"。
+                    ok(page.locator("[data-tv-template-expression]").count() == 1,
+                       "① 元素定位表达式（在候选卡片里，恰好一处）")
                     ok(page.locator("[data-tv-var-desc]").count() > 0,
                        "② 变量名称")
                     ok(page.locator("[data-tv-var-pattern]").count() > 0,
@@ -167,13 +166,18 @@ def _run() -> int:
                     dup = page.evaluate(
                         """() => ({
                             editor: document.querySelectorAll('[data-tv-template-editor]').length,
-                            area: document.querySelectorAll('textarea[data-tv-template-expression]').length,
-                            buttons: document.querySelectorAll('[data-tv-template-expression-edit]').length,
+                            exprSlot: document.querySelectorAll('[data-tv-template-expression]').length,
+                            inputs: document.querySelectorAll('[data-tv-template-expression-input]').length,
+                            editBtns: document.querySelectorAll('[data-tv-template-expression-edit]').length,
                         })"""
                     )
                     ok(dup["editor"] == 1, "模板编辑器只有一处", str(dup))
-                    ok(dup["area"] + dup["buttons"] == 1,
-                       "★★ 表达式只有**一个**编辑入口（不再有第二份副本）", str(dup))
+                    # ★★ 用户第 3 点：展示态和编辑态是**同一个位置**的两个面貌。
+                    #   所以表达式槽位恒为 1；槽位里要么是展示按钮、要么是 textarea。
+                    ok(dup["exprSlot"] == 1,
+                       "★★ 表达式只有一个位置（不再上下各显示一遍）", str(dup))
+                    ok(dup["inputs"] + dup["editBtns"] == 1,
+                       "★★ 那个位置里只放一个控件（textarea 或展示按钮）", str(dup))
 
                     # ★ 删掉的那一堆字段不许再出现在界面上：它们的语义已经
                     #   由表达式本身决定，留一个控件就多一份"选的和写的不一致"。
@@ -211,8 +215,33 @@ def _run() -> int:
                     if tpl_cand.count() == 1:
                         ok(tpl_cand.first.get_attribute("data-tv-candidate-active") == "1",
                            "★ 新建变量后默认就选中模板那一行（用户确认的默认）")
-                        ok(page.locator("[data-tv-candidate-template-badge]").count() == 1,
-                           "模板候选带「整族」标记（不冒充 CSS 候选的绿勾）")
+                        # ★★ 用户第 2 点：右上角那个只做提示、不能点的「整族」徽章
+                        #   已删除，位置让给「删除」（原来「移除」缩在变量区里，找不到）。
+                        ok(page.locator("[data-tv-candidate-template-badge]").count() == 0,
+                           "★★ 「整族」徽章已移除（用户第 2 点）")
+                        ok(page.locator('[data-tv-template-clear="1"]').count() == 1,
+                           "★★ 模板卡片上有「删除」按钮（原「移除」已上移）")
+                        # ★★ 用户第 1 点：「收起变量」上方要有一条横线，
+                        #   否则它看着像一段普通文字，看不出可点。
+                        rule = page.evaluate(
+                            """() => {
+                                const b = document.querySelector('[data-tv-template-collapse]');
+                                if (!b) return null;
+                                const host = b.parentElement;
+                                const cs = getComputedStyle(host);
+                                return {
+                                    borderTopWidth: cs.borderTopWidth,
+                                    borderTopStyle: cs.borderTopStyle,
+                                    text: (b.textContent || '').trim(),
+                                };
+                            }"""
+                        )
+                        ok(bool(rule), "读到「收起变量」按钮")
+                        if rule:
+                            ok(rule["borderTopWidth"] not in ("0px", "0"),
+                               "★★ 「收起变量」上方有分隔横线（用户第 1 点）", str(rule))
+                            ok("收起变量" in rule["text"],
+                               "按钮文案是「收起变量」", str(rule))
                         # ★ 用户第 1 点：「这个自定义的定位不需要在我点击切换到
                         #   其他定位后自动收起」。切走再切回，变量区必须还在。
                         others = page.locator(
@@ -245,14 +274,36 @@ def _run() -> int:
                         page.locator('[data-tv-candidate-template="1"]').first.click()
                         page.wait_for_timeout(500)
 
-                    # 表达式在卡片里：先点「改表达式」进入编辑态再填
+                    # 表达式在卡片里：点那行表达式本身进入编辑态（用户第 3 点）
                     page.locator('[data-tv-candidate-template="1"]').first.click()
                     page.wait_for_timeout(300)
                     edit_btn = page.locator("[data-tv-template-expression-edit]")
+                    ok(edit_btn.count() == 1,
+                       "★★ 展示态：那行表达式本身就是编辑入口", str(edit_btn.count()))
+                    # ★★ 用户第 2 点：表达式行尾常驻一个小铅笔 ——
+                    #   只靠"文本可点"看不出能改，用户的原话是"不明显，找不到"。
+                    ok(page.locator("[data-tv-template-expression-pencil]").count() == 1,
+                       "★★ 表达式行尾有可见的编辑入口（铅笔）", )
                     if edit_btn.count() > 0:
                         edit_btn.first.click()
                         page.wait_for_timeout(300)
-                    expr = page.locator("textarea[data-tv-template-expression]").first
+                    # ★★ 进入编辑态后，同一位置换成 textarea，展示文本消失 ——
+                    #   这正是用户要的"不需要显示两遍"。
+                    after = page.evaluate(
+                        """() => ({
+                            inputs: document.querySelectorAll('[data-tv-template-expression-input]').length,
+                            editBtns: document.querySelectorAll('[data-tv-template-expression-edit]').length,
+                            pencils: document.querySelectorAll('[data-tv-template-expression-pencil]').length,
+                            slot: document.querySelectorAll('[data-tv-template-expression]').length,
+                        })"""
+                    )
+                    ok(after["inputs"] == 1 and after["editBtns"] == 0,
+                       "★★ 编辑态：同一位置换成 textarea，展示文本消失（不重复显示两遍）",
+                       str(after))
+                    ok(after["pencils"] == 0,
+                       "★ 编辑态不再显示铅笔（已经在编辑，不需要再点一次）", str(after))
+                    ok(after["slot"] == 1, "★ 位置始终只有一个", str(after))
+                    expr = page.locator("[data-tv-template-expression-input]").first
                     # ★ 用**真实归档里实测存在**的锚点：div.file-name（11 个），
                     #   且 10 个带 title。不要用 a.display-name —— 那份归档里 0 个，
                     #   用它测出来的"empty"是测试假象，不是产品问题。
@@ -287,7 +338,7 @@ def _run() -> int:
                     if page.locator("[data-tv-template-expression-edit]").count() > 0:
                         page.locator("[data-tv-template-expression-edit]").first.click()
                         page.wait_for_timeout(200)
-                    expr = page.locator("textarea[data-tv-template-expression]").first
+                    expr = page.locator("[data-tv-template-expression-input]").first
                     expr.fill('div.file-name[title="{{file}}"]')
                     expr.blur()
                     page.wait_for_timeout(600)
@@ -298,7 +349,7 @@ def _run() -> int:
                                 active: el ? el.getAttribute('data-tv-candidate-active') : null,
                                 cntTpl: document.querySelectorAll('[data-tv-candidate-template="1"]').length,
                                 editorOpen: document.querySelectorAll('[data-tv-template-editor]').length,
-                                draftOpen: document.querySelectorAll('textarea[data-tv-template-expression]').length,
+                                draftOpen: document.querySelectorAll('[data-tv-template-expression-input]').length,
                             };
                         }"""
                     ))
@@ -325,7 +376,7 @@ def _run() -> int:
                     if page.locator("[data-tv-template-expression-edit]").count() > 0:
                         page.locator("[data-tv-template-expression-edit]").first.click()
                         page.wait_for_timeout(200)
-                    expr = page.locator("textarea[data-tv-template-expression]").first
+                    expr = page.locator("[data-tv-template-expression-input]").first
                     expr.fill('div.file-name[title="{{name}}"]')
                     expr.blur()
                     page.wait_for_timeout(500)
@@ -357,6 +408,56 @@ def _run() -> int:
                         ok(page.locator("[data-tv-var-literal-only]").count() == 1,
                            "★★ 精确列举被标成「仅本页有效」（不会过期而无人知）",
                            gen_val[:80])
+                    # ---------------------------------------------------------
+                    # ★★ 用户第 5 点：「按照你给的这条 base 没有匹配到元素」。
+                    #
+                    #   实测结论和那种读法**相反**：base 是好的（这一族 11 个元素
+                    #   都取到了纯文本取值），不匹配的是 `>([^<]*)` —— 它匹配的是
+                    #   "标签之间的内容"，而取值是 normalize-space() 的纯文本。
+                    #   界面必须把这一层说穿，否则人会去改 base，改对了还是 0。
+                    # ---------------------------------------------------------
+                    print("== 3g. 正则口径不对时要指明是正则的问题（用户第 5 点）==")
+                    miss_pat = page.locator("[data-tv-var-pattern]").first
+                    miss_pat.fill(">([^<]*)")
+                    page.wait_for_timeout(300)
+                    page.locator("[data-tv-template-probe]").first.click()
+                    try:
+                        page.wait_for_selector(
+                            "[data-tv-template-probe-state]", timeout=15000
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                    page.wait_for_timeout(800)
+                    miss = page.evaluate(
+                        """() => {
+                            const st = document.querySelector('[data-tv-template-probe-state]');
+                            const hint = document.querySelector('[data-tv-template-pattern-miss]');
+                            return {
+                                state: st ? st.getAttribute('data-tv-template-probe-state') : null,
+                                hasHint: !!hint,
+                                hintText: hint ? hint.innerText : '',
+                                bodyText: document.body.innerText.slice(0, 4000),
+                            };
+                        }"""
+                    )
+                    ok(miss["state"] == "empty",
+                       "★ 这条正则确实一个也没选中（实测 0 个）", str(miss["state"]))
+                    ok(miss["hasHint"],
+                       "★★ 界面给出「正则口径不对」的诊断", str(miss)[:200])
+                    if miss["hasHint"]:
+                        ok("纯文本" in miss["hintText"],
+                           "★★ 诊断要说明取值是纯文本（否则人会去改 base）",
+                           miss["hintText"][:160])
+                        ok("标签" in miss["hintText"],
+                           "★ 要点出它在匹配标签间内容", miss["hintText"][:160])
+                    # ★★ 反向：此时**不许**说是"集合太宽" —— 那是上一个坑，
+                    #   方向完全相反（一个是 base 错，一个是正则口径错）。
+                    ok(not page.locator("[data-tv-template-base-wide]").count(),
+                       "★★ 不许误诊成「集合太宽」（方向相反）")
+                    # 恢复成能命中的正则，后续按 set 路径走
+                    miss_pat.fill("^V\\d+$")
+                    page.wait_for_timeout(300)
+
                     page.locator("[data-tv-template-probe]").first.click()
                     # ★ 探针是"按钮 → setTimeout(0) → 同步求值 → 回报 → 画布重画"
                     #   的链路，家族框比回执晚一拍。只等固定毫秒会在徽章出现前
@@ -491,11 +592,25 @@ def _run() -> int:
                                 "★ base 不含占位符",
                                 base,
                             )
-                            # base 必须是 expression 去掉末尾变量谓词后的形态
+                            # ★ base 必须从这条表达式**派生**出来。
+                            #
+                            #   不能断言 `expr.startswith(base)`：支持 `and`
+                            #   连接的谓词之后
+                            #     expr = //div[@class="file-name" and normalize-space(text())="{{name}}"]
+                            #     base = //div[@class="file-name"]
+                            #   base 就**不是**前缀了（表达式里紧跟 ` and …`），
+                            #   而派生完全正确。把一种写法当成唯一写法，
+                            #   会让正确的实现被判红。
+                            #
+                            #   真正成立的不变量：表达式以 base 的**元素路径部分**
+                            #   （第一个 `[` 之前那段）开头 —— 它保证 base 没有
+                            #   指向另一条选择器；配合上面的「base 不含占位符」，
+                            #   足以抓出派生错位。
+                            path_part = base.split("[", 1)[0].strip()
                             ok(
-                                expr.startswith(base),
-                                "★ base 是 expression 的前缀（同一套派生）",
-                                f"base={base!r} expr={expr[:60]!r}",
+                                bool(path_part) and expr.startswith(path_part),
+                                "★ base 与 expression 同源（同一套派生）",
+                                f"base={base!r} path={path_part!r} expr={expr[:60]!r}",
                             )
                             # ★ 变量只有三个字段，且没有已删除的旧字段
                             var = tp["variable"]
