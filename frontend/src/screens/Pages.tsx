@@ -53,6 +53,8 @@ import type {
 import { useFlag } from "@/lib/use-flag";
 import { readNum, writeNum } from "@/lib/memory";
 import type { LocatorMarkResult, ProbeResult } from "@/lib/preview/target-outline";
+import { iframeDocument, parsePlaywrightSelector, queryInDocumentTree } from "@/lib/preview/target-outline";
+import { locatorCandidates, type LocatorCandidate } from "@/lib/locator";
 import { num } from "@/lib/format";
 import {
   boxOf,
@@ -568,7 +570,7 @@ export function Pages() {
    *   初始状态必须能被表达出来，不能一进来就显示"全部正常"。
    */
   const [livenessOn, setLivenessOn] = useState(false);
-  const livenessQuery = usePageLiveness(pageKey, selectedKey, livenessOn);
+  const livenessQuery = usePageLiveness(pageKey, selectedKey, livenessOn, focused?.id ?? "");
   const backfill = useBackfillFingerprints();
   const [backfillNote, setBackfillNote] = useState<string | null>(null);
 
@@ -656,13 +658,59 @@ export function Pages() {
   const stagedItem = staged.find((s) => s.selector === stagedActive) ?? null;
 
   /**
+   * 已保存行的候选：**按当前这份快照现算**，不落盘。
+   *
+   * ★ 为什么现算而不是存下来：`locators.json` 里只有身份 selector
+   *   （nth 结构选择器，拿去别处用不了）。候选是"同一个元素的几种独立写法"，
+   *   本来就没有进存储契约 —— 改 `locators.json` 形状属于单独的阶段
+   *   （见 docs/locator-strategy-review.md §7），不在这一轮。
+   *
+   * ★ 为什么结果稳定：同一个生成器 + 同一份 DOM ⇒ 同一批候选。所以
+   *   "保存前看到的候选"和"保存后刷新的候选"逐字相同，人不会觉得东西丢了。
+   *
+   * ★ 算不出来（元素已经不在这份快照里）就返回空列表，让面板**明说**
+   *   而不是造一条假候选 —— 假候选会换来一个恒亮的绿勾。
+   */
+  const [savedCandidates, setSavedCandidates] = useState<LocatorCandidate[] | null>(null);
+  useEffect(() => {
+    const frame = iframeRef.current;
+    if (!activeLocator || stagedItem) {
+      setSavedCandidates(null);
+      return;
+    }
+    const compute = () => {
+      const doc = iframeDocument(frame);
+      const parsed = parsePlaywrightSelector(activeLocator.selector);
+      if (!doc || !parsed) {
+        setSavedCandidates([]);
+        return;
+      }
+      const el = queryInDocumentTree(doc, parsed);
+      if (!el) {
+        setSavedCandidates([]);
+        return;
+      }
+      try {
+        setSavedCandidates(locatorCandidates(el));
+      } catch {
+        setSavedCandidates([]);
+      }
+    };
+    compute();
+    if (!frame) return;
+    // 归档页在 load 之后才有元素；和描框、探针同一个时机，不另起定时补测
+    frame.addEventListener("load", compute);
+    return () => frame.removeEventListener("load", compute);
+  }, [activeLocator?.id, activeLocator?.selector, selectedKey, stagedItem]);
+
+  /**
    * 要送去画布验一遍的那批候选：**当前详情列正在看的那一条**的候选。
    *
    * ★ 只给一条的候选集，不给全部 75 条。人一次只看一条，
    *   全验是 9.8ms 买一个没人看的结论。
    * ★ 已保存行也验（`activeLocator`）：它们才是"资产"，更需要知道还指不指得准。
-   *   但已保存行没存候选（`locators.json` 里只有 selector），所以只能验
-   *   它自己那一条 —— 仍然是"会失败的指标"，只是样本少一条。
+   *   候选来自 `savedCandidates`（现算）；一条都算不出来时退回身份 selector ——
+   *   那时结论会是"找不到"或"唯一命中"，都不算说谎，只是样本少一条。
    */
   const probeInput = useMemo(() => {
     if (stagedItem) {
@@ -674,10 +722,17 @@ export function Pages() {
       return { identity: stagedItem.selector, candidates: uniq, nonce: probeNonce };
     }
     if (activeLocator) {
-      return { identity: activeLocator.selector, candidates: [activeLocator.selector], nonce: probeNonce };
+      const fromSaved = Array.from(
+        new Set((savedCandidates ?? []).map((c) => c.locator).filter(Boolean)),
+      );
+      return {
+        identity: activeLocator.selector,
+        candidates: fromSaved.length > 0 ? fromSaved : [activeLocator.selector],
+        nonce: probeNonce,
+      };
     }
     return null;
-  }, [stagedItem, activeLocator, probeNonce]);
+  }, [stagedItem, activeLocator, savedCandidates, probeNonce]);
 
   /**
    * 点一条候选 → 换选中，并**重新验一次**。
@@ -703,7 +758,7 @@ export function Pages() {
    *   信息（"这个框对应这一行"）用**编号**表达更省地方也更快 ——
    *   现在靠"框上的数字 = 列表里的数字"对上，不再画任何线。
    */
-  const [outlineAll, , toggleOutlineAll] = useFlag("pages-outline-all", false);
+  const [outlineAll, setOutlineAll, toggleOutlineAll] = useFlag("pages-outline-all", false);
   const [markResult, setMarkResult] = useState<LocatorMarkResult | null>(null);
 
   /**
@@ -976,10 +1031,15 @@ export function Pages() {
    *   那就什么都不选，并且**不报错**——用户只是点在空白上，不是出错。
    *   但如果这一块有定位而一个都对不上，要给出可见反馈，否则"点了没反应"
    *   会让人以为是坏了。
+   *
+   * ★ **未保存的采集结果也算"这块的定位"**（它们在同一个列表里、同一批框）。
+   *   上一版只查已保存的 `regionLocators`，于是"采集出 7 条草稿的块"里点任何
+   *   元素都选不中，而且因为 `!regionLocators.length` 提前 return，连提示都没有 ——
+   *   表现就是"点画布没有任何反应"。
    */
   const handleCanvasPick = useCallback(
     (el: Element | null) => {
-      if (!focused || !regionLocators.length) return;
+      if (!focused) return;
       if (!el) return;
 
       // 从点中的元素往上找：点到的多半是元素内部的 span/img，定位记的是外层
@@ -992,22 +1052,35 @@ export function Pages() {
             return "";
           }
         })();
-        const hit = sel ? regionLocators.find((l) => l.selector === sel) : undefined;
-        if (hit) {
+        const saved = sel ? regionLocators.find((l) => l.selector === sel) : undefined;
+        if (saved) {
           // ★ 这里**不自动打开详情面板**。点画布是为了"看这块图上的元素是哪条"，
           //   而详情面板浮在画布上方（实测 296×430 盖住画布中段）——
           //   一打开就把下一次点击挡住，形成"点一次画布就再也点不了画布"。
           //   想看详情就点列表行（那边才自动展开）。
-          setActiveLocatorId(hit.id);
+          setActiveLocatorId(saved.id);
+          setStagedActive(null);
+          return;
+        }
+        const draft = sel ? staged.find((s) => s.selector === sel) : undefined;
+        if (draft) {
+          // 草稿行同理：选中它、让详情列切到这条草稿的编辑态；理由同上不自动展开
+          setStagedActive(draft.selector);
+          setActiveLocatorId(null);
           return;
         }
         node = node.parentElement;
       }
 
-      setCollectNote("这个元素不是这块的定位（可能是容器或没采集过）");
+      // ★ 这句在"这块一条定位都没有"时也要说：静默返回看起来就是坏了
+      setCollectNote(
+        regionLocators.length + staged.length === 0
+          ? "这块还没有定位，先点「采集」"
+          : "这个元素不是这块的定位（可能是容器或没采集过）",
+      );
       window.setTimeout(() => setCollectNote(null), 2400);
     },
-    [focused, regionLocators, locPos, locDocked],
+    [focused, regionLocators, staged, locPos, locDocked],
   );
 
   /**
@@ -1072,9 +1145,25 @@ export function Pages() {
       return;
     }
     setStaged((prev) => [...prev, ...fresh]);
+    /*
+      ★ 采集成功后**自动打开描框**。
+
+        「采集完看不见刚采的元素在哪」是这个功能的原始诉求；而上一版让
+        草稿始终全描的代价是"开关明明灰着，画布上却排出一片 S1..S7"，
+        那确实是开关坏了。
+
+        两者都要满足，只有一条路：让开关保持唯一权威，但把**采集这个动作**
+        本身当成一次"我要看它们"的明确意图。人点了采集，就是想看结果 ——
+        自动打开不算替他做主，反而是把他已经表达过的意图落实。
+
+        代价是零：开关仍然可以随手关掉，且用户的选择被记进 localStorage。
+    */
+    if (!outlineAll) setOutlineAll(true);
     setCollectNote(
       `采集到 ${fresh.length} 个新元素（跳过已存在的 ${dupSaved + dupStaged} 个）· ` +
-        "点一条填名字，在详情列保存才写入",
+        "点一条填名字，在详情列保存才写入 · " +
+        // 上面已把描框打开，这里如实说"框已经画出来了"，不再提"关着"
+        "画布上已圈出这批位置（编号 S1、S2…）",
     );
     window.setTimeout(() => setCollectNote(null), 4500);
   };
@@ -2295,6 +2384,7 @@ export function Pages() {
                       onSave={saveLocator}
                       onDelete={deleteLocatorById}
                       onSaveStaged={saveStaged}
+                      candidates={savedCandidates}
                       activeCandidate={activeCandidate}
                       onPickCandidate={pickCandidate}
                       probeResults={probeResults}
@@ -2318,6 +2408,7 @@ export function Pages() {
                       onSave={saveLocator}
                       onDelete={deleteLocatorById}
                       onSaveStaged={saveStaged}
+                      candidates={savedCandidates}
                       activeCandidate={activeCandidate}
                       onPickCandidate={pickCandidate}
                       probeResults={probeResults}

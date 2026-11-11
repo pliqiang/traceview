@@ -401,11 +401,16 @@ export const api = {
    *   自动修复被刻意排除：位置类相似度在页面位移 400px 后只剩 40/75 能配对，
    *   一个会说谎的自动修复比不修更糟 —— 它会静默把资产指向错元素。
    */
-  pageLiveness: (pageKey: string, archiveKey = "") =>
-    request<import("./types").PageLiveness>(
-      `/api/pages/${pageKey}/liveness` +
-        (archiveKey ? `?archive_key=${encodeURIComponent(archiveKey)}` : ""),
-    ),
+  pageLiveness: (pageKey: string, archiveKey = "", regionId = "") => {
+    const q = new URLSearchParams();
+    if (archiveKey) q.set("archive_key", archiveKey);
+    // ★ 传了就只查这块：面板是块尺度的，结论也必须是块尺度的
+    if (regionId) q.set("region_id", regionId);
+    const qs = q.toString();
+    return request<import("./types").PageLiveness>(
+      `/api/pages/${pageKey}/liveness` + (qs ? `?${qs}` : ""),
+    );
+  },
 
   /** 给没有指纹的历史标注补算指纹。`dryRun` 默认 true —— 它会写盘。 */
   pageBackfillFingerprints: (pageKey: string, archiveKey = "", dryRun = true) =>

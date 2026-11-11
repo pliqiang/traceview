@@ -37,8 +37,8 @@ export const keys = {
    *   换快照就是另一个问题。只用 pageKey 会让切快照后看到上一屏的检测结论 ——
    *   那比没有结论更糟（它会说"全都正常"，而其实没检查这一屏）。
    */
-  pageLiveness: (pageKey: string, archiveKey: string) =>
-    ["page-liveness", pageKey, archiveKey] as const,
+  pageLiveness: (pageKey: string, archiveKey: string, regionId: string) =>
+    ["page-liveness", pageKey, archiveKey, regionId] as const,
   page: (pageKey: string, archiveKey: string) => ["page", pageKey, archiveKey] as const,
   /** 跨快照对比。两侧都在 key 里：调换基准就是另一个查询。 */
   pageDiff: (pageKey: string, left: string, right: string) =>
@@ -412,18 +412,25 @@ export function useCollectElements() {
 }
 
 /**
- * 定位失效检测：这一页的已保存定位在**某份快照**上还指得准吗。
+ * 定位失效检测：这一页（或**这一块**）的已保存定位在**某份快照**上还指得准吗。
  *
  * `enabled` 由调用方控制 —— 检测要读一整份 DOM（实测 6.5 MB / 103 ms
  * 建树 + 49 ms 检测 75 条），不该在每次切块时都自动跑。
  *
  * ★ `staleTime` 给 30s：检测结论不会因为改个名字就变，重新拉一次是白花
  *   一次建树。而 `archiveKey` 一换 key 就变，切快照必然重查。
+ * ★ `regionId` 进 key：块与块是不同的问题，缓存串了就会把 A 块的结论挂在
+ *   B 块的面板上 —— 而两块的条数通常不同，表现出来的就是"数字对不上"。
  */
-export function usePageLiveness(pageKey: string, archiveKey: string, enabled = true) {
+export function usePageLiveness(
+  pageKey: string,
+  archiveKey: string,
+  enabled = true,
+  regionId = "",
+) {
   return useQuery({
-    queryKey: keys.pageLiveness(pageKey, archiveKey),
-    queryFn: () => api.pageLiveness(pageKey, archiveKey),
+    queryKey: keys.pageLiveness(pageKey, archiveKey, regionId),
+    queryFn: () => api.pageLiveness(pageKey, archiveKey, regionId),
     enabled: enabled && pageKey !== "",
     staleTime: 30_000,
   });

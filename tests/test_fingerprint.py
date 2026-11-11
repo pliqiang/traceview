@@ -292,6 +292,46 @@ def test_liveness_passes_when_fingerprint_matches():
     assert report["broken"] == []
 
 
+def test_liveness_scoped_to_one_region_reports_block_scale():
+    """★ 传 ``region_id`` 就只查这块，并且**自报尺度**。
+
+    上一版面板标题写「定位 7」、检查横幅写「全部 75 条都还能对上」——
+    两个数字都对，但尺子不一样，用户只能得出结论"这检查错了"。
+    采集在切块内，验证也在切块内。
+    """
+    from traceview.api import services_liveness as slv
+
+    node = _node("span", {"class": "file-name"}, ["V11"])
+    cache = _FakeTree({"#a": ("hit", [node]), "#b": ("miss", [])})
+    locators = [
+        {"id": "a", "selector": "#a", "region_id": "r-left", "fingerprint": fp.fingerprint_of(node)},
+        {"id": "b", "selector": "#b", "region_id": "r-list", "fingerprint": {"tag": "div"}},
+    ]
+
+    scoped = slv.check_page(locators, "ark", region_id="r-left", cache=cache)
+    assert scoped["scope"] == "region"
+    assert scoped["region_id"] == "r-left"
+    assert scoped["total"] == 1, "块尺度只该数这块的条数"
+    assert scoped["page_total"] == 2, "整页条数要单独给出，供界面说明尺度"
+    assert [r["id"] for r in scoped["broken"]] == [], "#b 在别的块，不该出现在这块的结论里"
+
+    whole = slv.check_page(locators, "ark", cache=cache)
+    assert whole["scope"] == "page"
+    assert whole["total"] == 2
+    assert [r["id"] for r in whole["broken"]] == ["b"]
+
+
+def test_liveness_scoped_to_empty_region_is_empty_not_page_wide():
+    """没有已保存定位的块：结论必须是"0 条"，不能退回整页。"""
+    from traceview.api import services_liveness as slv
+
+    cache = _FakeTree({"#a": ("miss", [])})
+    locators = [{"id": "a", "selector": "#a", "region_id": "r-list"}]
+    scoped = slv.check_page(locators, "ark", region_id="r-drafts-only", cache=cache)
+    assert scoped["total"] == 0
+    assert scoped["broken"] == [] and scoped["ok"] == [] and scoped["undetermined"] == []
+
+
 class _FakeTree:
     """替身：只实现检测用到的 ``resolve``，不碰真实归档。"""
 

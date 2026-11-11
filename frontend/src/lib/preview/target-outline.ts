@@ -510,6 +510,7 @@ function addNumBadge(el: Element, num: number, state: string): HTMLElement {
   placeNumBadge(el, badge);
   // 记下来：滚动/缩放时要重算，否则 fixed 徽章会脱离元素
   tracked.set(badge, el);
+  numBadgeOf.set(el, badge);
   return badge;
 }
 
@@ -523,16 +524,41 @@ function addNumBadge(el: Element, num: number, state: string): HTMLElement {
 const tracked = new WeakMap<HTMLElement, Element>();
 
 /**
+ * 元素 → 它的编号徽章。
+ *
+ * ★ 探针徽章要摆在**编号让开的位置**上，所以得知道同一元素有没有编号、
+ *   编号占到哪儿。没有这份反查就只能凭空猜偏移量。
+ */
+const numBadgeOf = new WeakMap<Element, HTMLElement>();
+
+/**
  * 探针徽章的位置：右上角，和编号徽章（左上角）**分开**。
  *
  * 两个徽章压在同一个角上会互相遮住 —— 而它们表达的是两件不同的事
  * （"这是第几条" vs "这条候选指得对不对"）。挪到右上角，一眼能同时看到。
+ *
+ * ★ 但"右上角"只在元素够宽时成立：左导航那种 16px 宽的图标，
+ *   右上角和左上角是同一个位置。实测选中第 1 条时编号在 `(28,9) 16×16`、
+ *   探针在 `(30,9) 14×14`，探针把数字整个盖住了 —— 用户报的"序号没了"
+ *   就是这里。所以：**探针必须让开编号**，让不开就往下压一行。
  */
 function placeProbeBadge(el: Element, badge: HTMLElement): void {
   const r = el.getBoundingClientRect();
   const w = badge.offsetWidth || 14;
-  badge.style.left = `${r.right - w}px`;
-  badge.style.top = `${r.top + 1}px`;
+  let left = r.right - w;
+  let top = r.top + 1;
+  const num = numBadgeOf.get(el);
+  if (num && num.isConnected) {
+    const nr = num.getBoundingClientRect();
+    const clearOfNum = nr.right + 2;
+    if (clearOfNum > left) {
+      left = clearOfNum;
+      // 元素太窄、右边又让不开时，宁可放到编号下面一行，也不许叠在一起
+      if (left + w > r.right + w * 2) top = nr.bottom + 2;
+    }
+  }
+  badge.style.left = `${left}px`;
+  badge.style.top = `${top}px`;
 }
 
 /** 探针结果：候选在这份文档里到底指到了哪儿。 */
@@ -693,7 +719,13 @@ function ensureReposition(doc: Document): void {
           badge.remove();
           continue;
         }
-        placeNumBadge(el, badge);
+        /*
+          ★ 两种徽章的摆法不一样（编号左上、探针要让开编号），
+            所以这里必须按属性分派。上一版一律调 `placeNumBadge`，
+            于是滚动一次探针就跳回左上角，正好压在编号上。
+        */
+        if (badge.hasAttribute("data-tv-loc-probebadge")) placeProbeBadge(el, badge);
+        else placeNumBadge(el, badge);
       }
     });
   };

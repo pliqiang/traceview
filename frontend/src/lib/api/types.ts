@@ -657,7 +657,19 @@ export interface LivenessRow {
 
 export interface PageLiveness {
   archive_key: string;
+  /**
+   * 这次检查的尺度。
+   *
+   * ★ 必须自报：块检查（面板默认）与整页检查（MCP / 巡检）的数字长得一样，
+   *   混在一起就会出现"面板 7 条、检查 75 条"那种两个都对却互相打脸的情形。
+   */
+  scope?: "page" | "region";
+  /** `scope === "region"` 时检查的是哪一块。 */
+  region_id?: string;
+  /** 本次范围内的条数（块检查 = 这块的）。 */
   total: number;
+  /** 整页一共有多少条；块检查时用来说明"这只是其中一段"。 */
+  page_total?: number;
   /** 各状态条数。`broken` 是前三类之和，`unsupported` 单独计。 */
   counts: Partial<Record<LivenessStatus, number>>;
   /** 真的坏了：`gone` + `ambiguous` + `mismatch`。 */

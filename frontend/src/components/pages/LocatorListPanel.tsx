@@ -99,17 +99,29 @@ function LivenessBar({
   onCheck,
   onBackfill,
   backfillNote,
+  draftCount = 0,
+  savedCount = 0,
 }: {
   liveness: PageLiveness | null;
   loading?: boolean;
   onCheck?: () => void;
   onBackfill?: () => void;
   backfillNote?: string | null;
+  /** 这块**还没保存**的行数。它们不在检查范围里，必须当面说清。 */
+  draftCount?: number;
+  /** 这块**已保存**的行数。用来判断"面板上的数字全是未保存的"这种情形。 */
+  savedCount?: number;
 }) {
   const c = liveness?.counts ?? {};
   const broken = liveness?.broken.length ?? 0;
   const undetermined = liveness?.undetermined.length ?? 0;
   const okCount = c.ok ?? 0;
+  /*
+    ★ 检查的是**当前切块**的已保存定位（后端按 region_id 过滤）。
+      上一版直接检查整页：面板标题写「定位 7」，横幅里却写「全部 75 条都还能对上」
+      —— 用户的第一反应必然是"我哪来的 75 条"。采集在切块内、验证也在切块内。
+  */
+  const total = liveness ? broken + undetermined + okCount : 0;
   // ★ 只有"真的坏了"才用危险色。判不了用中性色，正常用成功色。
   const tone =
     broken > 0
@@ -123,6 +135,8 @@ function LivenessBar({
   return (
     <div
       data-tv-liveness="1"
+      data-tv-liveness-scope="block"
+      data-tv-liveness-total={total}
       data-tv-liveness-broken={broken}
       data-tv-liveness-undetermined={undetermined}
       className={"border-b px-2 py-1 text-[10px] leading-snug " + tone}
@@ -136,41 +150,62 @@ function LivenessBar({
         <span className="min-w-0 flex-1" data-tv-liveness-text="1">
           {loading ? (
             "正在检查定位是否还有效…"
+          ) : savedCount === 0 ? (
+            /*
+              ★ 一块一条已保存定位都没有时，「检查」这个按钮不该出现：
+                它检查的是已保存定位，这块没有 —— 点下去只会得到 0 条，
+                或者（上一版）得到整页的 75 条，看起来像检查错了对象。
+            */
+            "检查只看已保存的定位 —— 这块一条都还没有"
           ) : !liveness ? (
-            "还没有检查过这批定位在这份快照上是否还有效。"
+            "还没有检查过这块的已保存定位在这份快照上是否还有效。"
           ) : broken > 0 ? (
             <>
-              <span className="font-semibold">{broken}</span> 条定位在这份快照上失效
+              这块 <span className="font-semibold">{total}</span> 条已保存的里，
+              <span className="font-semibold">{broken}</span> 条在这份快照上失效
               {c.gone ? <span className="text-faint-foreground"> · 找不到 {c.gone}</span> : null}
               {c.mismatch ? <span className="text-faint-foreground"> · 指错 {c.mismatch}</span> : null}
               {c.ambiguous ? <span className="text-faint-foreground"> · 多个 {c.ambiguous}</span> : null}
             </>
           ) : undetermined > 0 ? (
             <>
-              <span className="font-semibold">{undetermined}</span> 条无法判断
+              这块 <span className="font-semibold">{undetermined}</span> 条无法判断
               <span className="text-faint-foreground">
                 （没有存指纹或读不到 DOM）· 不算"正常"，只是没检查到
               </span>
             </>
           ) : (
             <>
-              全部 <span className="font-semibold">{okCount}</span> 条都还能对上
+              这块 <span className="font-semibold">{okCount}</span> 条都还能对上
             </>
           )}
         </span>
-        {onCheck ? (
+        {onCheck && savedCount > 0 ? (
           <button
             type="button"
             data-tv-liveness-check="1"
             disabled={loading}
             onClick={onCheck}
             className="shrink-0 rounded px-1 text-[10px] leading-4 text-current opacity-70 hover:bg-accent hover:opacity-100 disabled:opacity-40"
-            title="在当前这份快照上重新检查一遍（不改任何数据）"
+            title={`在当前这份快照上重新检查这块 ${total || ""} 条已保存定位（不改任何数据）`}
           >
             {loading ? <Loader2 className="h-2.5 w-2.5 animate-spin" /> : "检查"}
           </button>
         ) : null}
       </div>
+
+      {/* 这块的未保存行不参与检查 —— 不写出来，面板上的「定位 7」和检查结论会互相打脸 */}
+      {draftCount > 0 ? (
+        <div
+          data-tv-liveness-drafts={draftCount}
+          className="mt-0.5 pl-3.5 text-faint-foreground"
+        >
+          {savedCount === 0
+            ? `列出的 ${draftCount} 条都还没保存`
+            : `这块另有 ${draftCount} 条未保存的`}
+          <span className="text-faint-foreground"> · 不在这次检查里</span>
+        </div>
+      ) : null}
 
       {/* 判不了的单独一行，且有补算入口 —— 否则这些历史数据永远停在"无法判断" */}
       {!loading && liveness && undetermined > 0 && onBackfill ? (
@@ -450,6 +485,8 @@ export function LocatorListPanel({
           onCheck={onCheckLiveness}
           onBackfill={onBackfill}
           backfillNote={backfillNote}
+          draftCount={staged?.length ?? 0}
+          savedCount={locators.length}
         />
       ) : null}
       {/* 失去容器的标注：不在这块里，但也没被删 —— 必须让人知道它们存在 */}
@@ -461,6 +498,7 @@ export function LocatorListPanel({
           <span className="min-w-0 flex-1">
             这一页另有 <span className="font-semibold text-foreground">{orphanCount}</span>{" "}
             条失去容器的标注
+            <span className="text-faint-foreground"> · 不参与这块的检查</span>
             {orphanHint ? <span className="text-faint-foreground"> · {orphanHint}</span> : null}
           </span>
         </div>
@@ -481,7 +519,7 @@ export function LocatorListPanel({
           ★ 也不再有"填了名字才显示保存"：现在保存是**一条一条**的，
             在详情列里，和编辑已有定位是同一套动作。
         */}
-        {drafts.map((item) => {
+        {drafts.map((item, di) => {
           const on = item.selector === stagedOn;
           return (
             /*
@@ -494,7 +532,10 @@ export function LocatorListPanel({
               data-tv-staged={item.selector}
               data-tv-staged-active={on ? "1" : "0"}
               className={
-                panelRowClass(on, "mb-0.5 items-start border border-dashed border-primary/50")
+                panelRowClass(
+                on,
+                "mb-0.5 items-start border border-dashed border-primary/50 [background-clip:padding-box]",
+              )
               }
             >
               <button
@@ -504,12 +545,24 @@ export function LocatorListPanel({
                 className="flex min-w-0 flex-1 items-start gap-1.5 text-left"
               >
                 {/*
-                  序号位放一枚「新」而不是数字：这一条还没有 id，也不参与已保存
-                  列表的编号（画布上的描框编号取自已保存那份）。给数字会让人
-                  以为它已经是第 N 条定位。
+                  序号位放 **`S` 编号**（`S1`/`S2`…），**和画布上描框的徽章是同一个值**
+                  （`LocatorOutline` 里 `draftNum` 也按完整草稿列表算 `-(i+1)`）。
+
+                  ★ 这里曾经留空过（为了和已保存行长得一模一样）：结果采集完
+                    29 条草稿，列表里一行编号都没有，用户只能说"没有 id 显示"。
+                    形状统一 ≠ 信息缺失 —— 槽位、字号、底色和已保存行完全一致，
+                    只有前缀字母不同，既保住了统一，也保住了"框上的号 = 列表的号"。
+                  ★ 不加「新」徽章：那是另一种长相；`S` 前缀已经把"还没入库"说清了。
                 */}
-                <span className="mono mt-0.5 flex h-4 w-5 shrink-0 items-center justify-center rounded-sm bg-primary/20 text-[10px] font-semibold text-primary">
-                  新
+                <span
+                  data-tv-staged-num={di + 1}
+                  className={
+                    "mono mt-0.5 flex h-4 w-6 shrink-0 items-center justify-center " +
+                    "rounded-sm text-[10px] font-semibold tabular-nums " +
+                    (on ? "bg-primary text-primary-foreground" : "bg-accent text-muted-foreground")
+                  }
+                >
+                  S{di + 1}
                 </span>
                 <span className="min-w-0 flex-1">
                   <span className="flex items-baseline gap-1">
@@ -581,7 +634,10 @@ export function LocatorListPanel({
                     : loc.selector
                 }
                 className={
-                  panelRowClass(active, "mb-0.5 items-start") + (loc.enabled ? "" : " opacity-50")
+                  panelRowClass(
+                    active,
+                    "mb-0.5 items-start border border-dashed border-primary/50 [background-clip:padding-box]",
+                  ) + (loc.enabled ? "" : " opacity-50")
                 }
               >
                 {/*
@@ -597,7 +653,7 @@ export function LocatorListPanel({
                 <span
                   data-tvr-locnum={loc.id}
                   className={
-                    "mono mt-0.5 flex h-4 w-5 shrink-0 items-center justify-center " +
+                    "mono mt-0.5 flex h-4 w-6 shrink-0 items-center justify-center " +
                     "rounded-sm text-[10px] font-semibold tabular-nums " +
                     (active
                       ? "bg-primary text-primary-foreground"

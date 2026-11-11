@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Check, Eye, EyeOff, Loader2, Trash2, X } from "lucide-react";
 
 import type { PageElement, RegionKind, ScopedRegion } from "@/lib/api/types";
+import type { LocatorCandidate } from "@/lib/locator";
 import type { StagedLocator } from "@/components/pages/LocatorListPanel";
 import type { ProbeResult } from "@/lib/preview/target-outline";
 import { GrowTextarea } from "@/components/ui/grow-textarea";
@@ -42,6 +43,162 @@ const PROBE_LABEL: Record<
 };
 
 /**
+ * 「这条定位怎么被找到」——**只有这一套**。
+ *
+ * ★ 已保存行和未保存行共用它。上一版这里是两个分支：未保存行画候选卡片，
+ *   已保存行画一条实线「定位（selector）」框 —— 同一个概念两种长相，人看不出
+ *   "它们其实是同一件事"。定位本来就是**多候选**的（同一个元素的几种独立写法），
+ *   真实字段也证明这一点：唯一的那条 `selector` 是 nth 身份选择器，
+ *   拿去别处用不了。
+ *
+ * ★ 已保存行的候选**不落盘**（见 docs/dom-regions.md §6.4.2）：`locators.json`
+ *   里只有身份 selector，候选由调用方按当前快照的 DOM 现算后传进来。
+ *   同一份快照上现算的结果是稳定的，所以"保存前看到的"和"保存后看到的"一样。
+ *
+ * ★ 候选一条都算不出来时**不画假卡片**：直接说清是旧数据/找不到元素。
+ *   给一条 `selector` 冒充候选，会得到一个恒亮的绿勾 —— 那比没有更糟。
+ */
+function LocatorCandidates({
+  cands,
+  picked,
+  probeResults,
+  onPickCandidate,
+  identitySelector,
+  emptyNote,
+}: {
+  cands: LocatorCandidate[];
+  picked: string;
+  probeResults?: ProbeResult[] | null;
+  onPickCandidate?: (locator: string) => void;
+  identitySelector: string;
+  emptyNote: string;
+}) {
+  /** 探针结论查找表。`null` = 还没验，界面不显示任何结论。 */
+  const probeOf = (locator: string): ProbeResult | null =>
+    probeResults?.find((r) => r.locator === locator) ?? null;
+
+  return (
+    <div className="mb-2">
+      <div className="mb-1 flex items-baseline gap-1 text-2xs text-faint-foreground">
+        <span>定位（标准 CSS，可拿去别处用）</span>
+        <span className="flex-1" />
+        {cands.length > 1 ? (
+          <span className="text-[10px] text-faint-foreground/70">{cands.length} 条备选</span>
+        ) : null}
+      </div>
+
+      {cands.length === 0 ? (
+        <div
+          data-tv-candidates-empty="1"
+          className="rounded border border-dashed border-border px-1.5 py-1 text-[10px] leading-snug text-faint-foreground"
+        >
+          {emptyNote}
+        </div>
+      ) : (
+        <div className="space-y-1">
+          {cands.map((c, i) => {
+            const on = c.locator === picked;
+            const pr = probeOf(c.locator);
+            return (
+              <button
+                key={c.locator}
+                type="button"
+                data-tv-candidate={i}
+                data-tv-candidate-active={on ? "1" : "0"}
+                data-tv-candidate-probe={pr?.state ?? ""}
+                onClick={() => onPickCandidate?.(c.locator)}
+                title={pr ? PROBE_LABEL[pr.state].hint : c.why}
+                className={
+                  "block w-full rounded border px-1.5 py-1 text-left transition-colors " +
+                  (on
+                    ? "border-primary/60 bg-primary/10"
+                    : "border-border bg-background/40 hover:bg-accent/60")
+                }
+              >
+                <span className="flex items-center gap-1">
+                  {/*
+                    置信度用三位数字（不是图标条）：这个面板很窄，
+                    条状图在这里只能表达 3 档，反而丢失信息。
+                    数字能直接比较"95 和 25 差多少"。
+                  */}
+                  <span
+                    data-tv-confidence={c.confidence}
+                    className={
+                      "mono shrink-0 rounded px-1 text-[10px] font-semibold tabular-nums " +
+                      (c.confidence >= 80
+                        ? "bg-primary/20 text-primary"
+                        : c.confidence >= 55
+                          ? "bg-accent text-muted-foreground"
+                          : "bg-warning/20 text-warning")
+                    }
+                  >
+                    {c.confidence}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-[10px] text-faint-foreground">
+                    {c.why}
+                  </span>
+                  {/*
+                    探针结论：**没有结论时什么都不显示**。
+                    先给一个看起来对的状态、之后再改成错的，比一直等着更糟。
+                  */}
+                  {pr ? (
+                    <span
+                      data-tv-probe={pr.state}
+                      className={
+                        "shrink-0 rounded px-1 text-[10px] font-medium " + PROBE_LABEL[pr.state].cls
+                      }
+                      title={PROBE_LABEL[pr.state].hint}
+                    >
+                      {PROBE_LABEL[pr.state].text}
+                    </span>
+                  ) : null}
+                  {on ? <Check className="h-2.5 w-2.5 shrink-0 text-primary" /> : null}
+                </span>
+                <span className="mono mt-0.5 block break-all text-[10px] leading-relaxed text-foreground/90 select-all">
+                  {c.locator}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/*
+        ★ 一条都没验出来 / 全部失败时，必须有一句话解释。
+          「候选列表下面空空如也」和「验过了、都没问题」在界面上
+          长得一样，而它们是完全相反的结论。
+      */}
+      {probeResults && probeResults.length > 0 && probeResults.every((r) => r.state !== "ok") ? (
+        <p
+          data-tv-probe-allbad="1"
+          className="mt-1 rounded bg-danger/10 px-1.5 py-1 text-[10px] leading-snug text-danger"
+        >
+          这几条候选**没有一条**在当前页面唯一命中这个元素 ——
+          直接拿去做自动化会指错地方。这个元素需要重新采集。
+        </p>
+      ) : null}
+
+      {/*
+        ★ 身份 selector 单独一节，不和候选混在一起。
+          它不是"一条更差的候选"，而是**另一种职责**：描框与框↔行对照。
+          混进候选列表会让人以为"选它就能保存"，而它保存出去别人用不了。
+
+        ★ 也说清探针的基准是谁：候选是拿这条找出来的元素去比的。
+          不说的话，人无法判断"绿勾"到底是"和什么比出来的绿勾"。
+      */}
+      <div className="mt-1.5 rounded border border-dashed border-border px-1.5 py-1">
+        <div className="text-[10px] leading-snug text-faint-foreground/80">
+          身份 selector · 只用于描框与「框 ↔ 列表行」对照
+        </div>
+        <div className="mono mt-0.5 break-all text-[10px] leading-relaxed text-muted-foreground select-all">
+          {identitySelector}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/**
  * 「定位详情」——可复用的独立模块。
  *
  * 三个边界同前两个面板：只要数据、只报告意图、不假设位置。
@@ -65,6 +222,7 @@ export function LocatorDetailPanel({
   onSave,
   onDelete,
   onSaveStaged,
+  candidates,
   activeCandidate,
   onPickCandidate,
   probeResults,
@@ -86,6 +244,15 @@ export function LocatorDetailPanel({
   saving?: boolean;
   onSave: (v: { name: string; desc: string; note: string; enabled: boolean }) => void;
   onDelete?: (id: string) => void;
+  /**
+   * **已保存行**的候选（调用方按当前快照现算的）。
+   *
+   * ★ 为什么由调用方给：算候选要读归档 iframe 的文档，而这个面板刻意
+   *   不碰 DOM、不假设位置（它要能被放进对比视图或别处）。
+   * ★ `locators.json` 里没有候选 —— 这一轮不动存储契约，
+   *   详见 docs/dom-regions.md §6.4.2。
+   */
+  candidates?: LocatorCandidate[] | null;
   /** 保存未保存行（写库由调用方做）。 */
   onSaveStaged?: (v: { name: string; desc: string; note: string }) => void;
   /**
@@ -111,12 +278,22 @@ export function LocatorDetailPanel({
   const [desc, setDesc] = useState("");
   const [note, setNote] = useState("");
   const [enabled, setEnabled] = useState(true);
-  /** 候选列表；没有候选时退回单条 locator / selector。 */
-  const cands = (() => {
-    const list = staged?.locator_candidates ?? [];
-    if (list.length > 0) return list;
-    const one = staged?.locator || staged?.selector;
-    return one ? [{ locator: one, confidence: 50, basis: "class" as const, why: "唯一可用定位" }] : [];
+  /**
+   * 这条定位的候选。
+   *
+   * - 未保存行：`staged.locator_candidates`（采集那一刻算的，在内存里）；
+   * - 已保存行：调用方按当前快照现算后传进来（`locators.json` 里没有候选，
+   *   这一轮也不打算动存储契约）。
+   * 都没有时**不造一条假的**：返回空列表，由 `LocatorCandidates` 明说原因。
+   */
+  const cands: LocatorCandidate[] = (() => {
+    const source = staged ? (staged.locator_candidates ?? []) : (candidates ?? []);
+    if (source.length > 0) return source;
+    if (staged) {
+      const one = staged.locator || staged.selector;
+      return one ? [{ locator: one, confidence: 50, basis: "class" as const, why: "唯一可用定位" }] : [];
+    }
+    return [];
   })();
 
   /**
@@ -127,10 +304,6 @@ export function LocatorDetailPanel({
    *   让这个面板单独放进别处也能用（它是可复用模块）。
    */
   const picked = activeCandidate || (cands[0]?.locator ?? "");
-
-  /** 探针结论查找表。`null` = 还没验，界面不显示任何结论。 */
-  const probeOf = (locator: string): ProbeResult | null =>
-    probeResults?.find((r) => r.locator === locator) ?? null;
 
   // 换选中项时重置草稿；同一项被外部更新（比如重新采集）也跟着刷新
   useEffect(() => {
@@ -244,130 +417,14 @@ export function LocatorDetailPanel({
           {field("描述", desc, setDesc, "这个元素是干什么的", true)}
           {field("备注", note, setNote, "边界情况 / 出现条件", true)}
 
-          {/*
-            ★ 定位候选：同一个元素的几种**互相独立**的表达，按置信度排序。
-              默认选中置信度最高的那条。
-
-              ★ 点一条会在画布上**真的验一遍**（绿 = 唯一命中就是它，
-                红 = 唯一命中但是别人，橙 = 命中多个，灰 = 找不到）。
-                这不是装饰：候选在采集那一刻算出来，人在之后才点，
-                归档页允许脚本运行，DOM 可能已经变过 —— 所以这个结论**会失败**。
-                一个恒为真的勾比没有更糟。
-          */}
-          <div className="mb-2">
-            <div className="mb-1 flex items-baseline gap-1 text-2xs text-faint-foreground">
-              <span>定位（标准 CSS，可拿去别处用）</span>
-              <span className="flex-1" />
-              {cands.length > 1 ? (
-                <span className="text-[10px] text-faint-foreground/70">
-                  {cands.length} 条备选
-                </span>
-              ) : null}
-            </div>
-
-            <div className="space-y-1">
-              {cands.map((c, i) => {
-                const on = c.locator === picked;
-                const pr = probeOf(c.locator);
-                return (
-                  <button
-                    key={c.locator}
-                    type="button"
-                    data-tv-candidate={i}
-                    data-tv-candidate-active={on ? "1" : "0"}
-                    data-tv-candidate-probe={pr?.state ?? ""}
-                    onClick={() => onPickCandidate?.(c.locator)}
-                    title={pr ? PROBE_LABEL[pr.state].hint : c.why}
-                    className={
-                      "block w-full rounded border px-1.5 py-1 text-left transition-colors " +
-                      (on
-                        ? "border-primary/60 bg-primary/10"
-                        : "border-border bg-background/40 hover:bg-accent/60")
-                    }
-                  >
-                    <span className="flex items-center gap-1">
-                      {/*
-                        置信度用三位数字（不是图标条）：这个面板很窄，
-                        条状图在这里只能表达 3 档，反而丢失信息。
-                        数字能直接比较"95 和 25 差多少"。
-                      */}
-                      <span
-                        data-tv-confidence={c.confidence}
-                        className={
-                          "mono shrink-0 rounded px-1 text-[10px] font-semibold tabular-nums " +
-                          (c.confidence >= 80
-                            ? "bg-primary/20 text-primary"
-                            : c.confidence >= 55
-                              ? "bg-accent text-muted-foreground"
-                              : "bg-warning/20 text-warning")
-                        }
-                      >
-                        {c.confidence}
-                      </span>
-                      <span className="min-w-0 flex-1 truncate text-[10px] text-faint-foreground">
-                        {c.why}
-                      </span>
-                      {/*
-                        探针结论：**没有结论时什么都不显示**。
-                        先给一个看起来对的状态、之后再改成错的，比一直等着更糟。
-                      */}
-                      {pr ? (
-                        <span
-                          data-tv-probe={pr.state}
-                          className={
-                            "shrink-0 rounded px-1 text-[10px] font-medium " +
-                            PROBE_LABEL[pr.state].cls
-                          }
-                          title={PROBE_LABEL[pr.state].hint}
-                        >
-                          {PROBE_LABEL[pr.state].text}
-                        </span>
-                      ) : null}
-                      {on ? (
-                        <Check className="h-2.5 w-2.5 shrink-0 text-primary" />
-                      ) : null}
-                    </span>
-                    <span className="mono mt-0.5 block break-all text-[10px] leading-relaxed text-foreground/90 select-all">
-                      {c.locator}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-
-            {/*
-              ★ 一条都没验出来 / 全部失败时，必须有一句话解释。
-                「候选列表下面空空如也」和「验过了、都没问题」在界面上
-                长得一样，而它们是完全相反的结论。
-            */}
-            {probeResults && probeResults.length > 0
-              && probeResults.every((r) => r.state !== "ok") ? (
-              <p
-                data-tv-probe-allbad="1"
-                className="mt-1 rounded bg-danger/10 px-1.5 py-1 text-[10px] leading-snug text-danger"
-              >
-                这几条候选**没有一条**在当前页面唯一命中这个元素 ——
-                直接拿去做自动化会指错地方。这个元素需要重新采集。
-              </p>
-            ) : null}
-
-            {/*
-              ★ 身份 selector 单独一节，不和候选混在一起。
-                它不是"一条更差的候选"，而是**另一种职责**：描框与框↔行对照。
-                混进候选列表会让人以为"选它就能保存"，而它保存出去别人用不了。
-
-                ★ 也说清探针的基准是谁：候选是拿这条找出来的元素去比的。
-                不说的话，人无法判断"绿勾"到底是"和什么比出来的绿勾"。
-            */}
-            <div className="mt-1.5 rounded border border-dashed border-border px-1.5 py-1">
-              <div className="text-[10px] leading-snug text-faint-foreground/80">
-                身份 selector · 只用于描框与「框 ↔ 列表行」对照
-              </div>
-              <div className="mono mt-0.5 break-all text-[10px] leading-relaxed text-muted-foreground select-all">
-                {staged.selector}
-              </div>
-            </div>
-          </div>
+          <LocatorCandidates
+            cands={cands}
+            picked={picked}
+            probeResults={probeResults}
+            onPickCandidate={onPickCandidate}
+            identitySelector={staged.selector}
+            emptyNote="这条没有候选：采集那一刻没算出可用的标准 CSS（只能靠下面的身份 selector 描框）"
+          />
 
           <div className="flex items-center gap-1">
             <button
@@ -478,36 +535,19 @@ export function LocatorDetailPanel({
         {field("描述", desc, setDesc, "这个元素是干什么的", true)}
         {field("备注", note, setNote, "边界情况 / 出现条件", true)}
 
-        <div className="mb-2 rounded border border-border bg-background/40 p-1.5">
-          <div className="mb-1 flex items-baseline gap-1 text-2xs text-faint-foreground">
-            <span>定位（selector）</span>
-            <span className="flex-1" />
-            {/*
-              已保存行也验：它们才是**资产**，更需要知道还指不指得准。
-              但 `locators.json` 里没有存候选（只有 selector 一条），
-              所以这里验的就是它自己 —— 样本少一条，结论同样会失败。
-            */}
-            {(() => {
-              const pr = probeOf(locator.selector);
-              if (!pr) return null;
-              return (
-                <span
-                  data-tv-probe={pr.state}
-                  className={
-                    "shrink-0 rounded px-1 text-[10px] font-medium " +
-                    PROBE_LABEL[pr.state].cls
-                  }
-                  title={PROBE_LABEL[pr.state].hint}
-                >
-                  {PROBE_LABEL[pr.state].text}
-                </span>
-              );
-            })()}
-          </div>
-          <div className="mono break-all text-[10px] leading-relaxed text-foreground/90 select-all">
-            {locator.selector}
-          </div>
-        </div>
+        {/*
+          ★ 和未保存行**同一套**候选卡片（见 `LocatorCandidates`）。
+            已保存记录里只有身份 selector，候选是调用方按当前快照现算后
+            传进来的 —— 不落盘、不改存储契约（docs/dom-regions.md §6.4.2）。
+        */}
+        <LocatorCandidates
+          cands={cands}
+          picked={picked}
+          probeResults={probeResults}
+          onPickCandidate={onPickCandidate}
+          identitySelector={locator.selector}
+          emptyNote="这条是旧数据：只存了身份 selector。这份快照里没算出可用的标准 CSS（元素可能已经不在了）"
+        />
 
         <div className="mb-2 grid grid-cols-2 gap-1 text-2xs text-faint-foreground">
           <div className="min-w-0">

@@ -93,11 +93,23 @@ export function LocatorOutline({
     ? locators
     : locators.filter((l) => l.id === activeId);
   /**
-   * 未保存行：**始终全描**（它们数量少，且刚采出来正是要看的时候）。
-   * 不做"只描选中的" —— 那会出现"采了 20 个只看见 1 个框"，
-   * 而人正需要一眼看出这批都圈了哪些。
+   * 未保存行：**和已保存行受同一个开关管**，关着时只描选中的那一条。
+   *
+   * ★ 上一版这里是"始终全描"，理由是"采集完看不见它们在哪"。实测代价：
+   *   开关关着（默认）点过一次采集之后，画布上从 S1 一直排到 S7，而面板上
+   *   「描框」明明是灰的 —— 报的就是这个"没选描框却自动描了框"。一处开关，
+   *   两种行为，用户只能得出结论"开关坏了"。
+   *
+   * ★ 所以开关是**唯一权威**：关着 = 只有选中的那条有框（已保存/未保存
+   *   一视同仁），开着 = 这块全部。
+   *
+   * ★ 而"采集完看不见"这个诉求由**采集动作本身**解决：`Pages.handleCollect`
+   *   成功后会把开关打开（见那里的注释）。人点了采集就是想看结果，
+   *   这是把他已经表达过的意图落实，不是替他做主。
    */
-  const stagedWanted = drafts.filter((s) => s && s.selector);
+  const stagedWanted = showAll
+    ? drafts.filter((s) => s && s.selector)
+    : drafts.filter((s) => s && s.selector && s.selector === stagedActive);
 
   /**
    * 编号 = 这一条在**完整列表**里的位置（1 起）。
@@ -107,6 +119,13 @@ export function LocatorOutline({
    *   编号的意义正是"框上的 7 = 列表里的第 7 行"。
    */
   const numOf = new Map(locators.map((l, i) => [l.id, i + 1]));
+  /**
+   * 未保存行的编号（负数，徽章上渲染成 S1/S2）也必须按**完整草稿列表**算。
+   *
+   * ★ 只按 `stagedWanted` 算的话，开关关着时那一批只有 1 个元素，它的徽章
+   *   永远是 `S1` —— 而列表里它是第 4 行。框上的号对不上行号，这层对照就废了。
+   */
+  const draftNum = new Map(drafts.map((s, i) => [s.selector, -(i + 1)]));
 
   // 依赖用字符串签名而不是数组本身：`locators`/`wanted` 每次渲染都是新数组，
   // 直接进依赖会每帧重标（几百个属性写），那是白白烧 CPU。
@@ -174,11 +193,11 @@ export function LocatorOutline({
           disabled: !l.enabled,
           num: numOf.get(l.id),
         })),
-        ...stagedWanted.map((s, i) => ({
+        ...stagedWanted.map((s) => ({
           id: `staged:${s.selector}`,
           selector: s.selector,
           disabled: false,
-          num: -(i + 1),
+          num: draftNum.get(s.selector),
           // 草稿标记：让描框层打 `data-tv-loc-draft`，样式上（虚线青色）
           // 和测试上（只数已保存框）都能把它和已保存的区分开
           draft: true,

@@ -478,11 +478,15 @@ def get_page_elements(page_key: str):
 
 
 @router.get("/pages/{page_key}/liveness")
-def get_page_liveness(page_key: str, archive_key: str = ""):
-    """这一页的已保存定位在**某份快照**上还指得准吗。
+def get_page_liveness(page_key: str, archive_key: str = "", region_id: str = ""):
+    """这一页（或**这一块**）的已保存定位在**某份快照**上还指得准吗。
 
     ``archive_key`` 不给就用这一页最新的归档。这是 ③（修复）的**检测**一步：
     只说"哪几条坏了、坏在哪"，**不自动改**任何东西。
+
+    ``region_id`` 给了就只查这块。界面面板是块尺度的（标题上的「定位 29」
+    就是这块的条数），结论也必须是块尺度的 —— 否则会出现"面板 7 条、
+    检查 75 条"这种两个都对却互相打脸的数字。
 
     ★ 为什么不做成自动修复：实测（75 条标注 / 426 候选池）位置类相似度
       在页面位移 400px 后只剩 40/75 能配对，而 class 权重几乎无区分力
@@ -495,7 +499,10 @@ def get_page_liveness(page_key: str, archive_key: str = ""):
     if not locators:
         return {
             "archive_key": archive_key,
+            "scope": "region" if region_id else "page",
+            "region_id": region_id,
             "total": 0,
+            "page_total": 0,
             "counts": {},
             "broken": [],
             "undetermined": [],
@@ -510,7 +517,7 @@ def get_page_liveness(page_key: str, archive_key: str = ""):
     if not target:
         raise NotFound("这一页还没有任何归档，无法检测")
 
-    return services_liveness.check_page(locators, target)
+    return services_liveness.check_page(locators, target, region_id=region_id.strip())
 
 
 def _latest_archive_for_page(page_key: str) -> str:

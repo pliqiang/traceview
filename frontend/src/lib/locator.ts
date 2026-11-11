@@ -79,6 +79,19 @@ function isDynamicClass(token: string): boolean {
 }
 
 /**
+ * 是不是**我们自己注入进 iframe** 的东西。
+ *
+ * ★ 必须挡掉：描框会往元素上写 `data-tv-loc` / `data-tv-loc-active` 等属性，
+ *   编号/探针会往 `<body>` 里插节点。生成器只要看见这些属性，就会产出
+ *   `[data-tv-loc]` 这种候选 —— 它在预览里"唯一命中"（因为描框关着时
+ *   全页面只有选中的那一个元素带这个属性），**拿出去一个都用不了**。
+ *
+ *   实测踩到：左导航第 1 条的候选里出现了 `[data-tv-loc]`，探针还给了绿勾。
+ *   一个恒亮的勾比没有勾更糟。
+ */
+const OUR_MARK_PATTERN = /data-tv[rl]?-|\.tvr-/;
+
+/**
  * 一条定位候选 + 它的置信度。
  *
  * ★ 为什么要多候选而不是只给一条：
@@ -239,6 +252,8 @@ export function locatorCandidates(el: Element): LocatorCandidate[] {
   const out: LocatorCandidate[] = [];
   for (const sel of raw) {
     if (!sel || seen.has(sel)) continue;
+    // ★ 自己注入的标记不当资产：它在预览里"唯一命中"，拿出去一个都用不了
+    if (OUR_MARK_PATTERN.test(sel)) continue;
     seen.add(sel);
     let ok = false;
     try {
@@ -271,6 +286,8 @@ export function locatorFor(el: Element): string {
     selectors: ["id", "attribute", "class", "tag", "nthoftype", "nthchild"],
     blacklist: [
       // 黑名单作用于整条候选选择器（库的语义），所以按类名模式给
+      // ★ 我们自己注入的属性/类（data-tv-loc 等）不属于页面，必须排除
+      OUR_MARK_PATTERN,
       ...DYNAMIC_CLASS_PATTERNS,
       ...Array.from(STATE_CLASS_WORDS).map((w) => new RegExp(`\\.${w}(?![\\w-])`, "i")),
     ],
@@ -294,7 +311,8 @@ export function locatorFor(el: Element): string {
 export function safeLocator(el: Element): string {
   try {
     const sel = locatorFor(el);
-    if (sel && !sel.includes(":scope")) return sel;
+    // ★ 命中我们自己注入的标记（`data-tv-loc` 等）等于给出一个只在预览里成立的定位
+    if (sel && !sel.includes(":scope") && !OUR_MARK_PATTERN.test(sel)) return sel;
   } catch {
     /* 落到下面 */
   }

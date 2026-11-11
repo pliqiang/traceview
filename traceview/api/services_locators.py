@@ -441,6 +441,31 @@ def _write(data: dict, path) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, path)
+    _refresh_page_counts(data.get("page_key"))
+
+
+def _refresh_page_counts(page_key: str | None) -> None:
+    """标注变了就重算 ``page.json`` 里的计数投影。
+
+    ★ 为什么必须做：左树的「N 条」读的是 ``page.json.locator_count``，
+      而它是**投影**。删了 75 条标注却不重算，树上就继续写着 75 ——
+      一个说得比事实多的数字，比没有更糟（用户会以为没删掉、再删一遍）。
+
+    ★ 为什么放这里（写入的唯一出口）而不是每个调用方各调一次：
+      `collect` / `delete_locator` / `orphan_regions` / `drop_archive_geometry`
+      都会改条数，漏一处就出现一个新的假数字。
+
+    ★ 延迟导入：`services_pages` 反过来要读 locators，模块级导入会成环。
+    """
+    if not page_key:
+        return
+    try:
+        from traceview.api import services_pages
+
+        services_pages.refresh_counts(str(page_key))
+    except Exception:  # noqa: BLE001
+        # 计数只是投影：重算失败不该让"写入标注"这件事失败
+        pass
 
 
 __all__ = [

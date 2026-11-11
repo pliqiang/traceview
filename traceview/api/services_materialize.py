@@ -68,9 +68,58 @@ RENDER_VERSION = "rebuild/1"
 _SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 
 
-def archive_key_for(trace_key: str, frame_id: str, seq: int) -> str:
+def archive_key_for(trace_key: str, frame_id: str, seq: int, phase: str = "") -> str:
+    """归档 key。
+
+    ★ 基础形式**不含 phase**，历史上就是这样，而且现存的归档全都按这个算法
+      落了盘 —— 改掉它等于让所有已归档的数据失联。所以基础形式保持原样。
+
+    ★ 但「基础 key」并**不唯一**：同一 (trace, frame, seq) 有 ``before`` 和
+      ``after`` 两份快照，它们会算出同一个 key。后果不是"命名不好看"，而是
+      **后一份静默覆盖前一份**，删除其中任一份就等于两份都没了 ——
+      实测把 trace 7 的 after@6（`1ab734c6c7317cb7`，真实归档）覆盖并删除过。
+
+      所以真正的唯一化放在 :func:`materialize` 里：先算基础 key，若它已被
+      另一相位占用，就用带 phase 的 key。见 ``_key_for_ref``。
+    """
     raw = f"{trace_key}|{frame_id}|{seq}".encode()
     return hashlib.sha256(raw).hexdigest()[:_ARCHIVE_KEY_LEN]
+
+
+def archive_key_for_phase(trace_key: str, frame_id: str, seq: int, phase: str) -> str:
+    """带相位的归档 key（只在基础 key 撞车时用）。
+
+    ★ 单独一个函数而不是给 ``archive_key_for`` 加参数了事：两者是**不同的
+      地址空间**，混在一起会让"这个 key 是怎么来的"无法回答。
+    """
+    raw = f"{trace_key}|{frame_id}|{seq}|{phase}".encode()
+    return hashlib.sha256(raw).hexdigest()[:_ARCHIVE_KEY_LEN]
+
+
+def _key_for_ref(trace_key: str, ref) -> str:
+    """给一份快照挑 key，必要时用带相位的形式避开撞车。
+
+    ★ 三种情况，必须分开处理（这是"顺手改成带 phase"会踩的坑）：
+
+    1. 基础 key **没有**归档 → 用它。保持与历史一致，新数据也走老地址。
+    2. 基础 key 有归档，且 manifest 记录的相位/seq **与本次相同** → 用它
+       （幂等：同一份快照重复物化得到同一个 key，不重复占盘）。
+    3. 基础 key 有归档，但它是**另一份**快照（相位不同）→ 用带相位的 key，
+       绝不覆盖。这一支就是上面说的那个真实数据损失。
+    """
+    base = archive_key_for(trace_key, ref.frame_id, ref.seq)
+    existing = _read_manifest(base)
+    if existing is None:
+        return base
+    same = (
+        str(existing.get("source_phase") or "") == str(ref.phase or "")
+        and int(existing.get("source_seq") or -1) == int(ref.seq)
+        and str(existing.get("source_frame_id") or "") == str(ref.frame_id)
+    )
+    if same:
+        return base
+    # 撞车：换到带相位的地址（同样幂等）
+    return archive_key_for_phase(trace_key, ref.frame_id, ref.seq, str(ref.phase or ""))
 
 
 # ---------------------------------------------------------------------------
@@ -182,7 +231,7 @@ def materialize(
     # 拿它当页面身份，整份 trace 的所有快照都会被归到第一页。
     if action is None and ref.call_id:
         action = index_db.get_action(trace_id, ref.call_id)
-    archive_key = archive_key_for(trace_key, ref.frame_id, ref.seq)
+    archive_key = _key_for_ref(trace_key, ref)
 
     # 幂等：已归档过就返回既有 manifest（不重算、不重复占盘）
     existing = _read_manifest(archive_key)

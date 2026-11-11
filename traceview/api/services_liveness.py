@@ -44,13 +44,24 @@ STATUS_OK = "ok"
 
 
 def check_page(
-    locators: list[dict], archive_key: str, *, cache=None
+    locators: list[dict], archive_key: str, *, region_id: str = "", cache=None
 ) -> dict:
     """在一份归档上逐条检查已保存的定位。
 
     返回每个结果的**明细**，不做汇总分数 —— 汇总会掩盖"哪几条坏了"，
     而人需要的是具体条目。
+
+    ★ ``region_id`` 给了就只查这块（界面默认就是这么调的）：面板是块尺度的，
+      结论也必须是块尺度的 —— 上一版面板标题写「定位 7」、横幅写「全部 75 条
+      都还能对上」，用户的第一反应是"我哪来的 75 条"。采集在切块内，
+      验证也在切块内，尺度必须一致。
+
+    ★ 不传 ``region_id`` 仍然是整页检查（MCP / 巡检用），响应里的 ``scope``
+      会明说是哪一种 —— 两种尺度不许长得一样。
     """
+    total_all = len(locators)
+    if region_id:
+        locators = [l for l in locators if str(l.get("region_id") or "") == region_id]
     tree = cache or services_fingerprint.TreeCache()
     rows: list[dict] = []
     counts = {
@@ -141,7 +152,12 @@ def check_page(
 
     return {
         "archive_key": archive_key,
+        # 尺度必须自报：块检查与整页检查的数字长得一样，混了就成了假指标
+        "scope": "region" if region_id else "page",
+        "region_id": region_id,
         "total": len(locators),
+        # 整页一共多少条（块检查时用来说明"这只是其中一段"；整页检查时 == total）
+        "page_total": total_all,
         "counts": counts,
         # ★ 只有前三类是"真的坏了"；unsupported 是"我们判不了"，分开列，
         #   否则一次 DOM 读失败会被读成"页面全改版了"。
