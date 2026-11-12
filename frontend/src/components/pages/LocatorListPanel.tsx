@@ -269,6 +269,7 @@ export function LocatorListPanel({
   onSelectStaged,
   onDropStaged,
   onClose,
+  revealDrafts = 0,
   outlineAll,
   onToggleOutlineAll,
   outlineNote,
@@ -310,6 +311,17 @@ export function LocatorListPanel({
   onDropStaged?: (item: StagedLocator) => void;
   /** 关闭这个面板（由容器提供；不传就不显示 ×）。 */
   onClose?: () => void;
+  /**
+   * 「把第一条草稿滚进视野」的信号（nonce，值变化即触发）。
+   *
+   * ★ 为什么需要它：列表现在是**已保存在前、草稿在后**（用户第 1 点）。
+   *   已保存定位多的时候（30 条以上），新采的草稿仍在下方看不见 ——
+   *   那就把"采集完什么都看不见"这个已经修过的问题又放回来了。
+   *   `handleCollect` 每次采集成功递增这个值，这里就滚一次。
+   *
+   * ★ 用 nonce 而不是布尔：连续采两次都要滚，布尔值第二次不会变化。
+   */
+  revealDrafts?: number;
   /** 是否给这块的**全部**定位描框；不传就不显示这个开关。 */
   outlineAll?: boolean;
   onToggleOutlineAll?: () => void;
@@ -372,6 +384,19 @@ export function LocatorListPanel({
     if (!activeId) return;
     refs.current.get(activeId)?.scrollIntoView({ block: "nearest" });
   }, [activeId]);
+
+  /**
+   * 采集成功后把**第一条草稿**滚进视野。
+   *
+   * ★ 只在 `revealDrafts` 真的变化时滚（0 是初始值，进面板不滚 ——
+   *   那时候没有草稿，滚一下只会让列表莫名跳一下）。
+   * ★ `block: "nearest"`：已经在视野里就不动，避免"点一次采集画面跳一下"。
+   */
+  const firstDraftRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!revealDrafts) return;
+    firstDraftRef.current?.scrollIntoView({ block: "nearest" });
+  }, [revealDrafts]);
 
   return (
     <PanelShell
@@ -512,100 +537,20 @@ export function LocatorListPanel({
       ) : null}
       <div className="p-1">
         {/*
-          ★ 未保存行（`staged`）和已保存行**走同一个列表**，不另起一个盒子。
+          ★★ 顺序：**已保存 → 未保存**（用户第 1 点）。
 
-            旧版把采集结果关进一个虚线小框，人得先在小框里挨个起名、再点
-            那个「保存 N」才看到它们变成正常的行 —— 从"点采集"到"看见"中间
-            隔了一层界面。现在采集结果直接成行（带「未保存」标记），点行进
-            详情列填名字，在详情列点保存才写库。
+            原来 `drafts` 在前、`locators` 在后。只有 1 条已保存定位的块上
+            点一次「采集」，46 条草稿全部插到它前面 —— 人写的那条被挤到第
+            47 位，而面板只有 300px 高，直接看不见。用户的原话是
+            「采集将我编写的定位置于最下方了」。
 
-          ★ 仍然**不自动落盘**：`staged` 只是内存里的候选。这条没有变，变的
-            只是它长在哪儿 —— 没名字的条目等于"我点过一次采集按钮"，
-            真实数据里 75 条 name 全空的标注就是这么来的。
-
-          ★ 也不再有"填了名字才显示保存"：现在保存是**一条一条**的，
-            在详情列里，和编辑已有定位是同一套动作。
+            ★ 「已保存是人的判断，草稿是系统的提议」：判断先于提议。
+              草稿再多也不该把已有资产顶出视野。
+            ★ 画布徽章的编号与这个顺序**无关**（`LocatorOutline` 里已保存
+              1..N、草稿 S1..Sn 各算一套），换序不会造成「框上的号 ≠ 列表的号」。
+            ★ 草稿仍然看得见：`revealDrafts` 变化时把它滚进视野，
+              不必再靠「排在最前面」来保证可见性。
         */}
-        {drafts.map((item, di) => {
-          const on = item.selector === stagedOn;
-          return (
-            /*
-              ★ 外壳是 div、里面两个平级 button：行主体（选中）+ 丢弃。
-                嵌成 button 套 button 语义上就错了（读屏/Tab 当成一件事），
-                且丢弃会冒泡触发一次"选中"。
-            */
-            <div
-              key={`staged:${item.selector}`}
-              data-tv-staged={item.selector}
-              data-tv-staged-active={on ? "1" : "0"}
-              className={
-                panelRowClass(
-                on,
-                "mb-0.5 items-start border border-dashed border-primary/50 [background-clip:padding-box]",
-              )
-              }
-            >
-              <button
-                type="button"
-                onClick={() => onSelectStaged?.(item)}
-                title={`还没保存 · 点它填名字并在详情列保存 · ${item.selector}`}
-                className="flex min-w-0 flex-1 items-start gap-1.5 text-left"
-              >
-                {/*
-                  序号位放 **`S` 编号**（`S1`/`S2`…），**和画布上描框的徽章是同一个值**
-                  （`LocatorOutline` 里 `draftNum` 也按完整草稿列表算 `-(i+1)`）。
-
-                  ★ 这里曾经留空过（为了和已保存行长得一模一样）：结果采集完
-                    29 条草稿，列表里一行编号都没有，用户只能说"没有 id 显示"。
-                    形状统一 ≠ 信息缺失 —— 槽位、字号、底色和已保存行完全一致，
-                    只有前缀字母不同，既保住了统一，也保住了"框上的号 = 列表的号"。
-                  ★ 不加「新」徽章：那是另一种长相；`S` 前缀已经把"还没入库"说清了。
-                */}
-                <span
-                  data-tv-staged-num={di + 1}
-                  className={
-                    "mono mt-0.5 flex h-4 w-6 shrink-0 items-center justify-center " +
-                    "rounded-sm text-[10px] font-semibold tabular-nums " +
-                    (on ? "bg-primary text-primary-foreground" : "bg-accent text-muted-foreground")
-                  }
-                >
-                  S{di + 1}
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="flex items-baseline gap-1">
-                    <span className="mono shrink-0 rounded bg-accent px-1 text-[10px] leading-4 text-muted-foreground">
-                      {item.tag || "?"}
-                    </span>
-                    <span
-                      className={
-                        "min-w-0 flex-1 truncate leading-4 " +
-                        (item.name ? "text-foreground" : "italic text-faint-foreground")
-                      }
-                    >
-                      {item.name || item.text || "未命名"}
-                    </span>
-                  </span>
-                  <span className="mono block truncate text-[10px] leading-4 text-faint-foreground">
-                    {item.selector}
-                  </span>
-                </span>
-              </button>
-              {/* 丢弃：未保存的东西删掉就是删掉，没有确认、也不落盘 */}
-              {onDropStaged ? (
-                <button
-                  type="button"
-                  data-tv-staged-drop={item.selector}
-                  disabled={stagesaving}
-                  onClick={() => onDropStaged(item)}
-                  className="mt-0.5 shrink-0 rounded px-1 text-[10px] leading-4 text-faint-foreground hover:bg-accent hover:text-danger disabled:opacity-40"
-                  title="丢弃这一条（它还没写进 locators.json）"
-                >
-                  ×
-                </button>
-              ) : null}
-            </div>
-          );
-        })}
         {loading ? (
           <div className="flex items-center justify-center py-6">
             <Loader2 className="h-3.5 w-3.5 animate-spin text-faint-foreground" />
@@ -613,11 +558,12 @@ export function LocatorListPanel({
         ) : locators.length === 0 && drafts.length === 0 ? (
           <p className="px-2 py-3 text-2xs leading-relaxed text-faint-foreground">{emptyHint}</p>
         ) : (
-          locators.map((loc, i) => {
-            const active = loc.id === activeId;
-            const live = liveById.get(loc.id);
-            const view = live ? LIVENESS_VIEW[live.status] : null;
-            return (
+          <>
+            {locators.map((loc, i) => {
+              const active = loc.id === activeId;
+              const live = liveById.get(loc.id);
+              const view = live ? LIVENESS_VIEW[live.status] : null;
+              return (
               <button
                 key={loc.id}
                 ref={(el) => {
@@ -736,7 +682,105 @@ export function LocatorListPanel({
                 </span>
               </button>
             );
-          })
+          })}
+
+        {/*
+          ★ 未保存行（`staged`）和已保存行**走同一个列表**，不另起一个盒子。
+
+            旧版把采集结果关进一个虚线小框，人得先在小框里挨个起名、再点
+            那个「保存 N」才看到它们变成正常的行 —— 从"点采集"到"看见"中间
+            隔了一层界面。现在采集结果直接成行（带「未保存」标记），点行进
+            详情列填名字，在详情列点保存才写库。
+
+          ★ 仍然**不自动落盘**：`staged` 只是内存里的候选。这条没有变，变的
+            只是它长在哪儿 —— 没名字的条目等于"我点过一次采集按钮"，
+            真实数据里 75 条 name 全空的标注就是这么来的。
+
+          ★ 也不再有"填了名字才显示保存"：现在保存是**一条一条**的，
+            在详情列里，和编辑已有定位是同一套动作。
+        */}
+        {drafts.map((item, di) => {
+          const on = item.selector === stagedOn;
+          return (
+            /*
+              ★ 外壳是 div、里面两个平级 button：行主体（选中）+ 丢弃。
+                嵌成 button 套 button 语义上就错了（读屏/Tab 当成一件事），
+                且丢弃会冒泡触发一次"选中"。
+            */
+            <div
+              key={`staged:${item.selector}`}
+              data-tv-staged={item.selector}
+              data-tv-staged-active={on ? "1" : "0"}
+              ref={di === 0 ? firstDraftRef : undefined}
+              className={
+                panelRowClass(
+                on,
+                "mb-0.5 items-start border border-dashed border-primary/50 [background-clip:padding-box]",
+              )
+              }
+            >
+              <button
+                type="button"
+                onClick={() => onSelectStaged?.(item)}
+                title={`还没保存 · 点它填名字并在详情列保存 · ${item.selector}`}
+                className="flex min-w-0 flex-1 items-start gap-1.5 text-left"
+              >
+                {/*
+                  序号位放 **`S` 编号**（`S1`/`S2`…），**和画布上描框的徽章是同一个值**
+                  （`LocatorOutline` 里 `draftNum` 也按完整草稿列表算 `-(i+1)`）。
+
+                  ★ 这里曾经留空过（为了和已保存行长得一模一样）：结果采集完
+                    29 条草稿，列表里一行编号都没有，用户只能说"没有 id 显示"。
+                    形状统一 ≠ 信息缺失 —— 槽位、字号、底色和已保存行完全一致，
+                    只有前缀字母不同，既保住了统一，也保住了"框上的号 = 列表的号"。
+                  ★ 不加「新」徽章：那是另一种长相；`S` 前缀已经把"还没入库"说清了。
+                */}
+                <span
+                  data-tv-staged-num={di + 1}
+                  className={
+                    "mono mt-0.5 flex h-4 w-6 shrink-0 items-center justify-center " +
+                    "rounded-sm text-[10px] font-semibold tabular-nums " +
+                    (on ? "bg-primary text-primary-foreground" : "bg-accent text-muted-foreground")
+                  }
+                >
+                  S{di + 1}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-baseline gap-1">
+                    <span className="mono shrink-0 rounded bg-accent px-1 text-[10px] leading-4 text-muted-foreground">
+                      {item.tag || "?"}
+                    </span>
+                    <span
+                      className={
+                        "min-w-0 flex-1 truncate leading-4 " +
+                        (item.name ? "text-foreground" : "italic text-faint-foreground")
+                      }
+                    >
+                      {item.name || item.text || "未命名"}
+                    </span>
+                  </span>
+                  <span className="mono block truncate text-[10px] leading-4 text-faint-foreground">
+                    {item.selector}
+                  </span>
+                </span>
+              </button>
+              {/* 丢弃：未保存的东西删掉就是删掉，没有确认、也不落盘 */}
+              {onDropStaged ? (
+                <button
+                  type="button"
+                  data-tv-staged-drop={item.selector}
+                  disabled={stagesaving}
+                  onClick={() => onDropStaged(item)}
+                  className="mt-0.5 shrink-0 rounded px-1 text-[10px] leading-4 text-faint-foreground hover:bg-accent hover:text-danger disabled:opacity-40"
+                  title="丢弃这一条（它还没写进 locators.json）"
+                >
+                  ×
+                </button>
+              ) : null}
+            </div>
+          );
+        })}
+          </>
         )}
       </div>
     </PanelShell>

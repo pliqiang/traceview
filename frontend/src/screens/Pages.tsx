@@ -55,7 +55,7 @@ import { readNum, writeNum } from "@/lib/memory";
 import type { LocatorMarkResult, ProbeResult } from "@/lib/preview/target-outline";
 import { iframeDocument, parsePlaywrightSelector, queryInDocumentTree } from "@/lib/preview/target-outline";
 import { locatorCandidates, type LocatorCandidate } from "@/lib/locator";
-import { suggestTemplate, type TemplateSuggestion } from "@/lib/template-locator";
+import { suggestTemplate, templateElements, type TemplateSuggestion } from "@/lib/template-locator";
 import { num } from "@/lib/format";
 import {
   boxOf,
@@ -69,6 +69,7 @@ import {
   REGION_LABEL,
   regionKind,
   regionSignature,
+  splitCollected,
   stableSelector,
   type RegionTarget,
 } from "@/lib/regions";
@@ -255,6 +256,14 @@ export function Pages() {
    *   就是这么来的。所以界面不自动落盘，但不落盘 ≠ 要藏在另一个盒子里。
    */
   const [staged, setStaged] = useState<StagedLocator[]>([]);
+  /**
+   * 采集成功的计数器（nonce），传给列表的 `revealDrafts`。
+   *
+   * ★ 列表现在是**已保存在前、草稿在后**（用户第 1 点）。已保存定位多的时候，
+   *   新采的草稿仍在下方看不见 —— 靠这个信号把第一条草稿滚进视野。
+   * ★ 用递增数字而不是布尔：连着采两次都要滚，布尔第二次不会变化。
+   */
+  const [collectTick, setCollectTick] = useState(0);
   /** 当前在详情列里编辑的那条未保存行（按 selector 指认，它还没有 id）。 */
   const [stagedActive, setStagedActive] = useState<string | null>(null);
   /**
@@ -1256,12 +1265,71 @@ export function Pages() {
       window.setTimeout(() => setCollectNote(null), 2600);
       return;
     }
+
+    /*
+      ★★ 去重分两层，**必须先按元素身份、再按 selector 字符串**。
+
+        用户第 2 点：「我这已经匹配元素了，匹配上的应该就不进行采集了吧？
+        需要去重吧？」—— 实测确认这是真问题：
+        · 真实归档 4c9bc87e 上，这块的采集候选 46 个；
+        · 其中 **10 个**正是那条模板覆盖的 `div.file-name` 一族
+          （V11 / V9 / V8 / 信创V8 / V10 / 开放平台 / V12 / License平台 /
+          服务平台 / 其他版本）。
+
+        为什么旧去重拦不住：它只比 `selector` **字符串**，而那 10 个候选的
+        身份 selector 是 `div:nth-of-type(2) > div:nth-of-type(1) > …`
+        这种 nth 链，和已保存那条的 selector 不相等 → 全部当成新元素。
+
+      ★ 覆盖集合的三部分，缺一层就会漏：
+        ① 已保存定位自己那个元素；
+        ② 已保存定位**带模板时覆盖的整族** —— 一条模板已经声明"这 10 行
+           是同一族"，再各采一条单元素定位，等于把同一件事说 11 遍；
+        ③ 本次已采的草稿。
+
+      ★ 模板解析失败（表达式无效 / 没有 DOM）时该条模板不参与覆盖集合，
+        不让一次解析失败把整次采集废掉 —— 代价是那几个元素会被采进来，
+        那比"什么都采不到"好。
+    */
+    const covered = new Set<Element>();
+    let coveredByLocator = 0;
+    let coveredByTemplate = 0;
+    for (const l of regionLocators) {
+      const parsed = parsePlaywrightSelector(l.selector);
+      if (!parsed) continue;
+      const el = queryInDocumentTree(doc, parsed);
+      if (el) {
+        covered.add(el);
+        coveredByLocator += 1;
+      }
+      if (l.template) {
+        const family = templateElements(doc, l.template);
+        // 整族里已经计入 locator 的那个不重复计数，只数**额外的**成员
+        for (const f of family) {
+          if (!covered.has(f)) coveredByTemplate += 1;
+          covered.add(f);
+        }
+      }
+    }
+    for (const s of staged) {
+      const parsed = parsePlaywrightSelector(s.selector);
+      if (!parsed) continue;
+      const el = queryInDocumentTree(doc, parsed);
+      if (el) covered.add(el);
+    }
+
+    const { fresh: byElement, skipped: dupElement } = splitCollected(items, covered);
+
+    /*
+      ★ 第二层：selector 字符串。留着它是为了兜住"同一 selector 出现两次"
+        （理论上 `elementsInRegion` 内部已用 `seen` 去过，但那条去重只在
+        单次调用内有效；跨次采集仍可能撞上）。
+    */
     const known = new Set(regionLocators.map((l) => l.selector));
     const alreadyStaged = new Set(staged.map((s) => s.selector));
     const fresh: StagedLocator[] = [];
     let dupSaved = 0;
     let dupStaged = 0;
-    for (const it of items) {
+    for (const it of byElement) {
       if (known.has(it.selector)) {
         dupSaved += 1;
         continue;
@@ -1284,13 +1352,17 @@ export function Pages() {
       });
     }
     if (fresh.length === 0) {
-      // ★ 全被丢掉时要说清为什么，否则"点了采集什么都没发生"最难查。
+      // ★ 全被丢掉时要说清为什么，且**分档说** —— 用户点采集是想确认
+      //   "我这条模板是不是真的覆盖了那些行"，笼统一句"没有新元素"回答不了。
+      const why: string[] = [];
+      if (coveredByTemplate) why.push(`${coveredByTemplate} 个已被模板覆盖`);
+      if (coveredByLocator) why.push(`${coveredByLocator} 个已有定位`);
+      if (dupElement.length) why.push(`${dupElement.length} 个与已有元素重合`);
+      if (dupSaved + dupStaged) why.push(`${dupSaved + dupStaged} 个已在列表里`);
       setCollectNote(
-        `没有新元素：${items.length} 个都在列表里了（已保存 ${dupSaved} 个` +
-          (dupStaged ? `、本次已采 ${dupStaged} 个` : "") +
-          "）",
+        `没有新元素：${items.length} 个都已被覆盖${why.length ? `（${why.join("、")}）` : ""}`,
       );
-      window.setTimeout(() => setCollectNote(null), 4000);
+      window.setTimeout(() => setCollectNote(null), 5000);
       return;
     }
     setStaged((prev) => [...prev, ...fresh]);
@@ -1304,12 +1376,20 @@ export function Pages() {
 
         所以：开关只由人点。采集的回执里如实说"关着"，并指出打开的位置。
     */
+    const skippedParts: string[] = [];
+    if (coveredByTemplate) skippedParts.push(`${coveredByTemplate} 个已被模板覆盖`);
+    if (coveredByLocator) skippedParts.push(`${coveredByLocator} 个已有定位`);
+    if (dupElement.length) skippedParts.push(`${dupElement.length} 个与已有元素重合`);
+    if (dupSaved + dupStaged) skippedParts.push(`${dupSaved + dupStaged} 个已在列表里`);
     setCollectNote(
-      `采集到 ${fresh.length} 个新元素（跳过已存在的 ${dupSaved + dupStaged} 个）· ` +
-        "点一条填名字，在详情列保存才写入" +
+      `采集到 ${fresh.length} 个新元素` +
+        (skippedParts.length ? `（跳过 ${skippedParts.join("、")}）` : "") +
+        " · 点一条填名字，在详情列保存才写入" +
         (outlineAll ? "" : " · 描框关着，点「描框」才在画布上圈出来"),
     );
-    window.setTimeout(() => setCollectNote(null), 4500);
+    window.setTimeout(() => setCollectNote(null), 5500);
+    // ★ 草稿排在已保存行之后，长列表里可能看不见 → 让列表把它滚进视野
+    setCollectTick((n) => n + 1);
   };
 
   /** 点一条未保存行：选中它并让详情列编辑它。 */
@@ -2467,6 +2547,7 @@ export function Pages() {
                       staged={staged}
                       stagedActive={stagedActive}
                       stagesaving={collect.isPending || patchLocator.isPending}
+                      revealDrafts={collectTick}
                       onSelect={selectLocator}
                       onCollect={handleCollect}
                       onSelectStaged={selectStaged}
@@ -2509,6 +2590,7 @@ export function Pages() {
                       staged={staged}
                       stagedActive={stagedActive}
                       stagesaving={collect.isPending || patchLocator.isPending}
+                      revealDrafts={collectTick}
                       onSelect={selectLocator}
                       onCollect={handleCollect}
                       onSelectStaged={selectStaged}

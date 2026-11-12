@@ -685,6 +685,36 @@ function readValueFrom(
 }
 
 /**
+ * 一条模板**覆盖了哪些元素**（不取值、不过滤正则）。
+ *
+ * ★ 用途：采集去重。用户第 2 点：「我这已经匹配元素了，匹配上的应该就
+ *   不进行采集了吧？」—— 一条模板声明了"这几行是同一族"，那它们就已经
+ *   被这条资产表达过了，再各采一条单元素定位，等于把同一件事说 11 遍。
+ *   实测（真实归档 4c9bc87e）：采集候选 46 个，其中 10 个正是这一族。
+ *
+ * ★ 用**派生**的 base（`composeTemplate`），不用 `fields.base`：
+ *   持久化的 base 可能是上一次保存的旧值（改完表达式还没保存时），
+ *   拿旧 base 算覆盖集合会漏掉或错算，而那直接决定"采不采"。
+ *
+ * ★ 求不出来就返回空数组，**不抛**：一次模板解析失败不该让整次采集失败。
+ *   代价是这几个元素会被采进来 —— 那比"一次解析失败导致什么都采不到"好。
+ */
+export function templateElements(doc: Document | null, fields: TemplateFields): Element[] {
+  if (!doc) return [];
+  const composed = composeTemplate(fields.expression, fields.variable);
+  if (!composed.ok) return [];
+  const result = evaluateAll(doc, {
+    kind: composed.syntax,
+    query: composed.syntax === "xpath"
+      ? composed.base.replace(/^xpath=/i, "")
+      : composed.base,
+    nth: null,
+    inFrame: false,
+  });
+  return result.ok ? result.elements : [];
+}
+
+/**
  * 在当前快照上验一遍：这个模板到底命中了谁、每个实例取到的值是什么。
  *
  * ★ 复用 `evaluateAll` / `isElementVisible`（描框层已有的求值器与可见性判据），

@@ -111,6 +111,75 @@ def _run() -> int:
             if note.count() > 0:
                 print(f"       回执：{note.first.inner_text()[:200]}")
 
+            # ---------------------------------------------------------
+            # ★★ 用户第 1 点：「采集将我编写的定位置于最下方了」。
+            #
+            #   根因是列表先渲染 drafts 再渲染 locators：46 条草稿全部插到
+            #   已保存那条前面，而面板只有 300px 高，它直接被挤出视野。
+            # ---------------------------------------------------------
+            print("== 2a. 采集后已保存行仍排在前面（用户第 1 点）==")
+            order = page.evaluate(
+                """() => {
+                    const rows = [...document.querySelectorAll(
+                        '[data-tvr-locator], [data-tv-staged]')];
+                    return {
+                        first: rows.length ? (rows[0].hasAttribute('data-tvr-locator')
+                            ? 'saved' : 'staged') : null,
+                        kinds: rows.slice(0, 3).map(r => r.hasAttribute('data-tvr-locator')
+                            ? 'saved' : 'staged'),
+                        savedIdx: rows.findIndex(r => r.hasAttribute('data-tvr-locator')),
+                        stagedIdx: rows.findIndex(r => r.hasAttribute('data-tv-staged')),
+                        total: rows.length,
+                    };
+                }"""
+            )
+            ok(order["first"] == "saved",
+               "★★ 第一条是已保存的定位（不是草稿）", str(order))
+            ok(order["savedIdx"] == 0,
+               "★★ 已保存定位排在索引 0（我的定位没被顶下去）", str(order))
+            ok(order["stagedIdx"] > order["savedIdx"],
+               "★ 草稿都排在已保存行之后", str(order))
+
+            # ---------------------------------------------------------
+            # ★★ 用户第 2 点：「我这已经匹配元素了，匹配上的应该就不进行
+            #   采集了吧？需要去重吧？」
+            #
+            #   实测：模板覆盖 10 个 div.file-name，旧去重只比 selector 字符串
+            #   拦不住（身份 selector 是 nth 链），于是这 10 行被重复采。
+            # ---------------------------------------------------------
+            print("== 2b. 模板已覆盖的元素不再被采集（用户第 2 点）==")
+            dedup = page.evaluate(
+                """() => {
+                    const draftTexts = [...document.querySelectorAll('[data-tv-staged]')]
+                        .map(r => (r.innerText || ''));
+                    const body = document.body.innerText || '';
+                    return {
+                        draftCount: draftTexts.length,
+                        // 族成员的文本：它们**不该**出现在草稿行里
+                        hasV9: draftTexts.some(t => t.includes('V9')),
+                        hasXinchuangV8: draftTexts.some(t => t.includes('信创V8')),
+                        hasLicense: draftTexts.some(t => t.includes('License平台')),
+                        noteHasSkip: /跳过|已被模板覆盖|已被覆盖/.test(body),
+                    };
+                }"""
+            )
+            ok(dedup["draftCount"] > 0, "采集确实产出了草稿", str(dedup))
+            ok(not dedup["hasV9"] and not dedup["hasXinchuangV8"] and not dedup["hasLicense"],
+               "★★ 模板覆盖的族成员没有被重复采成草稿", str(dedup))
+            ok(dedup["noteHasSkip"],
+               "★ 回执说明跳过了多少（不是静默丢弃）", str(dedup))
+
+            # 再点一次采集：全都已覆盖，草稿数不该再涨
+            print("== 2c. 再采一次：草稿数不增 ==")
+            before_again = dedup["draftCount"]
+            collect.first.click()
+            page.wait_for_timeout(2500)
+            again = page.evaluate(
+                "() => document.querySelectorAll('[data-tv-staged]').length"
+            )
+            ok(again == before_again,
+               "★★ 二次采集不产生新的重复草稿", f"{before_again} → {again}")
+
             staged = page.locator("[data-tv-staged-unsaved]")
             # ★ 详情列默认**收起**（四列全开会把画布压到 43%），所以
             #   「未保存」标记此刻不在 DOM 里 —— 必须先点列表行把它打开。

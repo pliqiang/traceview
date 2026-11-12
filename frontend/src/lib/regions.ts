@@ -578,6 +578,20 @@ export interface CollectCandidate {
   tag: string;
   text: string;
   local_box: { x: number; y: number; w: number; h: number };
+  /**
+   * 这个候选对应的**真实元素**。
+   *
+   * ★ 只给 `handleCollect` 在内存里做去重用，**不进 `StagedLocator`、不落盘**：
+   *   它是活 DOM 节点，跨快照没有意义，序列化出去只是一坨无用字段。
+   *
+   * ★ 为什么必须有它（用户第 2 点）：现有去重只比 `selector` **字符串**。
+   *   模板覆盖的 10 个 `div.file-name` 行，身份 selector 是
+   *   `div:nth-of-type(2) > div:nth-of-type(1) > …` 这种 nth 链，
+   *   和已保存那条的 selector 不相等 → 全部被当成新元素重新采一遍。
+   *   实测（真实归档 4c9bc87e）：候选 46 个，其中 **10 个与模板集合是
+   *   同一批元素**。字符串相等判不出这件事，元素身份 `===` 才行。
+   */
+  el: Element;
 }
 
 const INTERACTIVE = new Set(["a", "button", "input", "img", "select", "textarea", "label"]);
@@ -691,7 +705,57 @@ export function elementsInRegion(doc: Document, box: RegionBox, limit = 128): Co
         w: Math.round(r.width),
         h: Math.round(r.height),
       },
+      el,
     });
   }
   return out;
+}
+
+/**
+ * 把采集候选切成「真正新的」和「已覆盖的」—— 按**元素身份**，不是字符串。
+ *
+ * ★ 为什么单独抽成纯函数（而不是写在 `handleCollect` 里）：
+ *   它可以被真实浏览器脚本直接断言（真实文档 + 真实元素），
+ *   而不是只能靠点 UI 去间接验证。上一轮"采集到 10 个重复"这件事
+ *   在 UI 上表现为"列表里多了 10 行"，很难一眼认出是哪 10 个。
+ *
+ * ★ `covered` 里必须包含**模板覆盖的整族**，不只是已保存定位自己那一个元素。
+ *   用户第 2 点的原话：「我这已经匹配元素了，匹配上的应该就不进行采集了吧？」
+ *   —— 一条模板声明了"这 10 行是同一族"，那它们就已经被这条资产表达过了，
+ *   再各采一条单元素定位，等于把同一件事说 11 遍。
+ *
+ * ★ 只按元素身份去重，**不**按 `locator`/文本去重：两个不同元素完全可能
+ *   有相同文本（列表里两行都叫「-」），那是两行、不是重复。
+ */
+export function splitCollected<T extends { el: Element }>(
+  cands: T[],
+  covered: Set<Element> | Iterable<Element>,
+): { fresh: T[]; skipped: T[] } {
+  /*
+    ★ 必须**复制**一份，不能直接拿 `covered` 当工作集。
+
+      上一版写的是 `const seen = covered instanceof Set ? covered : new Set(covered)`，
+      然后在循环里 `seen.add(...)` —— 于是调用方传进来的集合被**就地改写**了。
+      实测代价：验证脚本想事后用同一个 `covered` 判断"新草稿里有没有混进族成员"，
+      结果因为集合已经被塞满了全部候选，过滤出来的"命中"是假的
+      （`freshHasFamilyText` 把 36 个全列了出来，而真正的族成员只有 10 个）。
+
+      这类"函数偷偷改了参数"的 bug 在生产代码里同样会咬人：`handleCollect`
+      先构造覆盖集合、再做别的事，中间这个集合已经不等于它本来的含义了。
+  */
+  const seen = new Set<Element>(covered);
+  const fresh: T[] = [];
+  const skipped: T[] = [];
+  for (const c of cands) {
+    // ★ 同一批里两个候选指向同一元素（不同 selector 写法）也只留一条 ——
+    //   否则草稿列表会出现两行指向同一个元素，保存后是两条冗余资产。
+    //   所以"检查"和"登记"是同一个 `seen`：既吃已覆盖集合，也吃本批已收的。
+    if (seen.has(c.el)) {
+      skipped.push(c);
+      continue;
+    }
+    seen.add(c.el);
+    fresh.push(c);
+  }
+  return { fresh, skipped };
 }

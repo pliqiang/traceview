@@ -69,6 +69,14 @@ def main() -> int:
                     run("verify_template_expressions",
                         [sys.executable, "scripts/verify_template_expressions.py"], ROOT)))
 
+    # ★ 采集去重：用户明确要求"已经匹配上的不要再采一遍"。
+    #   它和模板的取值绑定**不是同一件事**，所以单独一个脚本 ——
+    #   在 `verify_template_expressions` 里塞进去会让那个脚本名不副实。
+    #   用真实归档 + 真实元素身份，不是字符串匹配（字符串匹配会给出假结论）。
+    results.append(("采集去重（模板整族不重复采）",
+                    run("verify_collect_dedup",
+                        [sys.executable, "scripts/verify_collect_dedup.py"], ROOT)))
+
     # ★ 反向验证也进总闸：断言"能变红"这件事本身必须每次都被检查，
     #   否则某天有人把守卫改松了，正向测试照样全绿。
     results.append(("反向验证（改坏必须变红）",
