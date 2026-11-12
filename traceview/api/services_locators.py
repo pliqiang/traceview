@@ -47,6 +47,7 @@ from typing import Any
 from fastapi import HTTPException
 
 from traceview.api import services_regions
+from traceview.api.locks import page_lock
 from traceview.store import layout
 
 LOCATORS_VERSION = "locators/2"
@@ -63,6 +64,24 @@ ACTORS = frozenset({"human", "mcp", "http", "migrate"})
 
 def _bad(message: str) -> HTTPException:
     return HTTPException(status_code=422, detail=message)
+
+
+def _locked(page_key: str):
+    """本模块所有写路径的统一入口锁。
+
+    ★ 为什么是函数而不是每个函数各写一遍 ``with page_lock(...)``：
+      ``locators.json`` 的写入形态是"读整份 → 改 → 整份覆盖"
+      （:func:`_write`），所以**锁必须包住整段**。只锁 ``_write`` 等于白锁：
+      两个线程各自读到同一份旧数据，然后依次覆盖，最终只剩后写的那个 ——
+      而那正是这个锁要解决的问题。
+
+    ★ 为什么放在锁内 ``_write`` 还会调 ``_refresh_page_counts``：
+      那个函数会经 ``services_pages.refresh_counts`` 再写一次 ``page.json``。
+      它与本函数持的是**同一把** ``page_key`` 锁（``RLock``，同线程可重入），
+      所以计数投影与标注文件在同一个临界区里，不会出现"标注写完了、
+      计数还是旧的"这个中间态。
+    """
+    return page_lock(page_key)
 
 
 def _int(value: Any, what: str, *, minimum: int, maximum: int) -> int:
@@ -218,7 +237,20 @@ def collect(
 
     ★ 采集**只补事实**（selector/tag/text/局部坐标），不动人填的 name/desc/note；
     也不删除本次没传的旧标注 —— 那会让"这次只挑了 2 个"变成"删掉其余 30 个"。
+
+    ★ 锁包住**整段「读 → 算 → 写」**（见 :func:`_locked` 的说明），不是只包
+    ``_write``。``_region_of`` 放在锁内：它读的是 ``regions.json``，
+    而 ``save_regions`` 会同时改那一份 —— 在锁外读等于拿一份可能正在被
+    整份覆盖的数据去算页面坐标。
     """
+    with _locked(page_key):
+        return _collect_locked(page_key, region_id, payload, archive_key=archive_key, actor=actor)
+
+
+def _collect_locked(
+    page_key: str, region_id: str, payload: dict, *, archive_key: str = "", actor: str = "human"
+) -> dict:
+    """``collect`` 的锁内部分。**不要从外部直接调**。"""
     region = _region_of(page_key, region_id)
 
     raw_items = payload.get("items")
@@ -320,6 +352,13 @@ def collect(
 
 def update_locator(page_key: str, locator_id: str, payload: dict, *, actor: str = "human") -> dict:
     """改一条标注的人填字段（name / desc / note / enabled）。"""
+    with _locked(page_key):
+        return _update_locator_locked(page_key, locator_id, payload, actor=actor)
+
+
+def _update_locator_locked(
+    page_key: str, locator_id: str, payload: dict, *, actor: str = "human"
+) -> dict:
     data = read_locators(page_key)
     hit = next((l for l in data["locators"] if l.get("id") == locator_id), None)
     if hit is None:
@@ -366,14 +405,15 @@ def update_locator(page_key: str, locator_id: str, payload: dict, *, actor: str 
 
 
 def delete_locator(page_key: str, locator_id: str) -> dict:
-    data = read_locators(page_key)
-    left = [l for l in data["locators"] if l.get("id") != locator_id]
-    if len(left) == len(data["locators"]):
-        raise HTTPException(status_code=404, detail=f"标注 {locator_id} 不存在")
-    data["locators"] = left
-    data["saved_at"] = _now()
-    _write(data, layout.page_locators(page_key))
-    return data
+    with _locked(page_key):
+        data = read_locators(page_key)
+        left = [l for l in data["locators"] if l.get("id") != locator_id]
+        if len(left) == len(data["locators"]):
+            raise HTTPException(status_code=404, detail=f"标注 {locator_id} 不存在")
+        data["locators"] = left
+        data["saved_at"] = _now()
+        _write(data, layout.page_locators(page_key))
+        return data
 
 
 def orphan_regions(page_key: str, region_ids: list[str]) -> int:
@@ -394,20 +434,21 @@ def orphan_regions(page_key: str, region_ids: list[str]) -> int:
     """
     if not region_ids:
         return 0
-    gone = set(region_ids)
-    data = read_locators(page_key)
-    touched = 0
-    for loc in data.get("locators") or []:
-        if loc.get("region_id") in gone:
-            loc["region_id"] = ""
-            loc["orphaned"] = True
-            loc["orphaned_from"] = sorted(gone)
-            loc["updated_at"] = _now()
-            touched += 1
-    if touched:
-        data["saved_at"] = _now()
-        _write(data, layout.page_locators(page_key))
-    return touched
+    with _locked(page_key):
+        gone = set(region_ids)
+        data = read_locators(page_key)
+        touched = 0
+        for loc in data.get("locators") or []:
+            if loc.get("region_id") in gone:
+                loc["region_id"] = ""
+                loc["orphaned"] = True
+                loc["orphaned_from"] = sorted(gone)
+                loc["updated_at"] = _now()
+                touched += 1
+        if touched:
+            data["saved_at"] = _now()
+            _write(data, layout.page_locators(page_key))
+        return touched
 
 
 def drop_archive_geometry(page_key: str, archive_key: str) -> int:
@@ -416,19 +457,20 @@ def drop_archive_geometry(page_key: str, archive_key: str) -> int:
     保留的理由：人起的名字是**判断**，不因为某一屏截图没了就失效。
     清掉 ``observed_in`` 并置 ``geometry_unknown``，让读侧知道"框是哪一屏的已经不知道了"。
     """
-    data = read_locators(page_key)
-    touched = 0
-    for loc in data["locators"]:
-        if loc.get("observed_in") == archive_key:
-            loc["observed_in"] = ""
-            loc["local_box"] = None
-            loc["page_box"] = None
-            loc["geometry_unknown"] = True
-            touched += 1
-    if touched:
-        data["saved_at"] = _now()
-        _write(data, layout.page_locators(page_key))
-    return touched
+    with _locked(page_key):
+        data = read_locators(page_key)
+        touched = 0
+        for loc in data["locators"]:
+            if loc.get("observed_in") == archive_key:
+                loc["observed_in"] = ""
+                loc["local_box"] = None
+                loc["page_box"] = None
+                loc["geometry_unknown"] = True
+                touched += 1
+        if touched:
+            data["saved_at"] = _now()
+            _write(data, layout.page_locators(page_key))
+        return touched
 
 
 # ---------------------------------------------------------------------------

@@ -27,13 +27,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import HTTPException
 
 from traceview.api import services_locators, services_regions
+from traceview.api.locks import page_lock
 from traceview.model import NotFound
 from traceview.parse.network import split_page_url
 from traceview.store import layout
@@ -42,12 +42,13 @@ PAGES_VERSION = "page/1"
 
 SHOT_VERSION = "shot/1"
 
-#: 同一页面的读改写串行化。键是 page_key。
+#: 同一页面的读改写串行化。**实现已搬到** :mod:`traceview.api.locks`
+#: —— ``services_pages`` 顶层反向 import 了 ``services_locators`` /
+#: ``services_regions``，锁住在会成环。这里保留薄别名，因为 ``__all__``
+#: 与 ``docs/dom-regions.md`` 都按 ``services_pages.page_lock`` 引用它。
 #:
 #: ★ 只在**单进程**内成立：多 worker 部署时是 last-write-wins。这一点写进
 #:   文档，也写在 README 的部署说明里 —— 假装有跨进程锁比没有更糟。
-_LOCKS: dict[str, threading.Lock] = {}
-_LOCKS_GUARD = threading.Lock()
 
 
 def page_key_for(host: str, path_pattern: str) -> str:
@@ -68,15 +69,6 @@ def key_for_url(page_url: str) -> tuple[str, str, str]:
     """
     host, pattern = split_page_url(page_url or "")
     return page_key_for(host, pattern), host, pattern
-
-
-def page_lock(page_key: str) -> threading.Lock:
-    with _LOCKS_GUARD:
-        lock = _LOCKS.get(page_key)
-        if lock is None:
-            lock = threading.Lock()
-            _LOCKS[page_key] = lock
-        return lock
 
 
 def _now() -> str:
@@ -134,21 +126,28 @@ def refresh_counts(page_key: str) -> dict:
 
     计数是投影，所以**永远重算**而不是增量加减：增量在"删一块连带删 46 条标注"
     这种路径上极容易算错，而重算只读两个小文件。
+
+    ★ 自己取锁，不假设调用方持锁。三条已知调用路径里两条**没持锁**
+    （``_write`` → 这里、``services_regions.save_regions`` 的收尾），
+    只有迁移那条在外层持锁。让本函数自己保证"读两个真身 + 写 page.json"
+    是一个原子段，就同时覆盖三种情况 —— 外层已持锁时靠 ``RLock`` 重入，
+    不会自锁（这正是 :mod:`traceview.api.locks` 选 ``RLock`` 的原因之一）。
     """
-    meta = read_meta_or_none(page_key) or {
-        "page_key": page_key,
-        "pages_version": PAGES_VERSION,
-        "host": "",
-        "path_pattern": "/",
-        "created_at": _now(),
-    }
-    regions = services_regions.read_regions(page_key)
-    locators = services_locators.read_locators(page_key)
-    meta["region_count"] = len(regions.get("regions") or [])
-    meta["locator_count"] = len(locators.get("locators") or [])
-    meta["updated_at"] = _now()
-    _write_json(layout.page_meta(page_key), meta)
-    return meta
+    with page_lock(page_key):
+        meta = read_meta_or_none(page_key) or {
+            "page_key": page_key,
+            "pages_version": PAGES_VERSION,
+            "host": "",
+            "path_pattern": "/",
+            "created_at": _now(),
+        }
+        regions = services_regions.read_regions(page_key)
+        locators = services_locators.read_locators(page_key)
+        meta["region_count"] = len(regions.get("regions") or [])
+        meta["locator_count"] = len(locators.get("locators") or [])
+        meta["updated_at"] = _now()
+        _write_json(layout.page_meta(page_key), meta)
+        return meta
 
 
 # ---------------------------------------------------------------------------

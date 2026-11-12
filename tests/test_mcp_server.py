@@ -223,6 +223,13 @@ def test_tool_schema_survives_the_signature_bridge(client, full_token):
     net = schema("get_network_request")
     assert net["required"] == ["trace_id", "seq_no"], "必填项不能被桥吃成可选"
 
+    # ★ 回归：数组属性不能被桥反推成 string（docs/ai-locator-plan.md §11.1）。
+    # 曾经 annotate_element.items 声明是 array，注解却退化成 str ——
+    # /mcp 面传 list 被 SDK 拒、传 JSON 字符串被业务层拒，两条路都死。
+    items = schema("annotate_element")["properties"]["items"]
+    assert items["type"] == "array", "items 必须是 array，不能是 string"
+    assert items["items"]["type"] == "object"
+
 
 def test_missing_required_argument_is_rejected(client, full_token):
     _rpc(client, full_token, _init())
@@ -254,6 +261,75 @@ def test_missing_trace_becomes_readable_tool_error(client, full_token):
     text = result["result"]["content"][0]["text"]
     assert "99999" in text
     assert "HTTPException" not in text
+
+
+def test_annotate_element_accepts_real_list_on_mcp_face(client, full_token):
+    """``/mcp`` 面用**真实 list** 调 ``annotate_element:add`` 能走通（§11.1 验收）。
+
+    修复前 SDK 会先按 ``str`` 注解拒绝 list（``Input should be a valid string``）；
+    改传 JSON 字符串能过 SDK，但业务层 ``_annotate_element`` 又要求真 list 而 422。
+    所以这里必须端到端走 ``tools/call``，不能只测 schema。
+
+    ★ 注意 selector 仍要传：``_annotate_element`` 在读取 ``items`` **之前**就
+      无条件要求 ``selector`` 非空（``routes_mcp.py`` 的 add 分支），尽管
+      ``_SCHEMA_ANNOTATE.items.description`` 写着"给了它就不看 selector"。
+      这是另一个既存不一致，**不在本次 §11.1 的修复范围内**（文档明确要求
+      "MCP 侧改动仅此一处"）。这里传一个占位 selector 满足校验，而断言写入
+      的是 ``items`` 的内容 —— 顺便验证批量形态确实优先于单条 selector。
+    """
+    import gzip
+
+    from traceview.api import services_pages
+    from traceview.store import layout
+
+    host, pattern = "console.example.com", "/v/list/:id"
+    page_key = services_pages.page_key_for(host, pattern)
+    archive_key = "aaaa1111aaaa1111"
+    layout.archive_dir(archive_key).mkdir(parents=True, exist_ok=True)
+    layout.archive_manifest(archive_key).write_text(
+        json.dumps({"archive_key": archive_key, "host": host, "path_pattern": pattern,
+                    "created_at": "2026-01-01T00:00:00Z", "viewport_w": 1000,
+                    "viewport_h": 800, "resource_count": 0, "missing_resource_count": 0}),
+        encoding="utf-8",
+    )
+    layout.archive_html(archive_key).write_text("<html><body><div id='left'>L</div></body></html>",
+                                                encoding="utf-8")
+    with gzip.open(layout.archive_view_json(archive_key), "wt", encoding="utf-8") as fh:
+        fh.write(json.dumps({"viewport": {"w": 1000, "h": 800}, "total_elements": 1,
+                             "elements": [{"i": 0, "tag": "div", "depth": 1,
+                                           "sel": "#left", "text": ""}]}))
+    services_pages.ensure_meta(page_key, host, pattern)
+    client.put(
+        f"/api/pages/{page_key}/regions",
+        json={"archive_key": archive_key, "viewport": {"w": 1000, "h": 800},
+              "regions": [{"id": "r-left", "kind": "left_rail", "sel": "#left",
+                           "box": {"x": 0, "y": 0, "w": 200, "h": 800}}]},
+    )
+
+    _rpc(client, full_token, _init())
+    result = _rpc(client, full_token, {
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {
+            "name": "annotate_element",
+            "arguments": {
+                "action": "add",
+                "page_key": page_key,
+                "region_id": "r-left",
+                "selector": "#placeholder",  # 见 docstring：业务层仍无条件要求它
+                # ★ 原生 list，不是 JSON 字符串
+                "items": [{"selector": "#left a", "tag": "a", "text": "首页"}],
+            },
+        },
+    })
+    assert result["result"]["isError"] is not True, result["result"]["content"][0]["text"]
+    text = result["result"]["content"][0]["text"]
+    assert '"added": 1' in text or '"added":1' in text
+
+    from traceview.api import services_locators
+
+    loc = services_locators.read_locators(page_key)["locators"][0]
+    assert loc["selector"] == "#left a"
+    assert loc["actor"] == "mcp"
 
 
 # ---------------------------------------------------------------------------

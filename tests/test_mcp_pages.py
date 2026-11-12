@@ -254,6 +254,41 @@ def test_annotate_does_not_create_pages(client):
         )
 
 
+def test_annotate_batch_items_via_http_face(client, page):
+    """``/mcp/ai`` 面的批量 list 路径（§11.1 第 3 条验收）。
+
+    ★ 唯一规范形状是**原生 list**，不收 JSON 字符串：
+    ``/mcp`` 收 jsonstr 而 ``_annotate_element`` 要 list，正是这个 bug 的成因，
+    不能反向把它固化成契约。
+
+    ★ ``selector`` 仍要传：业务层在读 ``items`` 之前无条件要求它非空
+    （见 test_mcp_server.py 同名用例的说明）。这是既存不一致，不在 §11.1 范围。
+    """
+    r = client.post(
+        "/mcp/ai",
+        json={
+            "tool": "annotate_element",
+            "arguments": {
+                "action": "add",
+                "page_key": PAGE_KEY,
+                "region_id": "r-left",
+                "selector": "#placeholder",
+                "items": [
+                    {"selector": "#left a", "tag": "a", "text": "首页"},
+                    {"selector": "#left b", "tag": "b", "text": "次页"},
+                ],
+            },
+        },
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["result"]["added"] == 2
+
+    from traceview.api import services_locators
+
+    sels = {l["selector"] for l in services_locators.read_locators(PAGE_KEY)["locators"]}
+    assert sels == {"#left a", "#left b"}
+
+
 # ---------------------------------------------------------------------------
 # get_region_screenshot
 # ---------------------------------------------------------------------------

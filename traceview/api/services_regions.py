@@ -47,6 +47,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from traceview.api.locks import page_lock
 from traceview.store import layout
 
 REGIONS_VERSION = "regions/2"
@@ -281,7 +282,18 @@ def save_regions(page_key: str, payload: dict) -> dict:
     先校验**全部**再写：任何一块非法都整体拒绝，不留"写了一半"的页面。
     返回体显式带 ``removed_regions`` / ``removed_elements``：删除是整体替换的
     副作用，不把它说出来，调用方会以为"只是改了个名字"。
+
+    ★ 锁包住整个函数：它是"读 previous → 算 removed → 整份覆盖"，
+      而且收尾会经 ``orphan_regions`` 再改一次 ``locators.json``。
+      两段必须在同一个临界区里，否则会有人在这中间读到"块已删、标注还指向它"。
+      ``orphan_regions`` 自己也要取同一把锁 —— 靠 ``RLock`` 同线程重入才能过
+      （模块 :mod:`traceview.api.locks` 的文件头解释了为什么不用普通 ``Lock``）。
     """
+    with page_lock(page_key):
+        return _save_regions_locked(page_key, payload)
+
+
+def _save_regions_locked(page_key: str, payload: dict) -> dict:
     from traceview.api import services_locators, services_pages
 
     archive_key = str(payload.get("archive_key") or "").strip()
@@ -375,6 +387,11 @@ def upsert_boxes(page_key: str, archive_key: str, items: list[dict]) -> int:
 
     按 ``signature`` 优先、``sel`` 兜底匹配。返回更新了几块。
     """
+    with page_lock(page_key):
+        return _upsert_boxes_locked(page_key, archive_key, items)
+
+
+def _upsert_boxes_locked(page_key: str, archive_key: str, items: list[dict]) -> int:
     data = read_regions(page_key)
     regions = data.get("regions") or []
     if not regions:
@@ -410,7 +427,14 @@ def upsert_boxes(page_key: str, archive_key: str, items: list[dict]) -> int:
 
 
 def prune_archive(archive_key: str) -> int:
-    """归档被删 → 清掉所有页面记录里该归档的几何。返回清了几份。"""
+    """归档被删 → 清掉所有页面记录里该归档的几何。返回清了几份。
+
+    ★ 锁**在循环内、逐 page_key 取**，不能在外层取一把。
+      这个函数遍历 ``pages_root()`` 的**所有**子目录，一次要动几十个页面；
+      外层取"一把锁"实际上锁不到任何页面（没有哪个 page_key 叫"全部"），
+      而看起来像是加了锁 —— 这是最容易被"看起来对了"骗过去的一处。
+      逐页取锁也顺带让"删归档"不必等所有页，别的页面仍可正常读写。
+    """
     root = layout.pages_root()
     if not root.is_dir():
         return 0
@@ -422,20 +446,21 @@ def prune_archive(archive_key: str) -> int:
         path = layout.page_regions(child.name)
         if not path.is_file():
             continue
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        touched = False
-        for region in data.get("regions") or []:
-            boxes = region.get("boxes") or {}
-            if archive_key in boxes:
-                del boxes[archive_key]
-                touched = True
-                pruned += 1
-        if touched:
-            data["saved_at"] = _now()
-            _write_json(path, data)
+        with page_lock(child.name):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            touched = False
+            for region in data.get("regions") or []:
+                boxes = region.get("boxes") or {}
+                if archive_key in boxes:
+                    del boxes[archive_key]
+                    touched = True
+                    pruned += 1
+            if touched:
+                data["saved_at"] = _now()
+                _write_json(path, data)
     return pruned
 
 

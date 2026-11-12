@@ -20,7 +20,9 @@ import base64
 import functools
 import inspect
 import json
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
+
+from pydantic import Field
 
 from fastapi import HTTPException
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -43,13 +45,31 @@ _TYPES: dict[str, Any] = {
 
 
 def _annotation(prop: dict) -> Any:
-    """一个属性 → 一个类型注解（带 description）。枚举用 Literal，校验才生效。"""
+    """一个属性 → 一个类型注解（带 description）。枚举用 Literal，校验才生效。
+
+    ★ ``array`` / ``object`` 必须有分支，不能落到 ``_TYPES.get(..., str)`` 的
+      缺省上。否则 ``{"type":"array"}`` 会拿到 ``str`` 注解，SDK 于是按字符串
+      校验入参 —— 声明里写着 array，实际传 list 被拒、传 JSON 字符串又被
+      业务层拒（``_annotate_element`` 要的是真 list）。这是 ``annotate_element``
+      批量形态在 ``/mcp`` 面上**两条路都死**的根因，见 ``docs/ai-locator-plan.md``
+      §11.1。
+
+    这里刻意**不动** :func:`_signature_from_schema` 的主体：给全部嵌套 object
+    建 Pydantic 模型等于重做 SDK 的活，且会动到其余 11 个工具。数组元素只按
+    ``items.type`` 分两档（object → ``list[dict]``，其余 → ``list``），
+    够表达本工具面现有的全部 array 声明。
+    """
     if "enum" in prop:
-        base: Any = __import__("typing").Literal[tuple(prop["enum"])]
+        base: Any = Literal[tuple(prop["enum"])]
+    elif prop.get("type") == "array":
+        item_type = (prop.get("items") or {}).get("type")
+        base = list[dict] if item_type == "object" else list
+    elif prop.get("type") == "object":
+        base = dict
     else:
-        base = _TYPES.get(prop.get("type", "string"), str)
+        base = _TYPES.get(prop.get("type") or "string", str)
     desc = prop.get("description")
-    return Annotated[base, __import__("pydantic").Field(description=desc)] if desc else base
+    return Annotated[base, Field(description=desc)] if desc else base
 
 
 def _signature_from_schema(schema: dict) -> inspect.Signature:
