@@ -812,8 +812,23 @@ export function markTemplateSet(
 ): number {
   if (!doc || elements.length === 0) return 0;
   let marked = 0;
+  /*
+    ★ 只画**还没被画过**的元素，且一个都没新增时**不挂徽章**。
+      这条是"两族重叠"的唯一正确解法（实测踩到：徽章出现 2 个）。
+
+      情形：某条草稿行带了模板建议，它和那条已保存的模板定位覆盖的是
+      **同一族** `div.file-name`。两处各自调一次 `markTemplateSet`，
+      元素属性重复设置是幂等的（看不出问题），但**徽章挂了两个 `×10`** ——
+      同一族看起来像两族，正是"会说谎的指标"。
+
+      按"是否新增"判定，而不是按 key/表达式去重：不同表达式完全可能
+      覆盖同一批元素（`//div[@class="file-name"]` 与
+      `//div[contains(@class,"file-name")]`），按内容判重会漏。
+  */
+  const firstNew = elements.find((e) => e.isConnected && !e.hasAttribute("data-tv-loc-family"));
   for (const el of elements) {
     if (!el.isConnected) continue;
+    if (el.hasAttribute("data-tv-loc-family")) continue;
     const owner = el.ownerDocument;
     ensureStyle(owner);
     /*
@@ -830,8 +845,9 @@ export function markTemplateSet(
   }
   if (marked === 0) return 0;
 
-  // 家族徽章只挂一个，放在第一个实例右上角（与编号/探针徽章同一个定位体系）
-  const first = elements.find((e) => e.isConnected);
+  // 家族徽章只挂一个，放在**这一轮新画进去的**第一个实例右上角
+  // （与编号/探针徽章同一个定位体系）
+  const first = firstNew ?? null;
   if (first) {
     const owner = first.ownerDocument;
     const badge = owner.createElement("span");

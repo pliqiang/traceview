@@ -55,7 +55,7 @@ import { readNum, writeNum } from "@/lib/memory";
 import type { LocatorMarkResult, ProbeResult } from "@/lib/preview/target-outline";
 import { iframeDocument, parsePlaywrightSelector, queryInDocumentTree } from "@/lib/preview/target-outline";
 import { locatorCandidates, type LocatorCandidate } from "@/lib/locator";
-import { suggestTemplate, templateElements, type TemplateSuggestion } from "@/lib/template-locator";
+import { suggestTemplate, probeTemplate, templateElements, type TemplateSuggestion } from "@/lib/template-locator";
 import { num } from "@/lib/format";
 import {
   boxOf,
@@ -849,6 +849,7 @@ export function Pages() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedKey, focusedSignature, selected, cmpKey]);
 
+
   /**
    * 存量升级：从**本块已保存的同形状行**合成一份模板建议。
    *
@@ -915,6 +916,50 @@ export function Pages() {
       程序里不调 `set`（曾经在采集成功后自动打开过，见下面 `handleCollect` 的说明）。
   */
   const [outlineAll, , toggleOutlineAll] = useFlag("pages-outline-all", false);
+
+  /**
+   * 「描框」打开时，这一块里**其余**模板定位各自的整族（用户报的问题）。
+   *
+   * ★ 用户原话：「切换到其他元素点击后，这个多命中元素在描框状态下只有一个框显示」。
+   *   实测复现：选中一条草稿行 + 打开描框 → `locnum=37`（1 已保存 + 36 草稿），
+   *   但 `family=0`。那条覆盖 10 个 `div.file-name` 的模板定位，只显示了它自己
+   *   **一个**身份框 —— 看起来像个单元素定位。
+   *
+   * ★ 根因：整族数据只跟**当前选中项**走（来自详情列探针）。选中的是别人时，
+   *   没有人为这条模板算整族。而「描框」的语义是「把这块的全部定位都圈出来」，
+   *   一条覆盖整族的定位若只画 1 个框，它表达的就不是它自己。
+   *
+   * ★ 只在**开关打开**时算（关着只描选中项，这是既有语义）。
+   * ★ 当前选中那条**排除在外**：它已经由详情列探针精确算出（含正则过滤），
+   *   再画一次会给同一族挂两个 `×N` 徽章。
+   * ★ 用 `probeTemplate` 同一个函数算，不另写一套求值 —— 否则同一族在
+   *   「选中时」和「描框时」会显示两个不同的 N。
+   */
+  const otherTemplateSets = useMemo(() => {
+    if (!outlineAll || !templateDoc) return [];
+    const skipId = activeLocatorId;
+    const skipSel = stagedActive;
+    const out: { key: string; elements: Element[]; total: number; capped: boolean }[] = [];
+    for (const l of regionLocators) {
+      if (!l.template) continue;
+      if (l.id === skipId) continue;
+      const r = probeTemplate(templateDoc, l.template);
+      if (r.state !== "set" || !r.concrete?.length) continue;
+      const els = r.concrete
+        .map((c) => c.el)
+        .filter((e): e is Element => !!e && (e as Node).nodeType === 1);
+      if (els.length === 0) continue;
+      out.push({
+        key: `outline:${l.id}:${r.selected}`,
+        elements: els,
+        total: r.selected,
+        capped: r.capped,
+      });
+    }
+    // `skipSel` 目前只影响草稿行（模板只挂在已保存定位上），保留给将来扩展
+    void skipSel;
+    return out;
+  }, [outlineAll, templateDoc, regionLocators, activeLocatorId, stagedActive]);
   const [markResult, setMarkResult] = useState<LocatorMarkResult | null>(null);
 
   /**
@@ -2439,6 +2484,7 @@ export function Pages() {
                           stagedActive={stagedActive}
                           probe={probeInput}
                           templateSet={templateProbe}
+                          templateSets={otherTemplateSets}
                           onProbe={setProbeState}
                           onResult={setMarkResult}
                         />

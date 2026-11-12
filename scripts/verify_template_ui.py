@@ -751,6 +751,55 @@ def _run() -> int:
                                f"name={var['name']!r} expr={expr[:60]!r}")
 
 
+        # ----------------------------------------------------------------
+        # ★★ 用户报的问题：「切换到其他元素点击后，这个多命中元素在描框
+        #   状态下只有一个框显示」。
+        #
+        #   根因：整族数据只跟**当前选中项**走。选中的是别人时，那条覆盖
+        #   整族的模板定位只剩 markLocators 给它的一个身份框 —— 10 个成员
+        #   看起来像 1 个元素。
+        #
+        #   ★ 断言必须写在**选中别的行之后**：只看选中态的断言永远是对的，
+        #     会被这个 bug 完全骗过。
+        # ----------------------------------------------------------------
+        print("== 4b. 描框打开时，没选中的模板定位也要画整族 ==")
+        # 先切到一条草稿行（=「切换到其他元素」）
+        staged_rows = page.locator("[data-tv-staged]")
+        if staged_rows.count() > 0:
+            staged_rows.first.click()
+            page.wait_for_timeout(1200)
+
+        # 打开描框
+        outline_btn = page.locator("[data-tv-outline-all]")
+        ok(outline_btn.count() == 1, "有「描框」开关")
+        if outline_btn.count() == 1:
+            if outline_btn.first.get_attribute("data-tv-outline-all") != "1":
+                outline_btn.first.click()
+            page.wait_for_timeout(2500)
+
+            off_sel = page.evaluate(
+                """() => {
+                    const f = document.querySelector('iframe');
+                    const d = f && f.contentDocument;
+                    if (!d) return {err: 'no doc'};
+                    return {
+                        family: d.querySelectorAll('[data-tv-loc-family]').length,
+                        familyActive: [...d.querySelectorAll('[data-tv-loc-family]')]
+                            .filter(e => e.getAttribute('data-tv-loc-active') === '1').length,
+                        badge: d.querySelectorAll('[data-tv-loc-familybadge]').length,
+                        locnum: d.querySelectorAll('[data-tv-locnum]').length,
+                    };
+                }"""
+            )
+            ok(off_sel["family"] > 1,
+               "★★ 没选中这条模板时，描框仍画出整族（不是只有一个框）", str(off_sel))
+            ok(off_sel["familyActive"] == off_sel["family"],
+               "★★ 整族每个元素都显示为选中", str(off_sel))
+            ok(off_sel["badge"] == 1,
+               "★ 家族徽章只有一个（不重复挂）", str(off_sel))
+            print(f"       描框下：{off_sel['locnum']} 个身份框 · "
+                  f"整族 {off_sel['family']} 个 · 徽章 {off_sel['badge']} 个")
+
         print("== 5. 控制台无报错 ==")
         errors = [c for c in console if c.startswith("PAGEERROR") or c.startswith("error:")]
         ok(len(errors) == 0, "无 JS 报错", str(errors[:3]))

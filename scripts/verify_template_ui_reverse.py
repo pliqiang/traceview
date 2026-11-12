@@ -28,54 +28,60 @@ ROOT = Path(__file__).resolve().parent.parent
 DETAIL = ROOT / "frontend/src/components/pages/LocatorDetailPanel.tsx"
 LIST = ROOT / "frontend/src/components/pages/LocatorListPanel.tsx"
 PAGES = ROOT / "frontend/src/screens/Pages.tsx"
+OUTLINE = ROOT / "frontend/src/lib/preview/target-outline.ts"
 
 BACKUP_SUFFIX = ".reverse-backup"
 
-#: (说明, 目标文件, 原文, 替换成, 期望变红的断言关键词)
-CASES: list[tuple[str, Path, str, str, str]] = [
+#: (说明, 目标文件, 期望变红的断言关键词, [(原文, 替换成), ...])
+#:
+#: ★ 一条用例可以改**多处**：有的守卫是好几道叠加的，单点变异不复现。
+#:   只有把"修复前的样子"整块还原出来，才谈得上反向验证。
+CASES: list[tuple[str, Path, str, list[tuple[str, str]]]] = [
     (
         "「收起变量」上方去掉横线",
         DETAIL,
-        '<div className="border-t border-border/60 px-1.5">',
-        '<div className="px-1.5">',
         "收起变量」上方有分隔横线",
+        [('<div className="border-t border-border/60 px-1.5">', '<div className="px-1.5">')],
     ),
     (
         "把「整族」徽章加回来",
         DETAIL,
-        "        {isTpl ? (\n          /*",
-        '        {isTpl ? (\n          <span data-tv-candidate-template-badge="1">整族</span>\n        ) : false ? (\n          /*',
         "「整族」徽章已移除",
+        [(
+            "        {isTpl ? (\n          /*",
+            '        {isTpl ? (\n          <span data-tv-candidate-template-badge="1">整族</span>\n'
+            "        ) : false ? (\n          /*",
+        )],
     ),
     (
         "删掉卡片右上角的「删除」按钮",
         DETAIL,
-        "                    {onClearTemplate ? (",
-        "                    {false && onClearTemplate ? (",
         "模板卡片上有「删除」按钮",
+        [("                    {onClearTemplate ? (",
+          "                    {false && onClearTemplate ? (")],
     ),
     (
         "编辑态不再替换展示文本（两处各显示一遍）",
         DETAIL,
-        "                    {editing ? (",
-        "                    {false ? (",
         "编辑态：同一位置换成 textarea",
+        [("                    {editing ? (", "                    {false ? (")],
     ),
     (
+        # ★ 不能只改属性值（`="1"` → `="x"`）：选择器是
+        #   `[data-tv-template-expression-pencil]` 这种**存在性**判定，
+        #   值改了照样命中 —— 实测就是这样"变不红"的。
         "去掉表达式行尾的铅笔",
-        # ★ 不能只改属性值（`="1"` → `="x"`）：选择器是 `[data-tv-template-expression-pencil]`
-        #   这种**存在性**判定，值改了照样命中 —— 实测就是这样"变不红"的。
         DETAIL,
-        'data-tv-template-expression-pencil="1"',
-        'data-tv-template-expression-pencil-gone="1"',
         "表达式行尾有可见的编辑入口",
+        [('data-tv-template-expression-pencil="1"',
+          'data-tv-template-expression-pencil-gone="1"')],
     ),
     (
         "正则没命中时不再给诊断",
         DETAIL,
-        '          {localProbe.state === "empty" && patternDiag?.hint ? (',
-        "          {false ? (",
         "界面给出「正则口径不对」的诊断",
+        [('          {localProbe.state === "empty" && patternDiag?.hint ? (',
+          "          {false ? (")],
     ),
     (
         # ★★ 用户第 2 点（上一轮）：逻辑全对，只是不自动跑。
@@ -83,29 +89,76 @@ CASES: list[tuple[str, Path, str, str, str]] = [
         #   cleanup 取消定时器 → 第二遍 return → 探针永不执行。
         "自动验不再执行（标记挪回 effect，StrictMode 下被取消）",
         DETAIL,
-        "      didAutoProbe.current = autoProbeSig;\n      const r = probeTemplate(doc, effective);",
-        '      if (autoProbeSig) return;\n      const r = probeTemplate(doc, effective);',
         "打开就自动验出了结论",
+        [(
+            "      didAutoProbe.current = autoProbeSig;\n"
+            "      const r = probeTemplate(doc, effective);",
+            "      if (autoProbeSig) return;\n"
+            "      const r = probeTemplate(doc, effective);",
+        )],
     ),
     (
         # ★★ 用户第 2 点（本轮）：采集去重。把模板整族从覆盖集合里拿掉，
         #   就退回"只比已保存定位自己那个元素"—— 10 个族成员又会被重复采。
         "模板整族不再参与采集去重（退回只算已保存定位自己）",
         PAGES,
-        "      if (l.template) {\n        const family = templateElements(doc, l.template);",
-        "      if (false) {\n        const family = templateElements(doc, l.template);",
         "模板覆盖的族成员没有被重复采成草稿",
+        [("      if (l.template) {\n        const family = templateElements(doc, l.template);",
+          "      if (false) {\n        const family = templateElements(doc, l.template);")],
     ),
     (
-        # ★★ 用户第 1 点：顺序。把两个区块换回"草稿在前"，
+        # ★★ 用户第 1 点：顺序。把已保存区块整个不渲染，
         #   "已保存排第一"必须立刻变红。
-        "列表退回草稿在前（用户第 1 点的原样）",
+        "列表不再渲染已保存行（用户第 1 点的原样）",
         LIST,
-        "            {locators.map((loc, i) => {",
-        "            {[].map((loc: any, i: number) => {",
         "已保存定位排在索引 0",
+        [("            {locators.map((loc, i) => {",
+          "            {[].map((loc: any, i: number) => {")],
+    ),
+    (
+        # ★★ 用户本轮报的问题：切到别的元素后，多命中的那条在描框状态下
+        #   只剩一个框。把"其余模板族"整体停掉，就退回原样。
+        "描框不再画其余模板的整族（用户本轮报的原样）",
+        PAGES,
+        "描框仍画出整族",
+        [("    if (!outlineAll || !templateDoc) return [];",
+          "    if (true) return [];")],
+    ),
+    (
+        # ★★ 重叠族群会挂两个徽章 —— 实测就是这么发现的（badge=2）。
+        #
+        #   ★ 试过**单点**变异，都不变红，两次都是我的判断错：
+        #     · 去掉 `if (el.hasAttribute("data-tv-loc-family")) continue;`
+        #       → 不红：没新增元素时 `if (marked === 0) return 0;` 先返回了；
+        #     · 去掉 `if (marked === 0) return 0;`
+        #       → 也不红：元素已被标属性，循环里一个都没新增，
+        #         只剩 `firstNew` 为 null 这条兜底。
+        #
+        #   真相：这里有**三道**守卫叠加。必须同时退回三处，才等于修复前的样子。
+        "重叠族群重复挂徽章（三处守卫同时退回旧行为）",
+        OUTLINE,
+        "家族徽章只有一个",
+        [
+            ('    if (el.hasAttribute("data-tv-loc-family")) continue;\n', ""),
+            ("  if (marked === 0) return 0;", "  // if (marked === 0) return 0;"),
+            (
+                "const firstNew = elements.find((e) => e.isConnected"
+                ' && !e.hasAttribute("data-tv-loc-family"));',
+                "const firstNew = elements.find((e) => e.isConnected);",
+            ),
+        ],
     ),
 ]
+
+
+def apply_case(src: str, subs: list[tuple[str, str]]) -> str | None:
+    """把一条用例的所有替换都应用到源码；任一片段找不到就返回 None。"""
+    out = src
+    for old, new in subs:
+        if old not in out:
+            return None
+        out = out.replace(old, new, 1)
+    return out
 
 
 def run_ui() -> tuple[int, str]:
@@ -122,7 +175,7 @@ def backup_of(src: Path) -> Path:
 
 def recover_if_needed() -> None:
     """上一次被中断时留下备份 → 先还原，否则后续都在测坏代码。"""
-    for src in (DETAIL, LIST, PAGES):
+    for src in (DETAIL, LIST, PAGES, OUTLINE):
         bak = backup_of(src)
         if bak.exists():
             if bak.read_text(encoding="utf-8") != src.read_text(encoding="utf-8"):
@@ -134,7 +187,7 @@ def recover_if_needed() -> None:
 
 def main() -> int:
     recover_if_needed()
-    originals = {p: p.read_text(encoding="utf-8") for p in (DETAIL, LIST, PAGES)}
+    originals = {p: p.read_text(encoding="utf-8") for p in (DETAIL, LIST, PAGES, OUTLINE)}
     for p, text in originals.items():
         backup_of(p).write_text(text, encoding="utf-8")
 
@@ -148,13 +201,14 @@ def main() -> int:
 
         problems: list[str] = []
         skipped: list[str] = []
-        for desc, target, old, new, expect in CASES:
+        for desc, target, expect, subs in CASES:
             original = originals[target]
-            if old not in original:
+            mutated = apply_case(original, subs)
+            if mutated is None:
                 print(f"  SKIP {desc}  （{target.name} 里找不到该片段）")
                 skipped.append(desc)
                 continue
-            target.write_text(original.replace(old, new, 1), encoding="utf-8")
+            target.write_text(mutated, encoding="utf-8")
             try:
                 code, out = run_ui()
             finally:

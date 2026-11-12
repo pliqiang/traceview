@@ -36,6 +36,7 @@ export function LocatorOutline({
   stagedActive,
   probe,
   templateSet,
+  templateSets,
   onProbe,
   onResult,
 }: {
@@ -91,6 +92,31 @@ export function LocatorOutline({
     total: number;
     capped: boolean;
   } | null;
+  /**
+   * 「描框」打开时，这一块里**其余**模板定位各自的整族。
+   *
+   * ★ 为什么需要它（用户报的问题）：「切换到其他元素点击后，这个多命中元素
+   *   在描框状态下只有一个框显示」。
+   *
+   *   根因：整族数据只跟着**当前选中项**走（`templateSet` 来自详情列的探针）。
+   *   一旦选中的是别的元素，那条模板定位就只剩 `markLocators` 给它的
+   *   一个身份框 —— 10 个成员看起来像 1 个元素。
+   *
+   *   「描框」的语义是「把这块的全部定位都圈出来」。一条覆盖整族的定位
+   *   若只画 1 个框，它表达的就不是它自己。所以开关打开时，每条模板定位
+   *   都要画成**整族**。
+   *
+   * ★ 与 `templateSet` 互斥：当前选中那一条已经由探针精确算出（含正则过滤），
+   *   这里**不再重复画** —— 重复画会给同一族挂两个 `×N` 徽章。
+   * ★ 计数口径与探针一致（都用 `probeTemplate`）：否则同一族在"选中时"
+   *   和"描框时"会显示两个不同的 N，那正是「会说谎的指标」。
+   */
+  templateSets?: {
+    key: string;
+    elements: Element[];
+    total: number;
+    capped: boolean;
+  }[];
   /** 探针结果回执。`identity` 一起带回来，父窗口据此丢掉过期结果。 */
   onProbe?: (r: { identity: string; results: ProbeResult[] }) => void;
   onResult?: (r: LocatorMarkResult) => void;
@@ -160,7 +186,13 @@ export function LocatorOutline({
     // 家族框也进签名：换了模板 / 重新验一遍都要重画；不带的话框会留在
     // 上一个模板的元素上，而列表已经指向新的一条 —— 一个会说谎的框。
     `|F:` +
-    (templateSet ? `${templateSet.key}#${templateSet.elements.length}` : "");
+    (templateSet ? `${templateSet.key}#${templateSet.elements.length}` : "") +
+    /*
+      ★ 「描框」下的其余模板族也要进签名：否则开关打开/关闭、或某条模板的
+        整族变了，这些框不会重画 —— 表现为"开了描框，多命中的那几条还是一个框"。
+    */
+    `|FS:` +
+    (templateSets ?? []).map((s) => `${s.key}#${s.elements.length}`).join(";");
 
   /**
    * 擦掉 iframe 里的描框 —— 只在**这个组件真的被卸载**时做。
@@ -258,6 +290,17 @@ export function LocatorOutline({
           total: templateSet.total,
           capped: templateSet.capped,
         });
+      }
+      /*
+        ★ 「描框」打开时，**其余**模板定位也各画整族（用户报的问题）。
+
+          与上面那段是互补的，不重复：上面画的是"当前选中那一条"（探针精确算出、
+          含正则过滤），这里画的是"其余几条"。同一条模板不会两处都画 ——
+          否则同一族会挂两个 `×N` 徽章，看起来像两族。
+      */
+      for (const ts of templateSets ?? []) {
+        if (!ts.elements.length) continue;
+        markTemplateSet(doc, ts.elements, { total: ts.total, capped: ts.capped });
       }
     };
 
