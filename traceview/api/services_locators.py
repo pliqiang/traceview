@@ -59,7 +59,20 @@ LEGACY_VERSION = "locators/1"
 MAX_LOCATORS = 512
 MAX_PER_COLLECT = 128
 
-ACTORS = frozenset({"human", "mcp", "http", "migrate"})
+#: 一条标注是谁写的。``"ai"`` 是 D2 的扩展方式 —— **只加一个枚举值，
+#: 不改语义**：审批状态住在 proposals/1 里（``docs/ai-locator-plan.md`` §10），
+#: locator 上只留"来源"，不给它加 ``status``。这样同一个元素被 AI 提过、
+#: 又被人改过，也不会有两套状态在打架。
+#:
+#: ★ 未知 actor 会被静默降级成 ``"human"``（见 :func:`_clean_actor`）。
+#:   所以接入新枚举值**必须早于**第一次用它调 ``collect`` ——
+#:   否则写出来的标注看起来成功，来源却归错了，而且不报错。
+ACTORS = frozenset({"human", "mcp", "http", "migrate", "ai"})
+
+#: AI 提案批准后写到 locator 上的来源字段。它们**不是人填字段**，
+#: 不参与 "采集只补事实、不覆盖人填 name/desc/note" 那条规则。
+#: 缺省不写（参数全空时不产生这些 key），老数据一行都不用改。
+SOURCE_FIELDS = ("proposal_id", "decided_by", "decided_at")
 
 
 def _bad(message: str) -> HTTPException:
@@ -94,6 +107,35 @@ def _int(value: Any, what: str, *, minimum: int, maximum: int) -> int:
 
 def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _clean_actor(actor: str) -> str:
+    """规范化写入者。未知值降级成 ``"human"`` —— 与改动前的语义一致。
+
+    ★ 这里**刻意不抛异常**：调用方传错 actor 不该让一次采集失败；但代价
+      就是"归错来源且不报错"。所以接入新的合法值（如 ``"ai"``）必须先
+      扩展 :data:`ACTORS`，别指望运行时会提醒你。
+    """
+    return actor if actor in ACTORS else "human"
+
+
+def _source_fields(
+    proposal_id: str = "", decided_by: str = "", decided_at: str = ""
+) -> dict:
+    """AI 提案的来源三字段，**只在至少给了一个值时**才返回。
+
+    ★ 缺省不写：普通采集（人 / MCP / HTTP）产生的 locator 里根本不该出现
+      这三个 key。老数据没有它们，读取路径也不假设它们存在 —— 这就满足
+      "老数据（无三字段）读取不报错"，且不用迁移任何历史文件。
+    """
+    out: dict = {}
+    if proposal_id:
+        out["proposal_id"] = proposal_id
+    if decided_by:
+        out["decided_by"] = decided_by
+    if decided_at:
+        out["decided_at"] = decided_at
+    return out
 
 
 def empty_locators(page_key: str) -> dict:
@@ -231,7 +273,16 @@ def _region_of(page_key: str, region_id: str) -> dict:
 
 
 def collect(
-    page_key: str, region_id: str, payload: dict, *, archive_key: str = "", actor: str = "human"
+    page_key: str,
+    region_id: str,
+    payload: dict,
+    *,
+    archive_key: str = "",
+    actor: str = "human",
+    proposal_id: str = "",
+    decided_by: str = "",
+    decided_at: str = "",
+    fallback_note: str = "",
 ) -> dict:
     """把一批元素采集进某块区域。
 
@@ -242,13 +293,45 @@ def collect(
     ``_write``。``_region_of`` 放在锁内：它读的是 ``regions.json``，
     而 ``save_regions`` 会同时改那一份 —— 在锁外读等于拿一份可能正在被
     整份覆盖的数据去算页面坐标。
+
+    ``proposal_id`` / ``decided_by`` / ``decided_at`` 是 **AI 提案批准后的来源**，
+    一次 merge 对应一个 proposal，所以是 collect 级参数而非 item 级：
+    ``kind=multi`` 产生的多个 locator 共享同一来源。三个都为空时完全不写
+    （见 :func:`_source_fields`），老数据不变。
+
+    ``fallback_note`` 只用于 AI merge 的兜底块标记（§10.2 的
+    ``region_assigned="fallback"``）：**仅当该 locator 的 note 为空时**写入，
+    绝不覆盖人填的备注。默认空 → 普通采集一行都不受影响。
+
+    ★ 为什么不复用 ``update_locator`` 来写这个 note：它默认
+      ``actor="human"``，会把刚写的 ``actor="ai"`` 覆盖掉；而且"只有 PATCH
+      能改人填字段"是本模块契约，merge 不该从侧门绕过去。
     """
     with _locked(page_key):
-        return _collect_locked(page_key, region_id, payload, archive_key=archive_key, actor=actor)
+        return _collect_locked(
+            page_key,
+            region_id,
+            payload,
+            archive_key=archive_key,
+            actor=actor,
+            proposal_id=proposal_id,
+            decided_by=decided_by,
+            decided_at=decided_at,
+            fallback_note=fallback_note,
+        )
 
 
 def _collect_locked(
-    page_key: str, region_id: str, payload: dict, *, archive_key: str = "", actor: str = "human"
+    page_key: str,
+    region_id: str,
+    payload: dict,
+    *,
+    archive_key: str = "",
+    actor: str = "human",
+    proposal_id: str = "",
+    decided_by: str = "",
+    decided_at: str = "",
+    fallback_note: str = "",
 ) -> dict:
     """``collect`` 的锁内部分。**不要从外部直接调**。"""
     region = _region_of(page_key, region_id)
@@ -283,6 +366,8 @@ def _collect_locked(
     #   那是在把"没测到"说成"变了"。
     fp_cache = _fingerprint_cache()
     now_iso = _now()
+    clean_actor = _clean_actor(actor)
+    source = _source_fields(proposal_id, decided_by, decided_at)
 
     for item in items:
         hit = by_sel.get(item["selector"])
@@ -308,10 +393,12 @@ def _collect_locked(
                 "local_box": item["local_box"],
                 "page_box": _to_page_box(item["local_box"], region_box),
                 "observed_in": observed_in,
-                "actor": actor if actor in ACTORS else "human",
+                "actor": clean_actor,
                 "created_at": _now(),
                 "updated_at": _now(),
                 **({"fingerprint": fp} if fp else {}),
+                **source,
+                **({"note": fallback_note} if fallback_note else {}),
             }
             added += 1
             continue
@@ -332,6 +419,19 @@ def _collect_locked(
         if fp and not _fingerprint_weaker(hit.get("fingerprint"), fp):
             hit["fingerprint"] = fp
             hit.setdefault("fingerprint_at", {})[observed_in or "-"] = now_iso
+        # 来源字段同样要落到"已存在"的标注上：AI 批准的 selector 可能此前
+        # 已被人标过，那这次 merge 是更新而非新增 —— 若只在新分支写，
+        # proposal_id 就对不上，审批人查不到这条 locator 是哪次批准产生的。
+        #
+        # ★ 只在 ``source`` 非空（= 这是一次 AI 提案 merge）时才动 ``actor``：
+        #   普通采集里"人标过的 selector 又被 MCP 采集一次"原本**不改** actor，
+        #   这个语义必须保住，不能借 P1 顺手改掉。
+        if source:
+            hit.update(source)
+            hit["actor"] = clean_actor
+            # 兜底块标记只补空 note：人已经写过备注就别动它
+            if fallback_note and not hit.get("note"):
+                hit["note"] = fallback_note
         hit["updated_at"] = _now()
 
     data = {
