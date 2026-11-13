@@ -1,0 +1,268 @@
+"""``routes_ai``（P2-4，§9）：五个端点、错误映射、挂载位置、config 掩码。
+
+★ analyze 会真调模型，用 monkeypatch 把 ``analyze_step`` 换成可控桩；
+  真正的内核行为由 test_services_ai.py 覆盖，这里只验 HTTP 契约。
+"""
+from __future__ import annotations
+
+import os
+import tempfile
+
+import pytest
+from fastapi import HTTPException
+from starlette.testclient import TestClient
+
+from traceview import settings
+from traceview.api import services_ai, services_proposals
+from traceview.store import ai_registry, db
+
+PAGE_KEY = "p000000000000000a"
+
+
+@pytest.fixture()
+def client(monkeypatch):
+    monkeypatch.setenv("TRACE_DATA_ROOT", tempfile.mkdtemp())
+    monkeypatch.delenv("TRACEVIEW_AI_PROVIDER", raising=False)
+    settings.reset_settings()
+    db.close()
+    from traceview.app import create_app
+
+    with TestClient(create_app()) as c:
+        yield c
+    db.close()
+    settings.reset_settings()
+
+
+def _stub(monkeypatch, result=None, exc=None):
+    def fake(trace_id, action_key, **kw):
+        if exc:
+            raise exc
+        return result if result is not None else {
+            "proposal": {"id": "a-x", "status": "proposed"}, "warnings": []}
+
+    monkeypatch.setattr(services_ai, "analyze_step", fake)
+
+
+# ---------------------------------------------------------------------------
+# 挂载位置（§9 / §12 P2-4 验收）
+# ---------------------------------------------------------------------------
+
+
+def test_ai_routes_are_registered_and_before_mount():
+    """★ 必须在 app.mount('/') 之前：Mount 会吞掉所有未匹配路径。"""
+    from traceview.app import create_app
+
+    app = create_app()
+    paths = set(app.openapi()["paths"])
+    for p in ("/api/ai/analyze", "/api/ai/analyze-batch", "/api/ai/proposals",
+              "/api/ai/proposals/{proposal_id}/approve",
+              "/api/ai/proposals/{proposal_id}/reject",
+              "/api/ai/jobs/{job_id}", "/api/ai/config"):
+        assert p in paths, f"{p} 没注册（可能被 Mount 吞了）"
+    # 真发一个请求，确认不是只出现在 schema 里
+    from starlette.testclient import TestClient
+
+    with TestClient(app) as c:
+        r = c.get("/api/ai/proposals", params={"page_key": PAGE_KEY})
+        assert r.status_code == 200, r.text
+
+
+# ---------------------------------------------------------------------------
+# 9.1 analyze：成功 + 5 类错误映射
+# ---------------------------------------------------------------------------
+
+
+def test_analyze_success(client, monkeypatch):
+    _stub(monkeypatch, result={"proposal": {"id": "a-1", "status": "proposed"},
+                               "warnings": ["w"]})
+    r = client.post("/api/ai/analyze", json={"trace_id": 3, "action_key": "call@21"})
+    assert r.status_code == 200
+    assert r.json()["proposal"]["id"] == "a-1"
+    assert r.json()["warnings"] == ["w"]
+
+
+@pytest.mark.parametrize("error,status,extra", [
+    ("no_archive", 409, ""),
+    ("ai_disabled", 503, ""),
+    ("invalid_output", 422, "RAW_SUMMARY"),
+    ("upstream_error", 502, ""),
+])
+def test_analyze_error_mapping(client, monkeypatch, error, status, extra):
+    _stub(monkeypatch, exc=services_ai.AIError(error, "人可读原因",
+                                               status=status, raw=extra))
+    r = client.post("/api/ai/analyze", json={"trace_id": 3, "action_key": "call@21"})
+    assert r.status_code == status
+    body = r.json()["detail"]
+    assert body["error"] == error and body["detail"] == "人可读原因"
+    if extra:
+        assert body["raw"] == extra
+
+
+def test_analyze_invalid_output_truncates_raw(client, monkeypatch):
+    _stub(monkeypatch, exc=services_ai.AIError(
+        "invalid_output", "两次都不合", status=422, raw="x" * 2000))
+    r = client.post("/api/ai/analyze", json={"trace_id": 3, "action_key": "call@21"})
+    assert len(r.json()["detail"]["raw"]) == 500
+
+
+def test_analyze_requires_action_key(client):
+    r = client.post("/api/ai/analyze", json={"trace_id": 3})
+    assert r.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# 9.3 / 9.4 提案与审批
+# ---------------------------------------------------------------------------
+
+
+def test_list_proposals_uses_brief(client):
+    import json
+
+    from traceview.store import layout
+
+    layout.page_proposals(PAGE_KEY).parent.mkdir(parents=True, exist_ok=True)
+    layout.page_proposals(PAGE_KEY).write_text(json.dumps({
+        "page_key": PAGE_KEY, "proposals_version": "proposals/1", "revision": 1,
+        "saved_at": "", "items": [{
+            "id": "a-1", "seq": 0, "status": "proposed", "created_at": "2026-01-01",
+            "created_by": "ai", "model": "m", "trace_id": 3, "action_key": "call@1",
+            "archive_key": "ak", "proposal": {"kind": "single", "selector": "#x",
+                                              "confidence": 0.9, "why": "因为文本匹配"},
+            "verification": {"evaluated": True, "status": "hit", "hits": 1,
+                             "members_checked": 0, "extra": "不该出现在 brief"},
+            "decided_by": None, "decided_at": None,
+            "applied_locator_id": None, "failure_reason": None,
+        }]}, ensure_ascii=False), encoding="utf-8")
+
+    r = client.get("/api/ai/proposals", params={"page_key": PAGE_KEY})
+    assert r.status_code == 200
+    item = r.json()["items"][0]
+    assert "why" not in item["proposal"]
+    assert set(item["verification"]) == {"status", "hits"}
+    assert "同一 page_key" in r.json()["limits"][0]
+
+
+def test_approve_failure_is_still_200(client):
+    """§9.4：apply_failed 是业务结果，HTTP 仍是 200。"""
+    import json
+
+    from traceview.store import layout
+
+    layout.page_proposals(PAGE_KEY).parent.mkdir(parents=True, exist_ok=True)
+    layout.page_proposals(PAGE_KEY).write_text(json.dumps({
+        "page_key": PAGE_KEY, "proposals_version": "proposals/1", "revision": 1,
+        "saved_at": "", "items": [{
+            "id": "a-1", "seq": 0, "status": "approved", "created_at": "2026-01-01",
+            "created_by": "ai", "model": "m", "trace_id": 3, "action_key": "call@1",
+            "archive_key": "ak", "proposal": {"kind": "none", "selector": ""},
+            "verification": {}, "decided_by": "human",
+            "decided_at": "2026-01-01", "applied_locator_id": None,
+            "failure_reason": None,
+        }]}, ensure_ascii=False), encoding="utf-8")
+    # 没有 regions.json → 兜底块找不到 → apply_failed
+    r = client.post(f"/api/ai/proposals/a-1/approve",
+                    params={"page_key": PAGE_KEY}, json={"decided_by": "human"})
+    assert r.status_code == 200, r.text
+    assert r.json()["item"]["status"] == "apply_failed"
+    assert r.json()["locator"] is None
+
+
+def test_reject(client):
+    import json
+
+    from traceview.store import layout
+
+    layout.page_proposals(PAGE_KEY).parent.mkdir(parents=True, exist_ok=True)
+    layout.page_proposals(PAGE_KEY).write_text(json.dumps({
+        "page_key": PAGE_KEY, "proposals_version": "proposals/1", "revision": 1,
+        "saved_at": "", "items": [{
+            "id": "a-1", "seq": 0, "status": "proposed", "created_at": "2026-01-01",
+            "created_by": "ai", "model": "m", "trace_id": 3, "action_key": "call@1",
+            "archive_key": "ak", "proposal": {}, "verification": {},
+            "decided_by": None, "decided_at": None,
+            "applied_locator_id": None, "failure_reason": None,
+        }]}, ensure_ascii=False), encoding="utf-8")
+    r = client.post("/api/ai/proposals/a-1/reject",
+                    params={"page_key": PAGE_KEY}, json={"decided_by": "human"})
+    assert r.status_code == 200 and r.json()["item"]["status"] == "rejected"
+
+
+# ---------------------------------------------------------------------------
+# 9.2 batch / jobs
+# ---------------------------------------------------------------------------
+
+
+def test_batch_requires_page_key_for_page_scope(client):
+    r = client.post("/api/ai/analyze-batch", json={"trace_id": 3, "scope": "page"})
+    assert r.status_code == 422
+
+
+def test_batch_returns_202_and_job_progress(client, monkeypatch):
+    _stub(monkeypatch, result={"proposal": {"id": "a-x"}, "warnings": []})
+    r = client.post("/api/ai/analyze-batch", json={
+        "trace_id": 3, "scope": "trace", "action_keys": ["call@1"], "limit": 20})
+    assert r.status_code == 202
+    job_id = r.json()["job_id"]
+    assert r.json()["total"] == 1
+    # 等后台线程跑完（同步桩，很快）
+    import time
+
+    for _ in range(50):
+        j = client.get(f"/api/ai/jobs/{job_id}").json()
+        if j["status"] != "running":
+            break
+        time.sleep(0.01)
+    assert j["status"] == "done" and j["done"] == 1
+    assert j["proposals"] == ["a-x"]
+
+
+def test_job_not_found(client):
+    r = client.get("/api/ai/jobs/j-nope")
+    assert r.status_code == 404 and r.json()["detail"]["error"] == "not_found"
+
+
+def test_batch_single_failure_does_not_abort(client, monkeypatch):
+    calls = {"n": 0}
+
+    def fake(tid, ak, **kw):
+        calls["n"] += 1
+        if ak == "call@1":
+            raise services_ai.AIError("no_archive", "无归档", status=409)
+        return {"proposal": {"id": "a-2"}, "warnings": []}
+
+    monkeypatch.setattr(services_ai, "analyze_step", fake)
+    r = client.post("/api/ai/analyze-batch", json={
+        "trace_id": 3, "scope": "trace", "action_keys": ["call@1", "call@2"]})
+    import time
+
+    jid = r.json()["job_id"]
+    for _ in range(50):
+        j = client.get(f"/api/ai/jobs/{jid}").json()
+        if j["status"] != "running":
+            break
+        time.sleep(0.01)
+    assert calls["n"] == 2, "单步失败不该中断整批"
+    assert j["done"] == 2 and j["failed"] == 1 and j["proposals"] == ["a-2"]
+
+
+# ---------------------------------------------------------------------------
+# config 掩码（§8.4）
+# ---------------------------------------------------------------------------
+
+
+def test_config_masks_key(client):
+    ai_registry.save_config("default", {"api_key": "sk-abcdefghijklmnopqrst"}, None)
+    r = client.get("/api/ai/config")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["config"]["api_key"] == "sk-…qrst"
+    assert "sk-abcdefghijklmnopqrst" not in str(body)
+    assert body["disabled_by_env"] is False
+
+
+def test_config_reports_env_disabled(client, monkeypatch):
+    monkeypatch.setenv("TRACEVIEW_AI_PROVIDER", "none")
+    settings.reset_settings()
+    r = client.get("/api/ai/config")
+    assert r.json()["disabled_by_env"] is True
+    settings.reset_settings()

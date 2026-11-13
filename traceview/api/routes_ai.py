@@ -1,0 +1,223 @@
+"""AI 定位的 HTTP 入口（``api/routes_ai.py``，§9）。
+
+★ 一个内核、两个入口、MCP 零改动（D1 / §2 第 6 问）：
+  ``services_ai.analyze_step`` 是唯一内核，这里只是「参数校验 → 调 service
+  → 返回」的薄层。``analyze_step`` 不进 ``_SPECS``，也不进 ``mcp_tool_tiers``。
+
+全部挂在 ``/api/ai`` 下，**include_router 必须排在 app.mount("/") 之前**
+（Mount 会吞掉所有未匹配路径，app.py 已有这条注释）。
+
+错误映射（§9.1）：``AIError`` 在这里转成对应状态码的 JSON；
+``NotFound`` 由 app.py 的全局处理器映射成 404 ``not_found``。
+"""
+from __future__ import annotations
+
+import hashlib
+import threading
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel, Field
+
+from traceview.api import services_ai, services_proposals
+from traceview.settings import get_settings
+from traceview.store import ai_registry, db, index_db
+
+router = APIRouter(prefix="/api/ai", tags=["ai"])
+
+
+def _error(exc: services_ai.AIError) -> HTTPException:
+    """``AIError`` → HTTP 错误体（§9.1 表格）。"""
+    detail: dict[str, Any] = {"error": exc.error, "detail": exc.detail}
+    if exc.error == "invalid_output" and exc.raw:
+        # §9.1：带原始输出摘要，方便排查模型到底吐了什么
+        detail["raw"] = exc.raw[:500]
+    return HTTPException(status_code=exc.status, detail=detail)
+
+
+# ---------------------------------------------------------------------------
+# 请求体
+# ---------------------------------------------------------------------------
+
+
+class AnalyzeBody(BaseModel):
+    trace_id: int
+    action_key: str = Field(min_length=1)
+    archive_key: str = ""
+    model: str = ""
+
+
+class BatchBody(BaseModel):
+    trace_id: int
+    scope: str = Field(default="page", pattern="^(page|trace)$")
+    page_key: str = ""
+    action_keys: list[str] = Field(default_factory=list)
+    limit: int = Field(default=20, ge=1, le=100)
+
+
+class DecideBody(BaseModel):
+    decided_by: str = "human"
+
+
+# ---------------------------------------------------------------------------
+# 9.1 单步分析
+# ---------------------------------------------------------------------------
+
+
+@router.post("/analyze")
+def analyze(body: AnalyzeBody) -> dict:
+    """单 step 的 AI 定位分析 → 一条 ``proposed`` 提案（等人审批）。"""
+    try:
+        return services_ai.analyze_step(
+            body.trace_id, body.action_key,
+            archive_key=body.archive_key, model=body.model,
+        )
+    except services_ai.AIError as exc:
+        raise _error(exc) from exc
+
+
+# ---------------------------------------------------------------------------
+# 9.2 批量扫描（后台 job）
+# ---------------------------------------------------------------------------
+
+#: 进程内 job 表。与 ``store/call_stats.py`` 同一形态：单进程、
+#: ``threading.Thread(daemon=True)``。**不用 asyncio.create_task** ——
+#: ``analyze_step`` 是同步的、跑在 anyio.to_thread 里，没有事件循环可用。
+_JOBS: dict[str, dict] = {}
+_JOBS_LOCK = threading.Lock()
+
+
+def _pick_actions(body: BatchBody) -> list[str]:
+    """按 scope 自动挑 action_keys（§9.2：空 = 自动挑选）。"""
+    if body.action_keys:
+        return list(dict.fromkeys(body.action_keys))[: body.limit]
+    if body.scope == "trace":
+        rows = index_db.list_actions(body.trace_id) or []
+        return [str(r.get("action_key") or "") for r in rows
+                if str(r.get("action_key") or "")][: body.limit]
+
+    # page 级：只挑"该页有归档"的 action。归档 manifest 存了
+    # source_trace_id / host / path_pattern，用现成的 archive_page_key
+    # 派生比较即可（不建第二份索引，也不反查 page.json）。
+    from traceview.api import services_materialize, services_pages
+
+    keys: list[str] = []
+    for m in services_materialize.list_archives():
+        if int(m.get("source_trace_id") or -1) != body.trace_id:
+            continue
+        if services_pages.archive_page_key(m) != body.page_key:
+            continue
+        ak = str(m.get("source_action_key") or "")
+        if ak and ak not in keys:
+            keys.append(ak)
+    return keys[: body.limit]
+
+
+def _run_batch(job_id: str, body: BatchBody, action_keys: list[str]) -> None:
+    """后台逐个调内核。**单步失败不中断整批**（记 failed + 继续）。"""
+    for ak in action_keys:
+        try:
+            out = services_ai.analyze_step(body.trace_id, ak, model="")
+            pid = out["proposal"]["id"]
+            with _JOBS_LOCK:
+                _JOBS[job_id]["proposals"].append(pid)
+                _JOBS[job_id]["done"] += 1
+        except Exception:  # noqa: BLE001
+            with _JOBS_LOCK:
+                _JOBS[job_id]["failed"] += 1
+                _JOBS[job_id]["done"] += 1
+    with _JOBS_LOCK:
+        job = _JOBS[job_id]
+        job["status"] = "failed" if job["failed"] and not job["proposals"] else "done"
+
+
+@router.post("/analyze-batch", status_code=202)
+def analyze_batch(body: BatchBody) -> dict:
+    """整页 / 整包扫描 → 202 + job_id，进度查 ``GET /jobs/{id}``。"""
+    if body.scope == "page" and not body.page_key:
+        raise HTTPException(status_code=422, detail={
+            "error": "bad_arguments", "detail": "scope=page 时 page_key 必填"})
+    action_keys = _pick_actions(body)
+    job_id = "j-" + hashlib.sha1(
+        f"{body.trace_id}|{body.scope}|{body.page_key}|{action_keys}".encode()
+    ).hexdigest()[:6]
+    with _JOBS_LOCK:
+        _JOBS[job_id] = {
+            "job_id": job_id, "status": "running", "total": len(action_keys),
+            "done": 0, "failed": 0, "proposals": [],
+        }
+    t = threading.Thread(target=_run_batch, args=(job_id, body, action_keys),
+                         name=f"ai-batch-{job_id}", daemon=True)
+    t.start()
+    return {"job_id": job_id, "total": len(action_keys)}
+
+
+@router.get("/jobs/{job_id}")
+def get_job(job_id: str) -> dict:
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail={
+                "error": "not_found", "detail": f"job {job_id} 不存在"})
+        return dict(job)
+
+
+# ---------------------------------------------------------------------------
+# 9.3 提案列表
+# ---------------------------------------------------------------------------
+
+
+@router.get("/proposals")
+def list_proposals(
+    page_key: str = Query(..., min_length=1),
+    status: str = Query(default=""),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> dict:
+    return services_proposals.list_proposals(page_key, status=status, limit=limit)
+
+
+@router.get("/proposals/{proposal_id}")
+def get_proposal(proposal_id: str, page_key: str = Query(..., min_length=1)) -> dict:
+    return services_proposals.get_proposal(page_key, proposal_id)
+
+
+# ---------------------------------------------------------------------------
+# 9.4 审批
+# ---------------------------------------------------------------------------
+
+
+@router.post("/proposals/{proposal_id}/approve")
+def approve(proposal_id: str, body: DecideBody,
+            page_key: str = Query(..., min_length=1)) -> dict:
+    """批准 → merge。**失败仍 200**（业务结果，不是传输故障，§9.4）。"""
+    return services_proposals.approve_proposal(
+        page_key, proposal_id, decided_by=body.decided_by)
+
+
+@router.post("/proposals/{proposal_id}/reject")
+def reject(proposal_id: str, body: DecideBody,
+           page_key: str = Query(..., min_length=1)) -> dict:
+    return {"item": services_proposals.reject_proposal(
+        page_key, proposal_id, decided_by=body.decided_by)}
+
+
+# ---------------------------------------------------------------------------
+# 配置（§8.4 的掩码边界）
+# ---------------------------------------------------------------------------
+
+
+@router.get("/config")
+def get_config() -> dict:
+    """返回掩码后的配置。**全 key 绝不出现在这里**。"""
+    db.init_schema()   # 端点自保：表可能还没建
+    pub = ai_registry.public_config("default")
+    if pub is None:
+        raise HTTPException(status_code=404, detail={
+            "error": "not_found", "detail": "没有 AI provider 配置"})
+    return {
+        "config": pub,
+        "disabled_by_env": str(get_settings().ai_provider or "").lower() == "none",
+    }
+
+
+__all__ = ["router"]
