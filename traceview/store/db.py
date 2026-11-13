@@ -216,6 +216,30 @@ CREATE TABLE IF NOT EXISTS mcp_calls (
 );
 CREATE INDEX IF NOT EXISTS ix_mcp_calls_time ON mcp_calls(started_at);
 CREATE INDEX IF NOT EXISTS ix_mcp_calls_tool ON mcp_calls(tool_name, started_at);
+
+-- ---------------------------------------------------------------------------
+-- AI provider 配置（我们自己调模型；与「别人的 AI 来调 /mcp」无关，D1）
+-- ---------------------------------------------------------------------------
+-- 为什么落库而不是进 settings.py：换模型/换 key 是运营需求，塞进
+-- settings.py 就变成「改环境变量 + 重启」。同构先例是 mcp_tiers：代码只给
+-- SEED_* 默认值、只在表空时写，之后改库即生效（store/ai_registry.seed_defaults）。
+-- env 只留一个逃生舱 TRACEVIEW_AI_PROVIDER=none（见 settings.py）。
+--
+-- api_key **明文存**：用途是「显示给人复制」，与 mcp_default_token 同理；
+-- OAuth token 才是只存 sha256。边界在 GET /api/ai/config：key 只给掩码。
+CREATE TABLE IF NOT EXISTS ai_providers (
+    id          TEXT PRIMARY KEY,          -- "default"
+    protocol    TEXT NOT NULL CHECK(protocol IN ('chatgpt','claude')),
+    base_url    TEXT NOT NULL DEFAULT '',  -- 空 = 用协议默认
+    model       TEXT NOT NULL,
+    api_key     TEXT NOT NULL DEFAULT '',
+    max_tokens  INTEGER NOT NULL DEFAULT 4096,
+    temperature REAL NOT NULL DEFAULT 0.2,
+    timeout_s   INTEGER NOT NULL DEFAULT 120,
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    vision      INTEGER NOT NULL DEFAULT 1,   -- 0 = 该模型不吃图，走 L0
+    updated_at  TEXT NOT NULL
+);
 """
 
 _thread_local = threading.local()
@@ -254,17 +278,21 @@ def close(conn: sqlite3.Connection | None = None) -> None:
 
 
 def init_schema(conn: sqlite3.Connection | None = None) -> None:
-    """建表 + 首次初始化档位默认值。
+    """建表 + 首次初始化各注册表的默认值。
 
-    ``seed_defaults`` 是**惰性 import**：``mcp_registry`` 反过来也要用本模块的
+    ``seed_defaults`` 是**惰性 import**：两个 registry 反过来都要用本模块的
     连接，顶层互相 import 会成环。延迟到调用时再取，代价是一次 dict 查找。
+
+    ★ 两个 seed 都是"只在表空时写"：重复调用 ``init_schema``（启动、
+      测试、端点自保）不会覆盖运维已经改过的配置。
     """
     c = connect(conn)
     c.executescript(SCHEMA)
     c.commit()
-    from traceview.store import mcp_registry
+    from traceview.store import ai_registry, mcp_registry
 
     mcp_registry.seed_defaults(c)
+    ai_registry.seed_defaults(c)
 
 
 __all__ = ["SCHEMA", "connect", "close", "init_schema"]
