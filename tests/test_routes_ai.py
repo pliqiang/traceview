@@ -223,7 +223,9 @@ def test_batch_returns_202_and_job_progress(client, monkeypatch):
 
 def test_job_not_found(client):
     r = client.get("/api/ai/jobs/j-nope")
-    assert r.status_code == 404 and r.json()["detail"]["error"] == "not_found"
+    assert r.status_code == 404
+    # 顶层形状（旧断言读 detail["error"] 其实是在固化嵌套 bug）
+    assert r.json()["error"] == "not_found"
 
 
 def test_batch_single_failure_does_not_abort(client, monkeypatch):
@@ -360,6 +362,31 @@ def test_prune_never_drops_running_job(monkeypatch):
         left = set(routes_ai._JOBS)
     assert "j-live" in left, "运行中的 job 被 prune 掉了"
     assert len([k for k in left if k.startswith("j-done")]) == 1
+
+
+@pytest.mark.parametrize("method,path,body,status,error", [
+    ("post", "/api/ai/analyze-batch", {"trace_id": 3, "scope": "page"}, 422,
+     "bad_arguments"),
+    ("get", "/api/ai/jobs/j-does-not-exist", None, 404, "not_found"),
+    ("get", "/api/ai/proposals", None, 422, "bad_arguments"),
+])
+def test_every_error_body_has_top_level_error(client, method, path, body, status, error):
+    """★ 所有错误体必须是**顶层** ``{"error","detail"}``，不能嵌在 detail 里。
+
+    回归：``routes_ai`` 里有 4 处用了 ``HTTPException(detail={...})``，
+    FastAPI 会再包一层变成 ``{"detail": {"error": ...}}``。而前端
+    ``client.ts::request`` 只读顶层 ``body.error``，嵌套之后它读不到机器码，
+    还会把 dict ``JSON.stringify`` 成一坨字符串甩给用户。同一个文件里
+    两套错误形状是最难查的那种不一致。
+    """
+    r = getattr(client, method)(path, **({"json": body} if body else {}))
+    assert r.status_code == status, r.text
+    payload = r.json()
+    assert "error" in payload, f"顶层没有 error，实际形状：{payload}"
+    assert payload["error"] == error
+    # detail 必须是人可读字符串，不是嵌套 dict
+    assert isinstance(payload["detail"], str), (
+        f"detail 应是字符串（人话），实际 {type(payload['detail']).__name__}: {payload['detail']}")
 
 
 def test_config_masks_key(client):

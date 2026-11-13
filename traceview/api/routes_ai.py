@@ -16,7 +16,7 @@ import hashlib
 import threading
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -27,23 +27,28 @@ from traceview.store import ai_registry, db, index_db
 router = APIRouter(prefix="/api/ai", tags=["ai"])
 
 
-def _error(exc: services_ai.AIError) -> JSONResponse:
-    """``AIError`` → HTTP 错误体（§9.1 表格）。
+def _fail(status: int, error: str, detail: str) -> JSONResponse:
+    """所有非 ``AIError`` 的错误都走这里，保证**顶层**形状一致。
 
-    ★ 形状必须与 ``app.py`` 的全局异常处理器一致：
-      ``{"error": <机器码>, "detail": <人可读字符串>}`` 在**顶层**。
-      前端 ``client.ts::request`` 只读这两个顶层字段；用
-      ``HTTPException(detail={...})`` 会把整个 dict 塞进 ``detail`` 里，
-      前端读到的 ``error`` 恒为 ``http_409`` 之类的兜底码，而不是机器码。
+    ★ 为什么不直接 ``raise HTTPException(detail={...})``：FastAPI 会把整个
+      dict 再包一层，变成 ``{"detail": {"error": ..., "detail": ...}}``，
+      而前端 ``client.ts::request`` 只读顶层的 ``body.error`` / ``body.detail``。
+      嵌套之后它读不到机器码，还会把 dict ``JSON.stringify`` 成一坨字符串
+      甩给用户。同一个文件里两套错误形状是最难查的那种不一致 ——
+      所以 ``_error``（AIError 路径）与本函数必须产出一模一样的形状。
     """
+    return JSONResponse(
+        status_code=status, content={"error": error, "detail": detail}
+    )
+
+
+def _error(exc: services_ai.AIError) -> JSONResponse:
+    """``AIError`` → HTTP 错误体（§9.1 表格）。形状见 :func:`_fail`。"""
     detail: Any = exc.detail
     if exc.error == "invalid_output" and exc.raw:
         # §9.1：带原始输出摘要，方便排查模型到底吐了什么
         detail = f"{exc.detail}｜raw={exc.raw[:500]}"
-    return JSONResponse(
-        status_code=exc.status,
-        content={"error": exc.error, "detail": detail},
-    )
+    return _fail(exc.status, exc.error, detail)
 
 
 # ---------------------------------------------------------------------------
@@ -168,8 +173,7 @@ def _run_batch(job_id: str, body: BatchBody, action_keys: list[str]) -> None:
 def analyze_batch(body: BatchBody) -> dict:
     """整页 / 整包扫描 → 202 + job_id，进度查 ``GET /jobs/{id}``。"""
     if body.scope == "page" and not body.page_key:
-        raise HTTPException(status_code=422, detail={
-            "error": "bad_arguments", "detail": "scope=page 时 page_key 必填"})
+        return _fail(422, "bad_arguments", "scope=page 时 page_key 必填")
     action_keys = _pick_actions(body)
     # ★ job_id 必须**每次唯一**，不能只由请求参数派生：同参数重复提交会算出
     #   同一个 id，第二次的 ``_JOBS[job_id] = {...}`` 会把**仍在跑**的第一个
@@ -197,12 +201,11 @@ def analyze_batch(body: BatchBody) -> dict:
 
 
 @router.get("/jobs/{job_id}")
-def get_job(job_id: str) -> dict:
+def get_job(job_id: str):
     with _JOBS_LOCK:
         job = _JOBS.get(job_id)
         if job is None:
-            raise HTTPException(status_code=404, detail={
-                "error": "not_found", "detail": f"job {job_id} 不存在"})
+            return _fail(404, "not_found", f"job {job_id} 不存在")
         # ★ 深拷贝一份再出锁：``proposals`` 是 list，浅拷贝会让序列化阶段
         #   读到后台线程正在 append 的同一个对象（RuntimeError 或半截列表）。
         return {**job, "proposals": list(job.get("proposals") or [])}
@@ -233,8 +236,7 @@ def list_proposals(
     if page_key:
         return services_proposals.list_proposals(page_key, status=status, limit=limit)
     if trace_id is None:
-        raise HTTPException(status_code=422, detail={
-            "error": "bad_arguments", "detail": "page_key 或 trace_id 必填其一"})
+        return _fail(422, "bad_arguments", "page_key 或 trace_id 必填其一")
 
     import json
 
@@ -304,13 +306,12 @@ def reject(proposal_id: str, body: DecideBody,
 
 
 @router.get("/config")
-def get_config() -> dict:
+def get_config():
     """返回掩码后的配置。**全 key 绝不出现在这里**。"""
     db.init_schema()   # 端点自保：表可能还没建
     pub = ai_registry.public_config("default")
     if pub is None:
-        raise HTTPException(status_code=404, detail={
-            "error": "not_found", "detail": "没有 AI provider 配置"})
+        return _fail(404, "not_found", "没有 AI provider 配置")
     return {
         "config": pub,
         "disabled_by_env": str(get_settings().ai_provider or "").lower() == "none",
