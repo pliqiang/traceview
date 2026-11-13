@@ -575,8 +575,12 @@ def analyze_step(
         verification=verification,
         model=str(config.get("model") or ""),
     )
-    item = next(i for i in data["items"] if i["action_key"] == action_key
-                and i["archive_key"] == ak)
+    # ★ 按 create_proposal 明确给出的新 id 取，**不要**在 items 里按
+    #   action_key/archive_key 反查第一条：同一 step 允许重复分析并留多条
+    #   提案，反查永远取到最旧那条，界面会显示上一次的结论（看起来"没反应"）。
+    item = next(
+        i for i in data["items"] if i.get("id") == data.get("proposal_id")
+    )
     return {"proposal": item, "warnings": warnings}
 
 

@@ -582,6 +582,36 @@ def delete_archive(archive_key: str) -> None:
     services_regions.prune_archive(archive_key)
     for page_key in _pages_touching(archive_key):
         services_locators.drop_archive_geometry(page_key, archive_key)
+    _expire_proposals_for_archive(archive_key)
+
+
+def _expire_proposals_for_archive(archive_key: str) -> int:
+    """把引用该归档的待审批提案标成 ``expired``（§10.1 的唯一生产入口）。
+
+    ★ 必须单独扫 ``proposals.json``：``_pages_touching`` 只看
+      ``locators.json``，而一个"刚分析完、还没批准"的提案在 locators 里
+      一行都没有 —— 正好是最需要被处理的那批。
+
+    ★ 过期而不是删除：提案是 AI 结论的留痕，归档没了不代表那次判断没发生。
+      标成 ``expired`` 后它不再能批准（状态机里 expired 是终态）。
+
+    单个页面文件损坏不影响删归档本身（已经在删了），所以逐页 try。
+    """
+    root = layout.pages_root()
+    if not root.is_dir():
+        return 0
+    total = 0
+    from traceview.api import services_proposals
+
+    for child in root.iterdir():
+        if not child.is_dir() or child.name.endswith(".tmp"):
+            continue
+        try:
+            total += services_proposals.expire_for_archive(child.name, archive_key)
+        except Exception:  # noqa: BLE001
+            # 页面文件损坏：删归档这个动作本身不该因此失败
+            continue
+    return total
 
 
 def _pages_touching(archive_key: str) -> list[str]:

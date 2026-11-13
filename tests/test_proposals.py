@@ -487,6 +487,71 @@ def test_region_swap_on_merge(data_root):
     assert out["item"]["applied_locator_id"] == loc["id"]
 
 
+def test_brief_does_not_render_garbage_member_count(data_root):
+    """畸形 members（字符串）不该在列表里变成一个凭空的「N 项」。"""
+    _seed_page()
+    pid = _create(kind="multi", selector="#a")["items"][-1]["id"]
+    # 直接把 members 改成字符串，模拟手工/旧数据
+    items = list(services_proposals.read_proposals(PAGE_KEY)["items"])
+    for it in items:
+        if it["id"] == pid:
+            it["proposal"]["members"] = "not-a-list"
+    services_proposals._save_items(PAGE_KEY, items)  # noqa: SLF001
+
+    brief = services_proposals.list_proposals(PAGE_KEY)["items"][0]
+    assert brief["proposal"]["members_count"] == 0, (
+        "字符串的 len 会被当成成员数（10 = 字符数），展示层不该渲染坏数据")
+
+
+def test_expire_for_archive_only_touches_proposed(data_root):
+    """归档被删 → 待审批的提案过期；已决定的终态原样保留（§10.1）。"""
+    _seed_page()
+    p1 = _create(selector="#a")["items"][-1]["id"]
+    p2 = _create(selector="#b")["items"][-1]["id"]
+    p3 = _create(selector="#c")["items"][-1]["id"]
+    # p2 先拒绝（终态），p3 先批准（可能 applied / apply_failed）
+    services_proposals.reject_proposal(PAGE_KEY, p2)
+    services_proposals.approve_proposal(PAGE_KEY, p3)
+
+    n = services_proposals.expire_for_archive(PAGE_KEY, ARCHIVE_KEY)
+    assert n == 1, f"只该过期仍在 proposed 的那 1 条，实际 {n}"
+
+    assert _item(p1)["status"] == "expired"
+    assert "源归档已删除" in _item(p1)["failure_reason"]
+    assert _item(p2)["status"] == "rejected"          # 终态不被改写
+    assert _item(p3)["status"] in ("applied", "apply_failed")
+
+    # 过期后不能再批准（expired 是终态）
+    import pytest as _pytest
+
+    from fastapi import HTTPException
+
+    with _pytest.raises(HTTPException) as exc:
+        services_proposals.approve_proposal(PAGE_KEY, p1)
+    assert exc.value.status_code == 422
+
+
+def test_expired_proposal_cannot_be_applied_after_archive_gone(data_root):
+    """★ 端到端：归档删了 → 提案过期 → 不会再写出指向幽灵归档的 locator。
+
+    回归：``expire_proposal`` 有过完整实现但**零生产调用**，于是归档删除后
+    提案仍显示「待审批」并可被批准；merge 不校验归档存在性，会写出一条
+    ``observed_in`` 指向不存在归档的 locator，状态还显示「已应用」。
+    """
+    _seed_page()
+    pid = _create(selector="#ghost")["items"][-1]["id"]
+
+    from traceview.api import services_materialize
+
+    # 造一个真实归档目录，再删掉（走 delete_archive 的级联）
+    layout.archive_dir(ARCHIVE_KEY).mkdir(parents=True, exist_ok=True)
+    services_materialize.delete_archive(ARCHIVE_KEY)
+
+    assert _item(pid)["status"] == "expired"
+    # locators 一条都没多出来
+    assert services_locators.read_locators(PAGE_KEY)["locators"] == []
+
+
 def test_kind_region_writes_regions_not_locators(data_root):
     """§2 表格：region 落到页面级 regions/2，不在 locators/2 造一条定位。
 

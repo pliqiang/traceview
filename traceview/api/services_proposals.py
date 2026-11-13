@@ -251,7 +251,14 @@ def create_proposal(
                 "failure_reason": None,
             }
         )
-        return _save_items(page_key, items)
+        data = _save_items(page_key, items)
+        # ★ 必须把**新建那条**的 id 显式带出去。本函数允许同一 step 重复分析
+        #   而留多条提案（见 ``_new_id`` 的说明），调用方若靠
+        #   "按 action_key/archive_key 在 items 里找第一条" 反查，拿到的
+        #   永远是最旧那条 —— 表现为"再点一次 AI 分析，界面结论没变"，
+        #   而新提案其实已经落盘。这个字段是给调用方的唯一可靠出口。
+        data["proposal_id"] = proposal_id
+        return data
 
 
 def _brief(item: dict) -> dict:
@@ -264,11 +271,20 @@ def _brief(item: dict) -> dict:
     out = {k: v for k, v in item.items() if k not in ("proposal", "verification")}
     p = item.get("proposal") or {}
     v = item.get("verification") or {}
+    if not isinstance(p, dict):
+        p = {}
+    if not isinstance(v, dict):
+        v = {}
+    # ★ members_count 必须只在 members 真的是数组时才算：``len("abc")==3``
+    #   会把畸形的字符串当成"3 项"，前端显示一个凭空的成员数。本函数不负责
+    #   校验形状（那是 P2 pydantic 的事），但**展示层**不该把坏数据渲染成
+    #   一个看似正常的值 —— 那比不显示更难发现。
+    members = p.get("members")
     out["proposal"] = {
         "kind": p.get("kind"),
         "selector": p.get("selector"),
         "confidence": p.get("confidence"),
-        "members_count": len(p.get("members") or []),
+        "members_count": len(members) if isinstance(members, list) else 0,
     }
     out["verification"] = {
         "status": v.get("status"),
@@ -366,6 +382,39 @@ def expire_proposal(page_key: str, proposal_id: str) -> dict:
         _transition(item, "expired")
         _save_items(page_key, items)
         return item
+
+
+def expire_for_archive(page_key: str, archive_key: str) -> int:
+    """把该页里**指向某个已删归档**的待审批提案标成 ``expired``，返回条数。
+
+    ★ 这是 ``expired`` 这个终态唯一的**生产**入口。没有它的话：
+      ``_transition`` 里 ``proposed → expired`` 这条边永远走不到，归档被删
+      之后那些提案仍显示"待审批"、仍可被批准，而 merge 不做归档存在性
+      校验（``collect`` 也不校验），会写出一条 ``observed_in`` 指向不存在
+      归档的 locator，状态还显示"已应用" —— 用户看到成功，实际是脏数据。
+
+    ★ 只动 ``proposed``：``applied`` / ``rejected`` / ``expired`` 是终态，
+      历史记录不该因为归档被删而改写；``approved`` / ``apply_failed`` 说明
+      人已经决定过，保留其可重试/可诊断的原貌（重试时归档缺失会得到
+      ``apply_failed``，那也是如实结果）。
+    """
+    with page_lock(page_key):
+        data = read_proposals(page_key)
+        items = list(data.get("items") or [])
+        hit = 0
+        for item in items:
+            if item.get("archive_key") != archive_key:
+                continue
+            if item.get("status") != "proposed":
+                continue
+            item["status"] = "expired"
+            item["decided_by"] = None
+            item["decided_at"] = _now()
+            item["failure_reason"] = f"expired｜archive_key={archive_key}｜源归档已删除"
+            hit += 1
+        if hit:
+            _save_items(page_key, items)
+        return hit
 
 
 def retry_proposal(page_key: str, proposal_id: str) -> dict:

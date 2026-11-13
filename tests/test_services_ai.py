@@ -297,6 +297,39 @@ def test_analyze_step_happy_path_creates_proposal(data_root, monkeypatch):
     assert services_proposals.get_proposal(pk, out["proposal"]["id"])
 
 
+def test_reanalyze_same_step_returns_the_new_proposal(data_root, monkeypatch):
+    """★ 同一 step 再分析一次，必须返回**新**提案，不是最旧那条。
+
+    回归：``analyze_step`` 曾用
+    ``next(i for i in items if i["action_key"]==... and i["archive_key"]==...)``
+    反查刚写入的 item。而 ``create_proposal`` 有意允许同一 step 留多条提案
+    （重复分析是新记录，供对比），于是反查恒取到**最旧**那条 ——
+    界面上表现为"再点一次 AI 分析，结论没变"，而新提案其实已经落盘。
+    """
+    pk = None
+
+    def run(sel: str, conf: float):
+        content = {"kind": "single", "selector": sel, "why": "w",
+                   "confidence": conf}
+        fp = _base(monkeypatch, _FakeProvider(_ok(content)))
+        return ai.analyze_step(TRACE_ID, ACTION_KEY, provider=fp)
+
+    first = run("#old", 0.5)
+    second = run("#new", 0.9)
+
+    assert first["proposal"]["id"] != second["proposal"]["id"]
+    # 返回的必须就是这一次的结论
+    assert second["proposal"]["proposal"]["selector"] == "#new"
+    assert second["proposal"]["proposal"]["confidence"] == 0.9
+
+    # 磁盘上两条都在（重复分析留痕是有意的）
+    from traceview.api import services_pages
+
+    pk = services_pages.page_key_for(HOST, PATTERN)
+    ids = {i["id"] for i in services_proposals.read_proposals(pk)["items"]}
+    assert {first["proposal"]["id"], second["proposal"]["id"]} <= ids
+
+
 def test_retry_happens_exactly_once(data_root, monkeypatch):
     """§12 P2-5 验收：两次都不合 schema → provider 恰好被调 2 次。"""
     content = {"kind": "single", "selector": "#btn", "why": "w"}

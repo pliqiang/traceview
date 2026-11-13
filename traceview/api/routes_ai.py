@@ -97,6 +97,19 @@ def analyze(body: AnalyzeBody):
 _JOBS: dict[str, dict] = {}
 _JOBS_LOCK = threading.Lock()
 
+#: 已完成 job 的保留上限。``_JOBS`` 是纯内存表，不设上限就是**无界增长**：
+#: 每个不同的 (trace, scope, page, action_keys) 组合都留一份，长期跑下去
+#: 只增不减。超出时按插入顺序丢最旧的已完成项（dict 保序），
+#: 仍在 ``running`` 的一律不丢 —— 丢掉正在写的那条会让后台线程 KeyError。
+_MAX_FINISHED_JOBS = 64
+
+
+def _prune_jobs_locked() -> None:
+    """丢弃最旧的已完成 job。**调用方必须已持 ``_JOBS_LOCK``。**"""
+    finished = [jid for jid, j in _JOBS.items() if j.get("status") != "running"]
+    for jid in finished[: max(0, len(finished) - _MAX_FINISHED_JOBS)]:
+        _JOBS.pop(jid, None)
+
 
 def _pick_actions(body: BatchBody) -> list[str]:
     """按 scope 自动挑 action_keys（§9.2：空 = 自动挑选）。"""
@@ -130,16 +143,25 @@ def _run_batch(job_id: str, body: BatchBody, action_keys: list[str]) -> None:
         try:
             out = services_ai.analyze_step(body.trace_id, ak, model="")
             pid = out["proposal"]["id"]
-            with _JOBS_LOCK:
-                _JOBS[job_id]["proposals"].append(pid)
-                _JOBS[job_id]["done"] += 1
         except Exception:  # noqa: BLE001
+            # 每步都要推进 done，否则前端进度条会永久停在 running（§9.2）
             with _JOBS_LOCK:
-                _JOBS[job_id]["failed"] += 1
-                _JOBS[job_id]["done"] += 1
+                job = _JOBS.get(job_id)
+                if job is None:      # 已被 prune：线程自己收尾退出
+                    return
+                job["failed"] += 1
+                job["done"] += 1
+            continue
+        with _JOBS_LOCK:
+            job = _JOBS.get(job_id)
+            if job is None:
+                return
+            job["proposals"].append(pid)
+            job["done"] += 1
     with _JOBS_LOCK:
-        job = _JOBS[job_id]
-        job["status"] = "failed" if job["failed"] and not job["proposals"] else "done"
+        job = _JOBS.get(job_id)
+        if job is not None:          # 被 prune 过就没必要再收尾
+            job["status"] = "failed" if job["failed"] and not job["proposals"] else "done"
 
 
 @router.post("/analyze-batch", status_code=202)
@@ -149,14 +171,25 @@ def analyze_batch(body: BatchBody) -> dict:
         raise HTTPException(status_code=422, detail={
             "error": "bad_arguments", "detail": "scope=page 时 page_key 必填"})
     action_keys = _pick_actions(body)
-    job_id = "j-" + hashlib.sha1(
+    # ★ job_id 必须**每次唯一**，不能只由请求参数派生：同参数重复提交会算出
+    #   同一个 id，第二次的 ``_JOBS[job_id] = {...}`` 会把**仍在跑**的第一个
+    #   job 覆盖掉，于是两个线程往同一份计数里累加 —— 实测 done=4/total=2、
+    #   proposals 混进两批，前端进度条超过 100% 且无法区分是哪一次。
+    #   保留参数哈希做前缀（便于人眼关联"这是哪一类扫描"），加序号保证唯一。
+    base = hashlib.sha1(
         f"{body.trace_id}|{body.scope}|{body.page_key}|{action_keys}".encode()
     ).hexdigest()[:6]
     with _JOBS_LOCK:
+        job_id = f"j-{base}"
+        n = 1
+        while job_id in _JOBS:      # 撞了就加后缀，绝不覆盖已有 job
+            job_id = f"j-{base}-{n}"
+            n += 1
         _JOBS[job_id] = {
             "job_id": job_id, "status": "running", "total": len(action_keys),
             "done": 0, "failed": 0, "proposals": [],
         }
+        _prune_jobs_locked()
     t = threading.Thread(target=_run_batch, args=(job_id, body, action_keys),
                          name=f"ai-batch-{job_id}", daemon=True)
     t.start()
@@ -170,7 +203,9 @@ def get_job(job_id: str) -> dict:
         if job is None:
             raise HTTPException(status_code=404, detail={
                 "error": "not_found", "detail": f"job {job_id} 不存在"})
-        return dict(job)
+        # ★ 深拷贝一份再出锁：``proposals`` 是 list，浅拷贝会让序列化阶段
+        #   读到后台线程正在 append 的同一个对象（RuntimeError 或半截列表）。
+        return {**job, "proposals": list(job.get("proposals") or [])}
 
 
 # ---------------------------------------------------------------------------

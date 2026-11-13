@@ -512,16 +512,24 @@ export function useProposals(pageKey: string, status = "", enabled = true) {
 }
 
 /**
- * 批准 / 拒绝后同时失效两个查询：
- * - `keys.proposals`（状态机变了）
- * - `keys.pageElements`（approve 会 merge 进 locators/2，不失效列表就还是旧的）
+ * 批准 / 拒绝后要失效的查询。
  *
- * ★ 这正是 §12 P3-2 说的"切快照不误失效"要配的另一半：不带 archiveKey
- *   是为了不误失效，但**该**失效的 locators 一个都不能漏。
+ * - `keys.proposals`：状态机变了。
+ * - `keys.pageElements`：`single`/`multi` 的批准会 merge 进 `locators/2`。
+ * - `keys.pageRegions`：**`kind=region` 的批准写的是 `regions/2`**（§2 表格）。
+ *   漏掉这一条，批准后切块面板里看不到新块 —— 用户会以为"批了却没生效"，
+ *   而实际上块已经落盘。region 查询的 key 带 `archiveKey`，所以按前缀
+ *   批量失效该页的所有快照视角。
+ * - `keys.pageTree`：计数投影在 `page.json` 的 manifest 镜像里。
+ *
+ * ★ 这正是 §12 P3-2 说的"切快照不误失效"要配的另一半：key 不带 archiveKey
+ *   是为了不误失效，但**该**失效的资产一个都不能漏。
  */
 function invalidateAfterDecision(qc: ReturnType<typeof useQueryClient>, pageKey: string) {
   void qc.invalidateQueries({ queryKey: ["proposals", pageKey] });
   void qc.invalidateQueries({ queryKey: keys.pageElements(pageKey) });
+  // 前缀匹配：pageRegions 的 key 是 ["page-regions", pageKey, archiveKey]
+  void qc.invalidateQueries({ queryKey: ["page-regions", pageKey] });
   void qc.invalidateQueries({ queryKey: keys.pageTree() });
 }
 

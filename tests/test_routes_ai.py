@@ -287,6 +287,81 @@ def test_list_proposals_by_trace_for_inspector(client):
     assert client.get("/api/ai/proposals", params={"page_key": pk}).status_code == 200
 
 
+def test_batch_same_request_twice_gets_distinct_jobs(client, monkeypatch):
+    """★ 同参数重复提交必须是**两个** job，不能覆盖正在跑的那个。
+
+    回归：job_id 曾只由请求参数哈希派生，第二次提交算出同一个 id 并把
+    仍在跑的 job 字典整份覆盖 —— 两个线程往同一份计数累加，实测
+    done=4/total=2、两批 proposals 混在一起，前端进度条超过 100%。
+    """
+    import time
+
+    calls = {"n": 0}
+
+    def slow(tid, ak, **kw):
+        calls["n"] += 1
+        time.sleep(0.25)
+        return {"proposal": {"id": f"a-{calls['n']}"}, "warnings": []}
+
+    monkeypatch.setattr(services_ai, "analyze_step", slow)
+    body = {"trace_id": 3, "scope": "trace", "action_keys": ["call@1", "call@2"]}
+    j1 = client.post("/api/ai/analyze-batch", json=body).json()["job_id"]
+    j2 = client.post("/api/ai/analyze-batch", json=body).json()["job_id"]
+    assert j1 != j2, "同参数重复提交必须得到不同的 job_id"
+
+    for _ in range(80):
+        a = client.get(f"/api/ai/jobs/{j1}").json()
+        b = client.get(f"/api/ai/jobs/{j2}").json()
+        if a["status"] != "running" and b["status"] != "running":
+            break
+        time.sleep(0.02)
+
+    # 两个 job 各自独立计数，都不该超过自己的 total
+    for job in (a, b):
+        assert job["done"] == job["total"] == 2, job
+        assert len(job["proposals"]) == 2, job
+
+
+def test_jobs_table_is_bounded(monkeypatch):
+    """★ ``_JOBS`` 必须是有界的；否则长期运行只增不减。"""
+    from traceview.api import routes_ai
+
+    monkeypatch.setattr(routes_ai, "_MAX_FINISHED_JOBS", 3)
+    with routes_ai._JOBS_LOCK:
+        routes_ai._JOBS.clear()
+        for i in range(10):
+            routes_ai._JOBS[f"j-old{i}"] = {
+                "job_id": f"j-old{i}", "status": "done", "total": 1,
+                "done": 1, "failed": 0, "proposals": [],
+            }
+        routes_ai._prune_jobs_locked()
+        left = list(routes_ai._JOBS)
+    assert len(left) == 3, f"只该保留 3 条已完成的：{left}"
+    assert left == ["j-old7", "j-old8", "j-old9"], f"应丢最旧的：{left}"
+
+
+def test_prune_never_drops_running_job(monkeypatch):
+    """运行中的 job 绝不能丢 —— 丢了后台线程会 KeyError。"""
+    from traceview.api import routes_ai
+
+    monkeypatch.setattr(routes_ai, "_MAX_FINISHED_JOBS", 1)
+    with routes_ai._JOBS_LOCK:
+        routes_ai._JOBS.clear()
+        for i in range(5):
+            routes_ai._JOBS[f"j-done{i}"] = {
+                "job_id": f"j-done{i}", "status": "done", "total": 1,
+                "done": 1, "failed": 0, "proposals": [],
+            }
+        routes_ai._JOBS["j-live"] = {
+            "job_id": "j-live", "status": "running", "total": 5,
+            "done": 0, "failed": 0, "proposals": [],
+        }
+        routes_ai._prune_jobs_locked()
+        left = set(routes_ai._JOBS)
+    assert "j-live" in left, "运行中的 job 被 prune 掉了"
+    assert len([k for k in left if k.startswith("j-done")]) == 1
+
+
 def test_config_masks_key(client):
     ai_registry.save_config("default", {"api_key": "sk-abcdefghijklmnopqrst"}, None)
     r = client.get("/api/ai/config")
