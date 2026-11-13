@@ -1,9 +1,21 @@
-"""资源索引的构建、缓存与读取。
+"""资源索引的构建、缓存与读取（``api/services_resource_index.py``）。
 
 分两层：
 
-- ``parse/resources.py``：纯函数，扫 zip 造 ``URL → sha1``
-- ``store/resource_index.py``（本文件）：带缓存的读取入口
+- ``parse/resources.py``：纯函数，从**已打开的 zip** 造 ``URL → sha1`` 与 CSS 包
+- 本文件：带缓存的读取入口，负责定位/打开/关闭 zip、把句柄交给 parse 层
+
+★ **为什么在 api 层而不是 store 层**（2026-11-13 分类修正）：
+  原文件住在 ``store/resource_index.py``，顶层 import ``parse.resources``，
+  而 ``store/__init__.py`` 的文件头明确写着「不依赖 view / api / parse」，
+  依赖方向矩阵里 ``ALLOWED["store"]`` 也不含 ``parse``。它做的事其实是
+  **编排**（打开 zip → 调解析纯函数 → 读写缓存），不是数据访问，
+  放在 store 是分类错误。现在移到 api（``ALLOWED["api"]`` 含 parse + store），
+  两处既存违规一起消失，矩阵可以真正零豁免。
+
+★ 同时修掉 ``parse → store``：``read_css_bundle`` 曾惰性 import
+  ``store.layout`` 来定位原始 zip。现在路径解析收归本文件，
+  parse 层只认 ``ZipFile`` 句柄，不再知道数据存在磁盘哪里。
 
 **缓存落盘**（``traces/{key}/render_index.json``）而不是只放内存：
 进程重启后第一次渲染不用再扫 394 行 network + 读 40 个 CSS。
@@ -57,15 +69,21 @@ def invalidate(trace_key: str) -> None:
 
 
 def _build(trace_key: str) -> tuple[dict[str, str], dict[str, str]]:
+    """打开一次 zip，把**同一个句柄**交给两个 parse 纯函数。
+
+    ★ 旧实现打开两次：``build_indexes`` 一次，``read_css_bundle`` 通过
+      ``trace_key`` 自己再 ``open_zip`` 一次。合并后少一次 IO，且职责
+      边界清楚了 —— 谁打开谁关闭，parse 层不碰文件生命周期。
+    """
     try:
         z = open_zip(layout.raw_zip(trace_key))
     except Exception:
         return {}, {}
     try:
         index, mimes = build_indexes(z)
+        css = read_css_bundle(z, index, mimes=mimes)
     finally:
         z.close()
-    css = read_css_bundle(trace_key, index, mimes=mimes)
     return index, css
 
 

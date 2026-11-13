@@ -8,8 +8,9 @@
 """
 from __future__ import annotations
 
+from traceview.api import services_resource_index
 from traceview.model import SnapshotRef
-from traceview.store import index_db, resource_index
+from traceview.store import index_db
 from traceview.view import render as render_view
 
 
@@ -24,7 +25,7 @@ def build_html(
     trace = index_db.get_trace(trace_id)
     trace_key = trace["trace_key"]
 
-    index, css = resource_index.get(trace_key)
+    index, css = services_resource_index.get(trace_key)
 
     main = _expand(trace_id, trace_key, ref)
 

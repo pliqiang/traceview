@@ -1167,6 +1167,8 @@ export interface ProposalItem {
   decided_by: string | null;
   decided_at: string | null;
   applied_locator_id: string | null;
+  /** kind=region 批准后的区域块 id（§10.2 修订 b）。 */
+  applied_region_id?: string | null;
   /** apply_failed / invalid 时的人可读原因（§10.3）。 */
   failure_reason: string | null;
 }
@@ -1181,7 +1183,10 @@ export interface ProposalList {
 
 export interface DecideResult {
   item: ProposalItem;
+  /** single/multi 才有；kind=region 为 null（落到 regions/2，§2）。 */
   locator: Record<string, unknown> | null;
+  /** kind=region 才有：新建/复用的区域块（§10.2 修订 b）。 */
+  region?: Record<string, unknown> | null;
 }
 
 export interface AnalyzeResult {

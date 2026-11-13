@@ -972,9 +972,11 @@ L84/L201）——**不用 `asyncio.create_task`**：`services_ai` 是同步的�
 
 ### 10.2 merge 语义
 
-merge = 调 `services_locators.collect(page_key, region_id, items, actor="ai")`
+merge（`single` / `multi` / `none`）= 调
+`services_locators.collect(page_key, region_id, items, actor="ai")`
 （L214）。**不新写一条写入路径**——`README.md` 的 `ingest_stream` 章节已经论证过
-"唯一落盘路径"的价值，这里同理。
+"唯一落盘路径"的价值，这里同理。`kind=region` 是例外，走 `regions/2`，
+见下方实现期修订（b）。
 
 三条既有规则自动继承：
 
@@ -999,15 +1001,28 @@ merge = 调 `services_locators.collect(page_key, region_id, items, actor="ai")`
 > 第一个 `kind="block"` 的块，没有就 `apply_failed(region_missing)`。
 > 兜底标记 `region_assigned=fallback` 写进 note（只补空 note，不覆盖人填的）。
 >
-> **（b）`kind=region` 一期统一写 `locators/2`，不写 `regions/2`。**
-> §2 的表格说 region → 页面级 `regions/2`，而本节说 merge 一律调
-> `collect`（→ `locators/2`）—— 这是**方案自身的张力**。裁决：一期按
-> 本节执行（唯一写入路径的价值 > 为 region 单开一条），`container` 只存档
-> 在 proposal 里、不单独造块。理由是 `regions/2` 的写入语义是"整体替换
-> 块集合 + 几何按归档分记"，AI 给不出几何（同样是没有 rect），硬写会造出
-> 一个没有框的块。`tests/test_proposals.py::test_kind_region_written_as_
-> locator_with_recorded_tradeoff` 是这条取舍的行为锁：若以后改成写
-> `regions/2`，那条会红，提醒同步改文档。
+> **（b）`kind=region` 写 `regions/2`，不走 `collect`（2026-11-13 二次修正）。**
+> §2 的表格说 region → 页面级 `regions/2`，而本节原文说 merge 一律调
+> `collect`（→ `locators/2`）—— 这是**方案自身的张力**。
+>
+> 第一版裁决曾选"一期统一当 locator"，理由担心 `regions/2` 的"整体替换
+> 块集合"语义会造出一个没有框的块。复核后确认**那个担心不成立**：
+> `services_regions._clean_region` 在 `box_raw is None` 时根本不为本归档
+> 写框，只保留该块其它归档已有的框 —— 这正是 regions/2 里「这一屏没标
+> 过框」的**合法状态**（前端 `RegionListPanel` 也显式处理 `box === null`）。
+> 于是按 §2 的正确落点实现：
+>
+> - `_merge_approved` 按 kind 分流：`region` → `_merge_region` →
+>   `services_regions.save_regions`；`single`/`multi`/`none` → `collect`。
+> - `sel = proposal.container`（区域容器本身），`kind="block"`，**不带 box**。
+> - **安全追加**：`save_regions` 是整体替换，所以先把现有块全部读出、
+>   连同新块一起传回去，`removed` 恒为空，不会误把人标好的块标成 orphan。
+> - 块 id 由 `proposal_id` 派生（`r-ai-…`），恢复重放时幂等，不重复添加。
+> - 响应里 `locator` 为 null、`applied_locator_id` 保持 null，
+>   item 上另记 `applied_region_id`，并带 `region` 载荷（§9.4 形状兼容）。
+>
+> 行为锁：`tests/test_proposals.py::test_kind_region_writes_regions_not_locators`
+> 及同组三条（不误删旧块 / 幂等 / 缺 container 时 apply_failed）。
 
 ### 10.3 `apply_failed` 必须可见
 

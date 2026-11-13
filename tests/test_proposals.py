@@ -487,20 +487,85 @@ def test_region_swap_on_merge(data_root):
     assert out["item"]["applied_locator_id"] == loc["id"]
 
 
-def test_kind_region_written_as_locator_with_recorded_tradeoff(data_root):
-    """kind=region 一期按 §10.2 走 locators/2（§2 与 §10.2 的张力留此记录）。
+def test_kind_region_writes_regions_not_locators(data_root):
+    """§2 表格：region 落到页面级 regions/2，不在 locators/2 造一条定位。
 
-    ★ 这是**方向待裁决**的行为锁：若以后改成写 regions/2，这条会红，
-      提醒同步改文档（§附录「文档维护约定」）。
+    ★ 这是 2026-11-13 的方向修正（此前按 §10.2 一律走 collect，把 region
+      当成 single 处理了）。取舍记录在文档 §10.2 的实现期修订。
     """
     _seed_page()
     pid = _create(kind="region", selector="#nav",
                   container="#nav-root")["items"][0]["id"]
     out = services_proposals.approve_proposal(PAGE_KEY, pid)
     assert out["item"]["status"] == "applied"
-    loc = services_locators.read_locators(PAGE_KEY)["locators"][0]
-    assert loc["selector"] == "#nav"
-    assert "regions" not in {l.get("region_id") for l in [loc]}  # 没造新块
+    assert out["item"]["applied_region_id"]
+    assert out["item"]["applied_locator_id"] is None
+    assert out["locator"] is None
+    assert out["region"]["id"] == out["item"]["applied_region_id"]
+
+    # locators/2 一行没动
+    assert services_locators.read_locators(PAGE_KEY)["locators"] == []
+
+    regions = services_regions.read_regions(PAGE_KEY)["regions"]
+    by_id = {r["id"]: r for r in regions}
+    rid = out["item"]["applied_region_id"]
+    assert rid in by_id
+    assert by_id[rid]["sel"] == "#nav-root"      # container → 区域容器
+    assert by_id[rid]["kind"] == "block"
+    assert (by_id[rid].get("boxes") or {}) == {}  # 不编造几何（§7.2 无 rect）
+
+
+def test_region_merge_keeps_existing_regions(data_root):
+    """★ 安全追加：save_regions 是整体替换，不能把人标好的块算成 removed。"""
+    _seed_page()
+    # 再手工加一块，模拟人标好的旧块
+    import json
+
+    path = layout.page_regions(PAGE_KEY)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["regions"].append({
+        "id": "r-human", "name": "人标的侧栏", "kind": "left_rail",
+        "signature": "human|left_rail", "sel": "#sidebar", "boxes": {},
+    })
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    pid = _create(kind="region", selector="#nav",
+                  container="#nav-root")["items"][0]["id"]
+    out = services_proposals.approve_proposal(PAGE_KEY, pid)
+    assert out["item"]["status"] == "applied"
+    ids = {r["id"] for r in services_regions.read_regions(PAGE_KEY)["regions"]}
+    assert ids == {"r-block", "r-human", out["item"]["applied_region_id"]}
+    # 没有标注被标成 orphan（removed 为空）
+    assert all(not l.get("orphaned") for l in
+               services_locators.read_locators(PAGE_KEY)["locators"])
+
+
+def test_region_merge_is_idempotent_on_replay(data_root):
+    """approved 恢复重放时 region 不重复添加（§10.1 的幂等要求）。"""
+    _seed_page()
+    pid = _create(kind="region", selector="#nav",
+                  container="#nav-root")["items"][0]["id"]
+    out1 = services_proposals.approve_proposal(PAGE_KEY, pid)
+    n1 = len(services_regions.read_regions(PAGE_KEY)["regions"])
+
+    # 手工把状态拨回 approved 再重放
+    items = list(services_proposals.read_proposals(PAGE_KEY)["items"])
+    items[0]["status"] = "approved"
+    services_proposals._save_items(PAGE_KEY, items)  # noqa: SLF001
+    out2 = services_proposals.approve_proposal(PAGE_KEY, pid)
+
+    assert out2["item"]["status"] == "applied"
+    assert out2["item"]["applied_region_id"] == out1["item"]["applied_region_id"]
+    assert len(services_regions.read_regions(PAGE_KEY)["regions"]) == n1
+
+
+def test_region_without_container_is_apply_failed(data_root):
+    """§5.2 要求 region 必填 container；缺了不能悄悄造一个空块。"""
+    _seed_page()
+    pid = _create(kind="region", selector="#nav", container="")["items"][0]["id"]
+    out = services_proposals.approve_proposal(PAGE_KEY, pid)
+    assert out["item"]["status"] == "apply_failed"
+    assert "invalid_proposal" in out["item"]["failure_reason"]
     assert services_regions.read_regions(PAGE_KEY)["regions"][0]["id"] == "r-block"
 
 

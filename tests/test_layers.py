@@ -42,17 +42,21 @@ ALLOWED: dict[str, set[str]] = {
 
 #: **既存违规的精确豁免**（文件相对 ROOT, 目标层）。
 #:
-#: ★ 这是**债务清单**，不是放宽。三处都是 AI 定位（P0/P1）之前既有的、
-#:   与本次需求无关的循环/反向依赖，正确解法是独立重构那两个模块，
-#:   不该混进这条线里顺手改。放在这里是为了让守卫**真正开始扫描 60 个模块**
-#:   （而不是继续空跑），同时不让"承认旧债"变成"放行新债"。
+#: ★ 2026-11-13 已清零：原先的三处既存违规通过一次**分类修正**独立重构掉了
+#:   （见 commit 说明）：
+#:   - ``parse/resources.py → store``：``read_css_bundle`` 改为收已打开的
+#:     ``ZipFile`` 句柄，删掉惰性 import ``store.layout`` 的 ``_raw_zip_path``。
+#:     parse 层不再知道数据存在磁盘哪里。
+#:   - ``store/resource_index.py → parse``（两处）：该模块做的是"打开 zip →
+#:     调解析纯函数 → 读写缓存"的**编排**，不是数据访问；移到
+#:     ``api/services_resource_index.py``（ALLOWED["api"] 含 parse + store），
+#:     ``store/`` 不再有这个分类错误的文件。
 #:
-#: 精确性由 :func:`test_exemption_ledger_is_exact` 双向锁定：
-#: 少一项 → ``test_dependency_matrix`` 报红；多一项或过期 → 那条报红。
-KNOWN_VIOLATIONS: set[tuple[str, str]] = {
-    ("parse/resources.py", "store"),          # _raw_zip_path 惰性取 layout.raw_zip
-    ("store/resource_index.py", "parse"),     # 顶层 import parse.resources / zip_reader
-}
+#:   现在是空集，且 :func:`test_exemption_ledger_is_exact` 要求**真实违规集
+#:   也是空**（``test_dependency_matrix`` 报红即新增违规）。留着这个空集是
+#:   为了让"往里加东西"变成一个显式的、会被 review 看见的动作，而不是
+#:   悄悄删掉守卫。
+KNOWN_VIOLATIONS: set[tuple[str, str]] = set()
 
 
 def _layer_of(path: Path) -> str:
@@ -108,11 +112,11 @@ def test_root_actually_scans_modules():
 
 
 def test_dependency_matrix():
-    """没有任何**新增**违规。既存项列在 KNOWN_VIOLATIONS 里（见上）。"""
-    new = _violations() - KNOWN_VIOLATIONS
-    assert not new, (
-        "依赖方向新增违规（api→view→store→model，parse→model，settings/model 为共享叶子）:\n  "
-        + "\n  ".join(f"{f}: {t}" for f, t in sorted(new))
+    """**零违规**。豁免台账已清空，任何一项出现都必须修代码而不是加豁免。"""
+    violations = _violations() - KNOWN_VIOLATIONS
+    assert not violations, (
+        "依赖方向违规（api→view→store→model，parse→model，settings/model 为共享叶子）:\n  "
+        + "\n  ".join(f"{f}: {t}" for f, t in sorted(violations))
     )
 
 
@@ -123,7 +127,9 @@ def test_exemption_ledger_is_exact():
       "以后可以在这里塞违规"的永久后门；
     - 代码里有但豁免里没有 → 由 ``test_dependency_matrix`` 报红（防新增）。
 
-    双向锁定之后，往 KNOWN_VIOLATIONS 里加东西必须是有意识的、且立刻可见。
+    ★ 零违规时这条**不能**靠"实际违规集非空"来防空跑 —— 那样重构完
+      反而会红。改为直接断言守卫扫到了足够多的模块，把"空跑"这个
+      风险交给 :func:`test_root_actually_scans_modules`，各管一件事。
     """
     actual = _violations()
     stale = KNOWN_VIOLATIONS - actual
@@ -131,7 +137,8 @@ def test_exemption_ledger_is_exact():
         "以下豁免已过期（违规不再存在，请从 KNOWN_VIOLATIONS 删除）:\n  "
         + "\n  ".join(f"{f}: {t}" for f, t in sorted(stale))
     )
-    assert actual, "守卫没有扫到任何违规 —— 检查 ROOT / _violations 是否又空跑了"
+    assert KNOWN_VIOLATIONS == actual, "豁免集与真实违规不一致"
+    assert ROOT.is_dir() and len(list(_iter_modules())) >= 50, "守卫可能又空跑了"
 
 
 def test_no_module_imports_api():
@@ -161,11 +168,14 @@ def test_view_does_not_import_parse():
 
 
 def test_store_does_not_import_view_or_parse():
-    """store 不得反向依赖上层；既存的 resource_index → parse 已在豁免台账里。"""
+    """store 不得反向依赖上层（``store/__init__.py`` 文件头的硬约束）。
+
+    2026-11-13 起零豁免：原先的 ``resource_index → parse`` 已通过把该模块
+    移到 api 层（分类修正）消除，不再是"承认旧债"。
+    """
     violations = [
         str(p.relative_to(ROOT)).replace("\\", "/")
         for p in (ROOT / "store").rglob("*.py")
         if {"view", "parse"} & set(_imports(ast.parse(p.read_text(encoding="utf-8"))))
-        and (str(p.relative_to(ROOT)).replace("\\", "/"), "parse") not in KNOWN_VIOLATIONS
     ]
-    assert not violations, f"store 层 import 了上层（新增）: {violations}"
+    assert not violations, f"store 层 import 了上层: {violations}"

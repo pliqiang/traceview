@@ -18,8 +18,7 @@ import json
 import zipfile
 from urllib.parse import urlparse
 
-from traceview.parse.zip_reader import open_zip, read_resource
-from traceview.settings import get_settings
+from traceview.parse.zip_reader import read_resource
 
 
 def build_url_index(z: zipfile.ZipFile) -> dict[str, str]:
@@ -107,7 +106,7 @@ def _normalize(url: str) -> str:
 
 
 def read_css_bundle(
-    trace_key: str,
+    z: zipfile.ZipFile,
     index: dict[str, str],
     *,
     mimes: dict[str, str] | None = None,
@@ -116,6 +115,13 @@ def read_css_bundle(
     """读出索引里所有 CSS 文件的文本，供 ``<link>`` 内联。
 
     **不内联就会白屏** —— sandbox iframe 无法跨域取样式表。
+
+    ★ 收**已打开的** ``ZipFile`` 而不是 ``trace_key``：本模块是 parse 层，
+      「原始 zip 存在磁盘哪个路径」是 store 的知识。曾经这里用
+      ``_raw_zip_path(trace_key)`` 惰性 import ``store.layout``，
+      造出 ``parse → store`` 的反向依赖（依赖方向矩阵违规）。
+      调用方（``api/services_resource_index`` / 测试）负责打开并关闭句柄，
+      本函数只管"从句柄里读哪些条目"。
 
     判「是不是 CSS」有两条依据，任一成立即可：
 
@@ -134,35 +140,22 @@ def read_css_bundle(
     """
     out: dict[str, str] = {}
     mime_map = mimes or {}
-    try:
-        z = open_zip(_raw_zip_path(trace_key))
-    except Exception:
-        return out
-    try:
-        seen: set[str] = set()
-        for sha1 in index.values():
-            if sha1 in seen or len(out) >= limit:
-                continue
-            seen.add(sha1)
-            got = read_resource(z, sha1)
-            if got is None:
-                continue
-            data, name = got
-            is_css = str(mime_map.get(sha1) or "").startswith("text/css") or (
-                name.lower().endswith(".css")
-            )
-            if not is_css:
-                continue
-            out[sha1] = data.decode("utf-8", errors="replace")
-    finally:
-        z.close()
+    seen: set[str] = set()
+    for sha1 in index.values():
+        if sha1 in seen or len(out) >= limit:
+            continue
+        seen.add(sha1)
+        got = read_resource(z, sha1)
+        if got is None:
+            continue
+        data, name = got
+        is_css = str(mime_map.get(sha1) or "").startswith("text/css") or (
+            name.lower().endswith(".css")
+        )
+        if not is_css:
+            continue
+        out[sha1] = data.decode("utf-8", errors="replace")
     return out
-
-
-def _raw_zip_path(trace_key: str):
-    from traceview.store import layout
-
-    return layout.raw_zip(trace_key)
 
 
 __all__ = ["build_url_index", "build_indexes", "read_css_bundle"]

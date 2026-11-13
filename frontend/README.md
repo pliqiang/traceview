@@ -211,7 +211,7 @@ faint-foreground / panel     4.7    border-strong     2.1
 |---|---:|---|
 | `GET /api/traces/{id}/html` | ~110 | 快照 → 完整 HTML 文档（iframe `src` 直用） |
 | `traceview/view/render.py` | ~430 | DOM 树 → HTML：剥脚本、资源改写、CSS 内联、iframe `srcdoc` 嵌套 |
-| `traceview/parse/resources.py` + `store/resource_index.py` | ~200 | `trace.network` → URL→sha1 索引，落盘缓存 |
+| `traceview/parse/resources.py` + `api/services_resource_index.py` | ~200 | `trace.network` → URL→sha1 索引，落盘缓存（编排层在 api，parse 只认 ZipFile 句柄） |
 | `GET /api/traces/{id}/frames` | ~35 | 全量槽位 |
 | `size_bytes` in `/api/traces` | 6 | 表格"大小"列 |
 

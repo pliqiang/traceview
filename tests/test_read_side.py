@@ -20,9 +20,10 @@ from pathlib import Path
 
 import pytest
 
+from traceview.api import services_resource_index
 from traceview.parse import events, resources
 from traceview.parse.zip_reader import open_zip
-from traceview.store import cache, index_db, layout, resource_index, writer
+from traceview.store import cache, index_db, layout, writer
 from traceview.view import expand
 
 
@@ -163,10 +164,13 @@ def test_css_bundle_found_by_mime_without_extension(tmp_path, monkeypatch):
     key = _css_sha()  # 用内容哈希当 key，让 raw_zip 能找到这份文件
     layout.raw_zip(key).write_bytes(path.read_bytes())
 
-    index, mimes = resources.build_indexes(open_zip(path))
-    assert mimes.get(_css_sha()) == "text/css"
-
-    bundle = resources.read_css_bundle(key, index, mimes=mimes)
+    # ★ parse 层现在是纯函数：同一个已打开句柄交给两个函数，由调用方关闭。
+    #   旧实现里 read_css_bundle 收 trace_key 自己再开一次 zip（parse→store
+    #   反向依赖），且 build_indexes 的句柄从未关闭。这里一并修正。
+    with open_zip(path) as z:
+        index, mimes = resources.build_indexes(z)
+        assert mimes.get(_css_sha()) == "text/css"
+        bundle = resources.read_css_bundle(z, index, mimes=mimes)
     assert _css_sha() in bundle
     assert "rgb(200,0,0)" in bundle[_css_sha()]
 
@@ -178,9 +182,10 @@ def test_css_bundle_found_by_suffix_when_no_network(tmp_path):
         resource_name=f"resources/{_css_sha()}.css",
         with_network=False,
     )
-    index, mimes = resources.build_indexes(open_zip(path))
-    assert mimes == {}
-    bundle = resources.read_css_bundle("suffix-only", index, mimes=mimes)
+    with open_zip(path) as z:
+        index, mimes = resources.build_indexes(z)
+        assert mimes == {}
+        bundle = resources.read_css_bundle(z, index, mimes=mimes)
     # 没有 network 就没有 url_index，读不出东西 —— 这里只断言不抛错且不误判
     assert isinstance(bundle, dict)
 
@@ -188,9 +193,10 @@ def test_css_bundle_found_by_suffix_when_no_network(tmp_path):
 def test_css_bundle_skips_non_css(tmp_path):
     """mime 不是 CSS、后缀也不是 ``.css`` → 不读进内联包。"""
     path = _build_zip(tmp_path / "c.zip", resource_name=f"resources/{_css_sha()}")
-    index, mimes = resources.build_indexes(open_zip(path))
-    mimes[_css_sha()] = "image/png"       # 故意改错
-    bundle = resources.read_css_bundle("wrong-mime", index, mimes=mimes)
+    with open_zip(path) as z:
+        index, mimes = resources.build_indexes(z)
+        mimes[_css_sha()] = "image/png"       # 故意改错
+        bundle = resources.read_css_bundle(z, index, mimes=mimes)
     assert _css_sha() not in bundle
 
 
@@ -310,7 +316,7 @@ def _seed_trace(tmp_path, monkeypatch) -> tuple[int, str]:
 
     db.close()
     cache.clear()
-    resource_index.clear()
+    services_resource_index.clear()
     db.init_schema()
     path = _build_zip(tmp_path / "i.zip", resource_name=f"resources/{_css_sha()}")
     with path.open("rb") as fh:
@@ -419,14 +425,14 @@ def test_render_index_version_bump_invalidates_old_cache(tmp_path, monkeypatch):
     path.parent.mkdir(parents=True, exist_ok=True)
     # 旧版本产物：css 为空（旧逻辑判不出无扩展名的样式表）
     path.write_text(json.dumps({"url_index": {}, "css": {}}), encoding="utf-8")
-    resource_index.clear()
-    assert resource_index._read_disk(key) is None
+    services_resource_index.clear()
+    assert services_resource_index._read_disk(key) is None
 
     # 新版本产物能正常读回
     path.write_text(
-        json.dumps({"version": resource_index._CACHE_VERSION, "url_index": {"a": "b"}, "css": {"b": "x"}}),
+        json.dumps({"version": services_resource_index._CACHE_VERSION, "url_index": {"a": "b"}, "css": {"b": "x"}}),
         encoding="utf-8",
     )
-    resource_index.clear()
-    got = resource_index._read_disk(key)
+    services_resource_index.clear()
+    got = services_resource_index._read_disk(key)
     assert got == ({"a": "b"}, {"b": "x"})

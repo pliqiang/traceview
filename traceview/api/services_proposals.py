@@ -4,7 +4,8 @@
 ============
 
 AI 的输出**不是一段文字，是一次「写入提案」**（``docs/ai-locator-plan.md`` §1.1）。
-所以本模块只负责四件事：读、写、状态迁移、把批准的提案 merge 进 ``locators/2``。
+所以本模块只负责四件事：读、写、状态迁移、把批准的提案 merge 进资产库
+（``single``/``multi`` → ``locators/2``；``region`` → ``regions/2``，§2）。
 **不调模型、不组装 evidence、不定义 proposal 的 pydantic 模型** —— 那是
 ``services_ai``（P2）的事，本模块只把已经校验过的 dict 存起来。
 
@@ -423,6 +424,7 @@ def _finish_merge(
                 f"｜终态未持久化（{type(exc).__name__}），可重试"
             )
             result["locator"] = None
+            result.pop("region", None)
     return result
 
 
@@ -446,13 +448,14 @@ def _fallback_region(page_key: str) -> dict | None:
 
 
 def _items_from_proposal(proposal: dict) -> list[dict]:
-    """把 §5.2 的 proposal 摊成 ``collect`` 的 ``items``。
+    """把 §5.2 的 proposal 摊成 ``collect`` 的 ``items``（**不含 region**）。
 
-    - ``single`` / ``region``：一条 selector
+    - ``single``：一条 selector
     - ``multi``：``members[]`` 逐条（``container`` 是共同父容器，不是一条定位，
       不单独写成 locator —— 它是"这一组在哪"的说明，不是"点的是哪个"）
     - ``none``：**空列表**。答不出来的提案不该产生任何 locator；
       审批人批准它也没有可写的东西，这是契约的一部分。
+    - ``region``：走 :func:`_merge_region` 写 ``regions/2``，不进这里（§2）。
     """
     kind = proposal.get("kind")
     if kind == "none":
@@ -474,6 +477,86 @@ def _items_from_proposal(proposal: dict) -> list[dict]:
     return [{"selector": sel, "tag": "", "text": ""}] if sel else []
 
 
+def _merge_region(
+    page_key: str, item: dict, proposal: dict, archive_key: str, proposal_id: str
+) -> tuple[str, dict]:
+    """把 ``kind=region`` 的提案写进 ``regions/2``（§2 表格的正确落点）。
+
+    ★ 与 locator 路径分开：region 是「一块区域（容器本身）」，落到页面级
+      ``regions/2``；不该在 ``locators/2`` 里造一条"点的是哪个元素"的定位。
+      （2026-11-13 之前的实现按 §10.2 一律走 collect，是按 single 处理了
+      region，与本函数互为修正；取舍记录在文档 §10.2。）
+
+    ★ **安全追加**：``save_regions`` 是"整体替换块集合"，只传新块会把人
+      标好的旧块算进 ``removed`` 并触发 ``orphan_regions``。所以这里先读出
+      全部现有块、连同新块一起传回去，``removed`` 恒为空。
+
+    ★ **不编造几何**：AI 给不出 bbox（§7.2 实测冻结视图元素无 rect），
+      新块不带 ``box``。``_clean_region`` 在 ``box_raw is None`` 时不为本
+      归档写框，只保留该块其它归档已有的框 —— 这正好是 regions/2 里
+      「这一屏没标过框」的合法状态，不是残缺数据。
+
+    ★ **幂等**：块 id 由 ``proposal_id`` 派生，重放 merge（approved 恢复边）
+      时若已存在就复用，不重复添加。
+
+    返回 ``(region_id, region_dict)``；失败抛异常，由 ``_merge_approved``
+    的兜底统一转 ``apply_failed``。
+    """
+    from traceview.api import services_materialize
+
+    container = str(proposal.get("container") or "").strip()
+    if not container:
+        raise ValueError("kind=region 缺 container（区域容器 selector）")
+
+    region_id = "r-ai-" + proposal_id.removeprefix("a-")
+    existing = services_regions.read_regions(page_key).get("regions") or []
+    if any(str(r.get("id") or "") == region_id for r in existing):
+        hit = next(r for r in existing if str(r.get("id") or "") == region_id)
+        return region_id, hit
+
+    # viewport 只用于 _clean_region 的参数校验（本块不带 box），从归档
+    # manifest 取；拿不到就用合法缺省，不编造一个"这一屏的框"。
+    manifest = None
+    try:
+        manifest = services_materialize.read_manifest(archive_key)
+    except Exception:  # noqa: BLE001
+        pass
+    vw = int((manifest or {}).get("viewport_w") or 1000)
+    vh = int((manifest or {}).get("viewport_h") or 800)
+    viewport = {"w": max(100, min(vw, 20000)), "h": max(100, min(vh, 20000))}
+
+    payload_regions = [
+        {
+            "id": str(r.get("id") or ""),
+            "name": str(r.get("name") or ""),
+            "kind": str(r.get("kind") or "block"),
+            "signature": str(r.get("signature") or ""),
+            "sel": str(r.get("sel") or ""),
+        }
+        for r in existing
+    ]
+    payload_regions.append({
+        "id": region_id,
+        "name": f"AI 区域 {proposal_id}",
+        "kind": "block",
+        "signature": f"{container}|block",
+        "sel": container,
+        # ★ 刻意不给 box：见 docstring
+    })
+
+    result = services_regions.save_regions(page_key, {
+        "archive_key": archive_key,
+        "viewport": viewport,
+        "source": "manual",
+        "regions": payload_regions,
+    })
+    hit = next((r for r in result.get("regions") or []
+                if str(r.get("id") or "") == region_id), None)
+    if hit is None:
+        raise RuntimeError("save_regions 后找不到新建的区域")
+    return region_id, hit
+
+
 def _failure(item: dict, kind: str, archive_key: str, detail: str) -> None:
     """写 ``apply_failed``：给人看的话，不写堆栈（§10.3）。
 
@@ -491,64 +574,89 @@ def _failure(item: dict, kind: str, archive_key: str, detail: str) -> None:
     item["failure_reason"] = f"{kind}｜archive_key={archive_key}｜{detail}"
 
 
+def _merge_locator(
+    page_key: str, item: dict, proposal: dict, proposal_id: str,
+    archive_key: str, decided_by: str,
+) -> dict | None:
+    """``single`` / ``multi`` / ``none`` 的 merge：走 ``collect``（§10.2）。
+
+    返回刚写入/更新的那条 locator（供 §9.4 的 ``applied_locator_id``），
+    失败调 :func:`_failure` 并返回 ``None``。异常由 ``_merge_approved``
+    的兜底统一转成 ``apply_failed``，这里不自己吞。
+    """
+    to_collect = _items_from_proposal(proposal)
+    if not to_collect:
+        _failure(item, "locator_gone", archive_key,
+                 "proposal 没有可写入的 selector（kind=none）")
+        return None
+    region = _fallback_region(page_key)
+    if region is None:
+        _failure(item, "region_missing", archive_key,
+                 "该页没有 kind=block 的兜底块")
+        return None
+
+    result = services_locators.collect(
+        page_key,
+        str(region["id"]),
+        {"items": to_collect},
+        archive_key=archive_key,
+        actor="ai",
+        proposal_id=proposal_id,
+        decided_by=decided_by,
+        decided_at=str(item.get("decided_at") or _now()),
+        # §10.2：兜底块标记写进 note（只补空 note，不覆盖人填的）。
+        fallback_note="region_assigned=fallback",
+    )
+    locators = result.get("locators") or []
+    first_sel = to_collect[0]["selector"]
+    applied = next(
+        (loc for loc in locators if loc.get("selector") == first_sel), None
+    )
+    if applied is None:
+        _failure(item, "locator_gone", archive_key,
+                 "merge 后找不到写入的 locator")
+        return None
+    _transition(item, "applied")
+    item["applied_locator_id"] = applied.get("id")
+    item["failure_reason"] = None
+    return dict(applied)
+
+
 def _merge_approved(page_key: str, item: dict, *, decided_by: str) -> dict:
     """``approved`` 之后的 merge 主体。**调用方必须已持锁、且已落盘 approved**。
 
     抽出来是为了让 :func:`retry_proposal` / 恢复重放共用同一段实现 ——
-    复制第二份 merge 逻辑迟早会让几条路的行为分叉（尤其"失败时不抛异常"）。
+    复制第二份 merge 逻辑迟早会让几条路的行为分叉。
 
-    ★ **整个函数不向外抛异常**：准备阶段（读 regions / 摊平 proposal）也
-      在 try 里。曾经 ``_fallback_region`` 与 ``_items_from_proposal`` 在
-      try 之外，损坏的 ``regions.json`` 会冒成 HTTP 404、畸形 proposal 会
-      冒成 AttributeError → 500，而 §9.4 明确要求失败时 HTTP 仍是 200、
-      §10.3 明确把"页面文件损坏"列为必须 apply_failed 的 merge 失败。
+    ★ **按 kind 分流**（§2 表格）：
+      - ``region`` → ``regions/2``（一块区域，容器本身）
+      - ``single`` / ``multi`` / ``none`` → ``locators/2``（经 collect）
+
+    ★ **整个函数不向外抛异常**：准备阶段也在 try 里。损坏的
+      ``regions.json`` 会冒成 HTTP 404、畸形 proposal 会冒 AttributeError，
+      而 §9.4 要求失败时 HTTP 仍是 200、§10.3 要求损坏不能静默。
     """
     proposal_id = str(item.get("id") or "")
     archive_key = str(item.get("archive_key") or "")
     locator: dict | None = None
+    region_payload: dict | None = None
 
     try:
         proposal = item.get("proposal") or {}
-        to_collect = _items_from_proposal(proposal)
-        region = _fallback_region(page_key)
-
-        if region is None:
-            _failure(item, "region_missing", archive_key,
-                     "该页没有 kind=block 的兜底块")
-        elif not to_collect:
-            _failure(item, "locator_gone", archive_key,
-                     "proposal 没有可写入的 selector（kind=none）")
+        if proposal.get("kind") == "region":
+            # §2：region 落到页面级 regions/2，不在 locators/2 造一条定位。
+            rid, region_payload = _merge_region(
+                page_key, item, proposal, archive_key, proposal_id)
+            _transition(item, "applied")
+            item["applied_region_id"] = rid
+            item["applied_locator_id"] = None
+            item["failure_reason"] = None
         else:
-            result = services_locators.collect(
-                page_key,
-                str(region["id"]),
-                {"items": to_collect},
-                archive_key=archive_key,
-                actor="ai",
-                proposal_id=proposal_id,
-                decided_by=decided_by,
-                decided_at=str(item.get("decided_at") or _now()),
-                # §10.2：兜底块标记写进 note（只补空 note，不覆盖人填的）。
-                fallback_note="region_assigned=fallback",
-            )
-            # 找到刚写入/更新的那条 locator：按 selector 反查（collect
-            # 的返回里没有 id 列，而 §9.4 要给出 applied_locator_id）。
-            locators = result.get("locators") or []
-            first_sel = to_collect[0]["selector"]
-            applied = next(
-                (loc for loc in locators if loc.get("selector") == first_sel), None
-            )
-            if applied is None:
-                _failure(item, "locator_gone", archive_key,
-                         "merge 后找不到写入的 locator")
-            else:
-                _transition(item, "applied")
-                item["applied_locator_id"] = applied.get("id")
-                item["failure_reason"] = None
-                locator = dict(applied)
+            locator = _merge_locator(
+                page_key, item, proposal, proposal_id, archive_key, decided_by)
     except HTTPException as exc:
-        # 404 = 块/页面没了；422 = 数据形状或限值不合法（含 selector 过长、
-        # members 超上限）。分开报，别把"校验没过"说成"文件坏了"。
+        # 404 = 块/页面没了；422 = 数据形状或限值不合法。分开报，
+        # 别把"校验没过"说成"文件坏了"。
         if exc.status_code == 404:
             kind, detail = "region_missing", str(exc.detail)
         elif exc.status_code == 422:
@@ -557,29 +665,35 @@ def _merge_approved(page_key: str, item: dict, *, decided_by: str) -> dict:
             kind, detail = "write_conflict", str(exc.detail)
         _failure(item, kind, archive_key, detail)
     except (AttributeError, TypeError, ValueError) as exc:
-        # 畸形 proposal（members 是字符串 / 元素非对象等）：
-        # 别把 AttributeError / ValueError 变成 500，也别归成"文件坏了"
-        _failure(item, "invalid_proposal", archive_key, f"proposal 形状非法：{exc}")
+        _failure(item, "invalid_proposal", archive_key,
+                 f"proposal 形状非法：{exc}")
     except Exception:  # noqa: BLE001
         _failure(item, "write_conflict", archive_key, "merge 写入失败")
 
-    return {
-        "item": item,
-        "locator": locator,
-    }
+    out: dict = {"item": item, "locator": locator}
+    if region_payload is not None:
+        out["region"] = region_payload
+    return out
 
 
 def approve_proposal(
     page_key: str, proposal_id: str, *, decided_by: str = "human"
 ) -> dict:
-    """批准 → merge 进 ``locators/2``。返回 ``{"item": ..., "locator": ...}``（§9.4）。
+    """批准 → merge 进资产库。返回 ``{"item": ..., "locator": ...}``（§9.4）。
+
+    ★ 按 kind 分流（§2 表格）：``region`` → ``regions/2``（响应里带
+      ``region``、``locator`` 为 null、item 上记 ``applied_region_id``）；
+      其余 → ``locators/2``（``applied_locator_id``）。
+      §9.4 的响应形状保持兼容，只是 region 那条路径不再伪造一条定位。
 
     ★ 三次落盘（§10.1）：``approved`` 先落盘 → merge → ``applied`` /
-      ``apply_failed`` 再落盘。全程持 ``page_lock``，``collect`` 内部重入。
+      ``apply_failed`` 再落盘。全程持 ``page_lock``，``collect`` /
+      ``save_regions`` 内部重入同一把 RLock。
 
-    ★ merge 只走 ``services_locators.collect(...)`` 这一条**既有写入路径**
-      （§10.2），不新写一套。三条规则（按 selector 去重 / 只补事实 /
-      同 selector 换块）自动继承。
+    ★ locator 路径只走 ``services_locators.collect(...)`` 这一条**既有写入
+      路径**（§10.2），不新写一套。三条规则（按 selector 去重 / 只补事实 /
+      同 selector 换块）自动继承。region 路径走 ``services_regions.save_regions``，
+      但会把现有块一起传回去，避免"整体替换"误删人标好的块。
 
     ★ 失败不抛 HTTP 5xx：返回 ``status="apply_failed"`` + ``failure_reason``，
       HTTP 层仍是 200（§9.4）。

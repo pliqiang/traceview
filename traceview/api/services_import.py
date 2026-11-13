@@ -225,8 +225,8 @@ def reparse(trace_id: int) -> dict:
     顺序刻意是「先解析、后写库」：
 
     1. ``open_zip`` + ``events.parse``（纯读，失败就抛，库和目录都不动）；
-    2. ``cache.clear`` + ``resource_index.invalidate``（渲染缓存也要失效，
-       否则新解析出的 URL/CSS 索引还被旧产物挡着）；
+    2. ``cache.clear`` + ``services_resource_index.invalidate``（渲染缓存也要
+       失效，否则新解析出的 URL/CSS 索引还被旧产物挡着）；
     3. ``writer.write_trace``（原子：``.partial`` → rename，单事务提交）。
 
     解析失败时旧数据**完全不受影响** —— 这是"先解析"的全部意义。
@@ -244,9 +244,9 @@ def reparse(trace_id: int) -> dict:
         z.close()
 
     cache.clear(trace_key)
-    from traceview.store import resource_index
+    from traceview.api import services_resource_index
 
-    resource_index.invalidate(trace_key)
+    services_resource_index.invalidate(trace_key)
     out = writer.write_trace(result, trace["original_name"])
     out["reparsed"] = True
     out["deduplicated"] = False
