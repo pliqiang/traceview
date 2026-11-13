@@ -668,6 +668,14 @@ token 按 `W×H/750` 估（Claude 视觉口径）。OpenAI 高细节档按 512×
 | provider 配置 `vision=false` | 模型不吃图 |
 | 本次 job 已超 token/张数预算 | §7.7 |
 
+> **实现期边界（2026-11-13）**：上表里依赖**模型输出**的两条
+> （`verification.status == "multi"` / `kind == "region"`）在一期**不触发**。
+> 它们需要"出结果后再带图问一次"，会突破 §7.7 的「单次 analyze 最多 1 张图」。
+> 所以 `services_ai_vision.decide()` 的档位决策只看 evidence 侧四个条件
+> （target 失败 / 元素被截断 / 前端显式请求 / 证据闭环）+ vision 开关 + 预算，
+> 在 **chat 之前**一次性决定。这符合 §7.1「图片是补充证据、默认关」的定位。
+> `kind=region` 的落点取舍另见 §10.2 的实现期修订。
+
 ### 7.5 坐标与坐标系（三个坑，最容易错）
 
 1. **screencast 帧的像素尺寸 ≠ 归档 viewport**。
@@ -684,6 +692,15 @@ token 按 `W×H/750` 估（Claude 视觉口径）。OpenAI 高细节档按 512×
    scroll 渲染（`services_shot._shoot(..., sx, sy)` 已支持）。
 
 一句话：**裁窗只用帧尺寸 + 该快照 viewport；任何拿不准的换算都退回整屏。**
+
+> **实现期修订（2026-11-13）**：这里需要的「该快照 viewport.w」在 §5.1 的
+> evidence 契约里没有字段。为让 vision 层不必反向去查归档 manifest（那正是
+> 坑 1 警告的**另一个**尺寸），`build_evidence()` 把 lite 视图现成的
+> `view_to_dict().viewport` 原样放进 evidence，作为 §5.1 的**唯一增补字段**。
+> 它是服务端能独立验证的事实，且不影响模型读 JSON。
+> `tests/test_ai_vision.py::test_l1_crop_uses_frame_size_and_snapshot_viewport`
+> 锁住「帧尺寸 1920×960 × viewport 1000 → scale 1.92」这条换算，
+> 并在 viewport 缺失 / 缩放比离谱时断言**退回整屏而不是裁偏**。
 
 ### 7.6 注入方式（两级协议不同）
 

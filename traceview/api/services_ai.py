@@ -331,6 +331,11 @@ def build_evidence(
         "trace_id": trace_id,
         "action_key": action_key,
         "phase_hint": phase,
+        # ★ §7.5 坑 2 需要"该快照的 viewport.w"来把 CSS 像素的点击点换算到
+        #   帧像素。这是 lite 视图里现成的事实，放进 evidence 让 vision 层
+        #   不必反向去查归档 manifest（那个尺寸和帧像素尺寸不是一回事）。
+        #   实现期对 §5.1 契约的唯一增补，见文档 §7.5 的修订说明。
+        "viewport": vd.get("viewport"),
         "action": vd.get("action"),
         "target": target,
         "elements": elements,
@@ -509,22 +514,36 @@ def analyze_step(
     ak = str(manifest.get("archive_key") or "")
     evidence, warnings = build_evidence(trace_id, action_key, ak, manifest=manifest)
 
+    # ② 视觉决策（§7）：默认 L0，只在证据不足时按需开图。
+    #    ``vision_enabled`` 来自 DB 配置；注入配置不可用（provider 是测试注入的）
+    #    时保守地按"模型吃图"处理，由 attach 自己按 0 帧降级。
+    from traceview.api import services_ai_vision as vision  # 惰性，避免环
+
+    vision_enabled = bool(config.get("vision", 1))
+    evidence, v_warns, image = vision.attach(
+        trace_id, evidence, vision_enabled=vision_enabled,
+    )
+    warnings.extend(v_warns)
+
     schema = proposal_schema()
     user = USER_PROMPT.format(
         trace_id=trace_id, action_key=action_key,
         evidence_json=json.dumps(evidence, ensure_ascii=False),
     )
+    # §7.6：文字在前、图在后；没图时 inject 返回纯字符串（老路径不变）
+    user_content = vision.inject(str(config.get("protocol") or ""), user, image)
     timeout = float(config.get("timeout_s") or 120)
 
-    # ② 第一轮
-    result = provider.chat(system=SYSTEM_PROMPT, user=user,
+    # ③ 第一轮
+    result = provider.chat(system=SYSTEM_PROMPT, user=user_content,
                            schema=schema, timeout=timeout)
     if not result.ok and result.error_kind not in (None, "schema"):
         raise _upstream_error(result)
     proposal, err, raw = _validate(result)
 
     if proposal is None:
-        # ③ 回灌（唯一一次，D5）
+        # ④ 回灌（唯一一次，D5）。**不附图** —— §7.7「单次 analyze 最多
+        #   1 张图」，回灌是为了修格式，不是重新看页面。
         retry_user = RETRY_PROMPT.format(pydantic_error=err, raw=raw)
         result2 = provider.chat(system=SYSTEM_PROMPT, user=retry_user,
                                 schema=schema, timeout=timeout)
@@ -537,7 +556,7 @@ def analyze_step(
                 provider_mod.redact(raw2, []),
             )
 
-    # ④ 确定性复核（不阻断）
+    # ⑤ 确定性复核（不阻断）
     verification = verify(proposal, ak)
     if verification["status"] != "hit" and proposal.kind == "single":
         warnings.append(
@@ -545,7 +564,7 @@ def analyze_step(
             f"（{verification['status']}），请审批时留意"
         )
 
-    # ⑤ 落盘
+    # ⑥ 落盘
     page_key = _page_key_for(manifest)
     data = services_proposals.create_proposal(
         page_key,

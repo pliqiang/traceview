@@ -85,10 +85,15 @@ class ChatResult:
 
 
 class Provider(Protocol):
-    """只暴露 ``chat()``，不暴露工具循环（D5）。"""
+    """只暴露 ``chat()``，不暴露工具循环（D5）。
+
+    ``user`` 放宽为 ``str | list``：纯文本是 ``str``；附图时是 §7.6 的
+    content 数组（文字在前、图在后）。两种协议都接受这两种形态，
+    老调用方传字符串的行为完全不变。
+    """
 
     def chat(
-        self, *, system: str, user: str, schema: dict, timeout: float
+        self, *, system: str, user: str | list, schema: dict, timeout: float
     ) -> ChatResult: ...
 
 
@@ -213,7 +218,7 @@ class ClaudeProvider:
             "content-type": "application/json",
         }
 
-    def _body(self, *, system: str, user: str, schema: dict) -> dict:
+    def _body(self, *, system: str, user: str | list, schema: dict) -> dict:
         return {
             "model": self.model,
             "max_tokens": self.max_tokens,
@@ -250,7 +255,7 @@ class ClaudeProvider:
         )
 
     def chat(
-        self, *, system: str, user: str, schema: dict, timeout: float
+        self, *, system: str, user: str | list, schema: dict, timeout: float
     ) -> ChatResult:
         secrets = [self.api_key]
         body = self._body(system=system, user=user, schema=schema)
@@ -309,7 +314,7 @@ class ChatGptProvider:
             "content-type": "application/json",
         }
 
-    def _body(self, *, system: str, user: str, schema: dict) -> dict:
+    def _body(self, *, system: str, user: str | list, schema: dict) -> dict:
         return {
             "model": self.model,
             "max_tokens": self.max_tokens,
@@ -345,7 +350,7 @@ class ChatGptProvider:
         )
 
     def chat(
-        self, *, system: str, user: str, schema: dict, timeout: float
+        self, *, system: str, user: str | list, schema: dict, timeout: float
     ) -> ChatResult:
         secrets = [self.api_key]
         body = self._body(system=system, user=user, schema=schema)
