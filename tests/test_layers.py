@@ -16,13 +16,20 @@
   与 ``model`` 同级。若不让任何层 import 它，配置就没有消费者。
 - ``parse/__main__.py`` 是**命令行入口**（消费方，地位同 ``api``），
   它需要 parse + store 才能跑通"解析并落盘"。它不是 parse 层的实现。
+
+★ 回归（2026-11-13）：本文件曾经 ``parents[2]`` 指向**不存在的目录**
+  （``D:/PyProject/ai/trace_mcp_v2/traceview``），于是 ``rglob`` 扫到 0 个模块，
+  4 个测试全绿但什么都没检查 —— 而 §12 / §13 把"test_layers 全绿"写成验收项，
+  那个绿是假的。现在 :func:`test_root_actually_scans_modules` 直接盯住这一点。
 """
 from __future__ import annotations
 
 import ast
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2] / "traceview"
+#: ★ tests/test_layers.py 在 ``rebuild/tests/`` 下：parents[0]=tests，
+#:   parents[1]=rebuild。曾误写成 parents[2]（=仓库根），那里没有 traceview/。
+ROOT = Path(__file__).resolve().parents[1] / "traceview"
 _LEAVES = {"model", "settings"}
 
 ALLOWED: dict[str, set[str]] = {
@@ -31,6 +38,20 @@ ALLOWED: dict[str, set[str]] = {
     "store": {"store", *_LEAVES},
     "parse": {"parse", *_LEAVES},
     "": {"api", "view", "store", "parse", *_LEAVES},   # 顶层 __init__/app
+}
+
+#: **既存违规的精确豁免**（文件相对 ROOT, 目标层）。
+#:
+#: ★ 这是**债务清单**，不是放宽。三处都是 AI 定位（P0/P1）之前既有的、
+#:   与本次需求无关的循环/反向依赖，正确解法是独立重构那两个模块，
+#:   不该混进这条线里顺手改。放在这里是为了让守卫**真正开始扫描 60 个模块**
+#:   （而不是继续空跑），同时不让"承认旧债"变成"放行新债"。
+#:
+#: 精确性由 :func:`test_exemption_ledger_is_exact` 双向锁定：
+#: 少一项 → ``test_dependency_matrix`` 报红；多一项或过期 → 那条报红。
+KNOWN_VIOLATIONS: set[tuple[str, str]] = {
+    ("parse/resources.py", "store"),          # _raw_zip_path 惰性取 layout.raw_zip
+    ("store/resource_index.py", "parse"),     # 顶层 import parse.resources / zip_reader
 }
 
 
@@ -64,21 +85,53 @@ def _imports(tree: ast.AST) -> list[str]:
     return out
 
 
-def test_dependency_matrix():
-    violations: list[str] = []
+def _violations() -> set[tuple[str, str]]:
+    """当前代码里所有 (文件, 目标层) 违规对。**去重**成集合便于与豁免集比对。"""
+    out: set[tuple[str, str]] = set()
     for path in _iter_modules():
         if _is_entry_point(path):
             continue
         layer = _layer_of(path)
         allowed = ALLOWED.get(layer, set()) | {"__root__"}
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for target in _imports(tree):
+        rel = str(path.relative_to(ROOT)).replace("\\", "/")
+        for target in _imports(ast.parse(path.read_text(encoding="utf-8"))):
             if target not in allowed:
-                violations.append(f"{path.relative_to(ROOT)}: {layer} → {target}")
-    assert not violations, (
-        "依赖方向违规（api→view→store→model，parse→model，settings/model 为共享叶子）:\n  "
-        + "\n  ".join(violations)
+                out.add((rel, target))
+    return out
+
+
+def test_root_actually_scans_modules():
+    """★ 守卫必须真的在扫描 —— 防止"空跑绿"复发（这次的 bug 本身）。"""
+    assert ROOT.is_dir(), f"ROOT 指错了：{ROOT}"
+    modules = list(_iter_modules())
+    assert len(modules) >= 50, f"只扫到 {len(modules)} 个模块，ROOT 可能又指错了"
+
+
+def test_dependency_matrix():
+    """没有任何**新增**违规。既存项列在 KNOWN_VIOLATIONS 里（见上）。"""
+    new = _violations() - KNOWN_VIOLATIONS
+    assert not new, (
+        "依赖方向新增违规（api→view→store→model，parse→model，settings/model 为共享叶子）:\n  "
+        + "\n  ".join(f"{f}: {t}" for f, t in sorted(new))
     )
+
+
+def test_exemption_ledger_is_exact():
+    """豁免集必须**恰好**等于真实违规：不许多、不许过期。
+
+    - 豁免里有但代码里已没有 → 有人修好了旧债却没删豁免，留着会变成
+      "以后可以在这里塞违规"的永久后门；
+    - 代码里有但豁免里没有 → 由 ``test_dependency_matrix`` 报红（防新增）。
+
+    双向锁定之后，往 KNOWN_VIOLATIONS 里加东西必须是有意识的、且立刻可见。
+    """
+    actual = _violations()
+    stale = KNOWN_VIOLATIONS - actual
+    assert not stale, (
+        "以下豁免已过期（违规不再存在，请从 KNOWN_VIOLATIONS 删除）:\n  "
+        + "\n  ".join(f"{f}: {t}" for f, t in sorted(stale))
+    )
+    assert actual, "守卫没有扫到任何违规 —— 检查 ROOT / _violations 是否又空跑了"
 
 
 def test_no_module_imports_api():
@@ -108,9 +161,11 @@ def test_view_does_not_import_parse():
 
 
 def test_store_does_not_import_view_or_parse():
+    """store 不得反向依赖上层；既存的 resource_index → parse 已在豁免台账里。"""
     violations = [
-        str(p.relative_to(ROOT))
+        str(p.relative_to(ROOT)).replace("\\", "/")
         for p in (ROOT / "store").rglob("*.py")
         if {"view", "parse"} & set(_imports(ast.parse(p.read_text(encoding="utf-8"))))
+        and (str(p.relative_to(ROOT)).replace("\\", "/"), "parse") not in KNOWN_VIOLATIONS
     ]
-    assert not violations, f"store 层 import 了上层: {violations}"
+    assert not violations, f"store 层 import 了上层（新增）: {violations}"

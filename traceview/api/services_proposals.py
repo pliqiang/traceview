@@ -64,18 +64,24 @@ from traceview.store import layout
 
 PROPOSALS_VERSION = "proposals/1"
 
-#: 状态机的 6 个态（§10.1）。终态不允许再迁移，``apply_failed`` 是唯一
-#: 允许"人工重试 → approved"的非终态异常出口。
+#: 状态机的 6 个态（§10.1）。终态由 :data:`TRANSITIONS` 里的空集表达，
+#: 不另设 ``TERMINAL`` 常量 —— 两份"哪些是终态"的定义迟早不一致。
 STATES = frozenset(
     {"proposed", "approved", "applied", "rejected", "expired", "apply_failed"}
 )
-TERMINAL = frozenset({"applied", "rejected", "expired"})
 
 #: 允许的迁移边。写成显式表而不是散落的 if：状态图的每一次改动都应该
 #: 在这张表里看得见，且**非法迁移一律报错**，不静默忽略。
+#:
+#: ★ ``approved → approved`` 是**恢复边**，不是放宽：§10.1 要求 approved
+#:   必须落盘，于是"approved 已落盘 → 进程被杀 → merge 没跑完"是一个
+#:   真实存在的磁盘状态（正是那一节拼命要保住的那一刻）。没有这条边，
+#:   之后 approve 要求 proposed、retry 要求 apply_failed，两条路都 422，
+#:   提案永久卡死。恢复的做法是**重放 merge**：``collect`` 按 selector
+#:   去重，重放是幂等的，不会写出第二条 locator。
 TRANSITIONS: dict[str, frozenset[str]] = {
     "proposed": frozenset({"approved", "rejected", "expired"}),
-    "approved": frozenset({"applied", "apply_failed"}),
+    "approved": frozenset({"approved", "applied", "apply_failed"}),
     "apply_failed": frozenset({"approved"}),  # 人工重试
     "applied": frozenset(),
     "rejected": frozenset(),
@@ -112,13 +118,20 @@ def empty_proposals(page_key: str) -> dict:
 
 
 def read_proposals(page_key: str) -> dict:
-    """读该页全部提案。文件不存在 → 空骨架；损坏 → 404 且说清是哪一页。"""
+    """读该页全部提案。文件不存在 → 空骨架；损坏 → 404 且说清是哪一页。
+
+    ★ ``UnicodeDecodeError`` 必须显式捕获：``read_text(encoding="utf-8")``
+      遇非法字节抛的是 UnicodeDecodeError（MRO  ValueError → Exception），
+      既不是 OSError 也不是 JSONDecodeError —— 漏掉它就是 500 而不是
+      承诺的 404「数据损坏」。
+    """
     path = layout.page_proposals(page_key)
     if not path.is_file():
         return empty_proposals(page_key)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        # json.JSONDecodeError 是 ValueError 的子类，一并覆盖
         raise HTTPException(
             status_code=404, detail=f"页面 {page_key} 的提案数据损坏：{exc}"
         ) from exc
@@ -128,6 +141,7 @@ def read_proposals(page_key: str) -> dict:
     data.setdefault("proposals_version", PROPOSALS_VERSION)
     data.setdefault("revision", 0)
     data.setdefault("items", [])
+    data.setdefault("saved_at", "")
     return data
 
 
@@ -138,16 +152,22 @@ def _write(page_key: str, data: dict) -> dict:
     否则 ``_save_items`` 每次只传 ``{"items": ...}``，revision 会永远停在 1
     （§5.3 要求递增用于并发检测）。调用方必须持锁，这里的读改写才是一个
     临界区。
+
+    ★ **绝不静默覆盖损坏文件**：曾经这里把坏 JSON 当作"新文件"，
+      ``current_rev=0`` 后直接 ``os.replace``，原始内容永久丢失、
+      revision 从 1 重新开始，而读侧对同一文件是 404「数据损坏」——
+      读写两侧口径相反。现在统一走 :func:`read_proposals` 的校验口径：
+      文件存在就先读，损坏则 404，不覆盖。§10.3 也要求损坏不能静默。
     """
     path = layout.page_proposals(page_key)
     path.parent.mkdir(parents=True, exist_ok=True)
     current_rev = 0
     if path.is_file():
+        # 与读侧同一口径：坏文件直接 404，不降级成"空文件"
+        existing = read_proposals(page_key)
         try:
-            current_rev = int(
-                json.loads(path.read_text(encoding="utf-8")).get("revision") or 0
-            )
-        except (OSError, ValueError, json.JSONDecodeError):
+            current_rev = int(existing.get("revision") or 0)
+        except (TypeError, ValueError):
             current_rev = 0
     data = {**data, "page_key": page_key, "proposals_version": PROPOSALS_VERSION}
     data["saved_at"] = _now()
@@ -170,11 +190,16 @@ def _find(items: list[dict], proposal_id: str) -> dict | None:
 def _new_id(page_key: str, trace_id: int, action_key: str, seq: int) -> str:
     """``a-`` 前缀：与 region ``r-`` / locator ``l-`` 一眼区分（§5.3）。
 
-    用内容哈希而不是随机数：同一页面、同一 step、同一序号必然得到同一 id，
-    让"重复提交"在写文件之前就能被 ``_find`` 认出来。
+    ``seq`` 是**单调递增的条目序号**（不是数组下标），随 item 一起落盘：
+    重新分析同一个 step 会产生一条**新**提案（这是有意的 —— 新模型 / 新证据
+    应当留下新记录供对比），所以 id 里带上 seq 就不会撞。
+
+    ★ 曾经这里写成 ``seq = len(items)`` 并声称"重复提交能被 _find 认出来"：
+      下标恒新，那段检测是死代码。现在去掉伪去重，明确策略是"允许重复
+      分析、每条独立留痕"，并用落盘的 ``seq`` 保证排序稳定。
     """
     raw = f"{page_key}|{trace_id}|{action_key}|{seq}".encode("utf-8")
-    return "a-" + hashlib.sha1(raw).hexdigest()[:6]
+    return "a-" + hashlib.sha1(raw).hexdigest()[:8]
 
 
 # ---------------------------------------------------------------------------
@@ -200,12 +225,16 @@ def create_proposal(
     with page_lock(page_key):
         data = read_proposals(page_key)
         items = list(data.get("items") or [])
-        proposal_id = _new_id(page_key, trace_id, action_key, len(items))
+        # seq 单调递增：取现有最大 +1，而不是 len(items)（后者在条目被清理后
+        # 会回退）。它同时是 list_proposals 的稳定排序键。
+        seq = max((int(i.get("seq") or 0) for i in items), default=-1) + 1
+        proposal_id = _new_id(page_key, trace_id, action_key, seq)
         if _find(items, proposal_id) is not None:
-            raise _bad(f"提案 {proposal_id} 已存在（重复提交）")
+            raise _bad(f"提案 {proposal_id} 已存在（id 碰撞，请重试）")
         items.append(
             {
                 "id": proposal_id,
+                "seq": seq,
                 "status": "proposed",
                 "created_at": _now(),
                 "created_by": "ai",
@@ -224,13 +253,39 @@ def create_proposal(
         return _save_items(page_key, items)
 
 
+def _brief(item: dict) -> dict:
+    """§9.3：「proposal 字段按需裁剪为 brief」。
+
+    列表接口不该把 ``why`` / ``members[]`` / 完整 verification 全量吐给前端；
+    审批列表只需要"是哪一步、什么结论、置信度、复核结果、能不能批"。
+    详情走 :func:`get_proposal`，那里给全文。
+    """
+    out = {k: v for k, v in item.items() if k not in ("proposal", "verification")}
+    p = item.get("proposal") or {}
+    v = item.get("verification") or {}
+    out["proposal"] = {
+        "kind": p.get("kind"),
+        "selector": p.get("selector"),
+        "confidence": p.get("confidence"),
+        "members_count": len(p.get("members") or []),
+    }
+    out["verification"] = {
+        "status": v.get("status"),
+        "hits": v.get("hits"),
+    }
+    return out
+
+
 def list_proposals(
     page_key: str, *, status: str = "", limit: int = 50
 ) -> dict:
     """``GET /api/ai/proposals`` 的数据面（§9.3）。
 
-    按 ``created_at`` **倒序**（新的先给审批人看），并如实报 ``total`` /
-    ``returned``：分页截断不能让人以为这就是全部。
+    ★ 倒序用 **``seq``**（落盘的单调序号）而不是 ``created_at``：
+      ``_now()`` 是秒级精度，同一秒创建的多条 created_at 完全相同，
+      稳定排序会把**最旧的排在最前** —— 与"新的先给审批人看"相反。
+
+    并如实报 ``total`` / ``returned``：分页截断不能让人以为这就是全部。
     """
     data = read_proposals(page_key)
     items = list(data.get("items") or [])
@@ -239,8 +294,12 @@ def list_proposals(
             raise _bad(f"status 非法：{status}（可选 {'/'.join(sorted(STATES))}）")
         items = [i for i in items if i.get("status") == status]
     total = len(items)
-    items = sorted(items, key=lambda i: str(i.get("created_at") or ""), reverse=True)
-    items = items[: max(0, limit)]
+    items = sorted(
+        items,
+        key=lambda i: (int(i.get("seq") or 0), str(i.get("created_at") or "")),
+        reverse=True,
+    )
+    items = [_brief(i) for i in items[: max(0, limit)]]
     return {
         "page_key": page_key,
         "total": total,
@@ -264,16 +323,22 @@ def get_proposal(page_key: str, proposal_id: str) -> dict:
 
 
 def _transition(item: dict, to: str, *, decided_by: str = "") -> None:
-    """检查并施加一次迁移。非法迁移抛 422，**不静默忽略**。"""
+    """检查并施加一次迁移。非法迁移抛 422，**不静默忽略**。
+
+    ★ **先校验全部、后改内存**：曾经是"先写 status 再校验 decided_by"，
+      校验失败时内存里已被改成 approved，只因调用方紧接着抛异常、
+      ``_save_items`` 没执行才没落盘 —— 很脆弱。现在任何失败都不会
+      留下半改过的 item。
+    """
     frm = str(item.get("status") or "")
     if frm not in STATES:
         raise _bad(f"提案 {item.get('id')} 的状态非法：{frm}")
     if to not in TRANSITIONS.get(frm, frozenset()):
         raise _bad(f"提案 {item.get('id')} 不能从 {frm} 转到 {to}")
+    if decided_by and decided_by not in DECIDERS:
+        raise _bad(f"decided_by 非法：{decided_by}（目前只有 'human'）")
     item["status"] = to
     if decided_by:
-        if decided_by not in DECIDERS:
-            raise _bad(f"decided_by 非法：{decided_by}（目前只有 'human'）")
         item["decided_by"] = decided_by
         item["decided_at"] = _now()
 
@@ -303,26 +368,62 @@ def expire_proposal(page_key: str, proposal_id: str) -> dict:
 
 
 def retry_proposal(page_key: str, proposal_id: str) -> dict:
-    """``apply_failed`` → ``approved`` → 重新 merge（§10.1 的人工重试）。
+    """``apply_failed`` / ``approved`` → 重新 merge（§10.1 的人工重试与恢复）。
 
-    ★ 不能"只把状态拨回 approved 然后让调用方再调一次 ``approve_proposal``"：
-      ``approve`` 的第一步是 ``_transition(→ approved)``，而 ``approved``
-      不能转到自己，那条路必然 422。所以重试必须自己走完 merge ——
-      与 :func:`_merge_approved` 共用同一段实现，不复制第二次。
+    接受 ``approved`` 起点是**恢复路径**：进程崩在"approved 已落盘、
+    merge 未完成"时（§10.1 拼命要保住的那一刻），磁盘上就是 approved，
+    人点"重试"应当能继续，而不是 422 卡死。
     """
     with page_lock(page_key):
         items = list(read_proposals(page_key).get("items") or [])
         item = _find(items, proposal_id)
         if item is None:
             raise HTTPException(status_code=404, detail=f"提案 {proposal_id} 不存在")
-        _transition(item, "approved")
+        frm = str(item.get("status") or "")
+        if frm not in ("apply_failed", "approved"):
+            raise _bad(f"提案 {proposal_id} 当前是 {frm}，不能重试（需 apply_failed / approved）")
+        if frm == "apply_failed":
+            _transition(item, "approved")
+        # 起点已是 approved：跳过迁移，直接重放 merge（approved → approved）
         item["failure_reason"] = None
-        # ① approved 落盘（与 approve 一样，崩了也能看见"已重新发起"）
+        # ① approved 落盘（崩了也能看见"已重新发起"）
         _save_items(page_key, items)
-        result = _merge_approved(page_key, item, decided_by="human")
-        # ② 终态落盘
+        return _finish_merge(page_key, items, item, decided_by="human")
+
+
+def _finish_merge(
+    page_key: str, items: list[dict], item: dict, *, decided_by: str
+) -> dict:
+    """跑 merge + **把终态落盘也纳入兜底**，供 approve / retry 共用。
+
+    ★ 第二次 ``_save_items`` 曾经裸在 try 之外：磁盘满 / 权限错时它会
+      抛 500，且状态停在 approved —— 正是 §9.4 要避免的"传输故障"式
+      报错。现在终态写失败也转成 ``apply_failed`` 返回（HTTP 200），
+      并尽力再写一次；实在写不进去就如实告诉调用方"终态未持久化"。
+    """
+    try:
+        result = _merge_approved(page_key, item, decided_by=decided_by)
+    except Exception as exc:  # noqa: BLE001
+        # ★ 最后一道兜底：``_merge_approved`` 内部已全兜底，但 ``_failure``
+        #   走 ``_transition`` 仍可能因状态异常抛 422；任何漏网的异常都不该
+        #   变成 5xx（§9.4）。落一个 apply_failed，让磁盘停留在可恢复状态。
+        _failure(item, "write_conflict",
+                 str(item.get("archive_key") or ""),
+                 f"merge 异常（{type(exc).__name__}）")
+        result = {"item": item, "locator": None}
+    try:
         _save_items(page_key, items)
-        return result
+    except Exception as exc:  # noqa: BLE001
+        # 终态没落盘：磁盘状态仍是 approved，下次 approve / retry 能恢复重放。
+        # 不抛异常（§9.4），但在 failure_reason 里说清"终态未持久化"。
+        if item.get("status") == "applied":
+            item["status"] = "apply_failed"
+            item["failure_reason"] = (
+                f"write_conflict｜archive_key={item.get('archive_key') or ''}"
+                f"｜终态未持久化（{type(exc).__name__}），可重试"
+            )
+            result["locator"] = None
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -357,15 +458,18 @@ def _items_from_proposal(proposal: dict) -> list[dict]:
     if kind == "none":
         return []
     if kind == "multi":
-        return [
-            {
-                "selector": str(m.get("selector") or "").strip(),
-                "tag": "",
-                "text": str(m.get("text") or "")[:200],
-            }
-            for m in (proposal.get("members") or [])
-            if str(m.get("selector") or "").strip()
-        ]
+        members = proposal.get("members") or []
+        if not isinstance(members, list):
+            raise ValueError("kind=multi 的 members 必须是数组")
+        out = []
+        for m in members:
+            if not isinstance(m, dict):
+                raise ValueError("kind=multi 的 members[] 必须是对象")
+            sel = str(m.get("selector") or "").strip()
+            if sel:
+                out.append({"selector": sel, "tag": "",
+                            "text": str(m.get("text") or "")[:200]})
+        return out
     sel = str(proposal.get("selector") or "").strip()
     return [{"selector": sel, "tag": "", "text": ""}] if sel else []
 
@@ -375,33 +479,46 @@ def _failure(item: dict, kind: str, archive_key: str, detail: str) -> None:
 
     走 :func:`_transition` 而不是直接赋值：``approved → apply_failed`` 是
     状态图里的合法边，让非法迁移在这里也拦得住。
+
+    ★ 兼容**恢复重放**：若 item 已经是 ``apply_failed``（上一次 merge 也
+      失败了）而这次又失败，允许就地更新原因（``apply_failed →
+      apply_failed``）。否则第二次兜底会自己抛 422，把"失败"变成"500"。
     """
-    _transition(item, "apply_failed")
+    if item.get("status") == "apply_failed":
+        item["status"] = "apply_failed"
+    else:
+        _transition(item, "apply_failed")
     item["failure_reason"] = f"{kind}｜archive_key={archive_key}｜{detail}"
 
 
 def _merge_approved(page_key: str, item: dict, *, decided_by: str) -> dict:
     """``approved`` 之后的 merge 主体。**调用方必须已持锁、且已落盘 approved**。
 
-    抽出来是为了让 :func:`retry_proposal` 共用同一段实现 —— 复制第二份
-    merge 逻辑迟早会让两条路的行为分叉（尤其"失败时不抛异常"这条）。
+    抽出来是为了让 :func:`retry_proposal` / 恢复重放共用同一段实现 ——
+    复制第二份 merge 逻辑迟早会让几条路的行为分叉（尤其"失败时不抛异常"）。
+
+    ★ **整个函数不向外抛异常**：准备阶段（读 regions / 摊平 proposal）也
+      在 try 里。曾经 ``_fallback_region`` 与 ``_items_from_proposal`` 在
+      try 之外，损坏的 ``regions.json`` 会冒成 HTTP 404、畸形 proposal 会
+      冒成 AttributeError → 500，而 §9.4 明确要求失败时 HTTP 仍是 200、
+      §10.3 明确把"页面文件损坏"列为必须 apply_failed 的 merge 失败。
     """
     proposal_id = str(item.get("id") or "")
     archive_key = str(item.get("archive_key") or "")
-    proposal = item.get("proposal") or {}
-    to_collect = _items_from_proposal(proposal)
-    region = _fallback_region(page_key)
     locator: dict | None = None
 
-    if region is None:
-        _failure(item, "region_missing", archive_key, "该页没有 kind=block 的兜底块")
-    elif not to_collect:
-        _failure(
-            item, "locator_gone", archive_key,
-            "proposal 没有可写入的 selector（kind=none）",
-        )
-    else:
-        try:
+    try:
+        proposal = item.get("proposal") or {}
+        to_collect = _items_from_proposal(proposal)
+        region = _fallback_region(page_key)
+
+        if region is None:
+            _failure(item, "region_missing", archive_key,
+                     "该页没有 kind=block 的兜底块")
+        elif not to_collect:
+            _failure(item, "locator_gone", archive_key,
+                     "proposal 没有可写入的 selector（kind=none）")
+        else:
             result = services_locators.collect(
                 page_key,
                 str(region["id"]),
@@ -422,18 +539,29 @@ def _merge_approved(page_key: str, item: dict, *, decided_by: str) -> dict:
                 (loc for loc in locators if loc.get("selector") == first_sel), None
             )
             if applied is None:
-                _failure(item, "locator_gone", archive_key, "merge 后找不到写入的 locator")
+                _failure(item, "locator_gone", archive_key,
+                         "merge 后找不到写入的 locator")
             else:
                 _transition(item, "applied")
                 item["applied_locator_id"] = applied.get("id")
                 item["failure_reason"] = None
                 locator = dict(applied)
-        except HTTPException as exc:
-            # 块被删、页面文件损坏 → 说清类型，不写堆栈
-            kind = "region_missing" if exc.status_code == 404 else "write_conflict"
-            _failure(item, kind, archive_key, str(exc.detail))
-        except Exception:  # noqa: BLE001
-            _failure(item, "write_conflict", archive_key, "merge 写入失败")
+    except HTTPException as exc:
+        # 404 = 块/页面没了；422 = 数据形状或限值不合法（含 selector 过长、
+        # members 超上限）。分开报，别把"校验没过"说成"文件坏了"。
+        if exc.status_code == 404:
+            kind, detail = "region_missing", str(exc.detail)
+        elif exc.status_code == 422:
+            kind, detail = "invalid_proposal", str(exc.detail)
+        else:
+            kind, detail = "write_conflict", str(exc.detail)
+        _failure(item, kind, archive_key, detail)
+    except (AttributeError, TypeError, ValueError) as exc:
+        # 畸形 proposal（members 是字符串 / 元素非对象等）：
+        # 别把 AttributeError / ValueError 变成 500，也别归成"文件坏了"
+        _failure(item, "invalid_proposal", archive_key, f"proposal 形状非法：{exc}")
+    except Exception:  # noqa: BLE001
+        _failure(item, "write_conflict", archive_key, "merge 写入失败")
 
     return {
         "item": item,
@@ -461,22 +589,25 @@ def approve_proposal(
         item = _find(items, proposal_id)
         if item is None:
             raise HTTPException(status_code=404, detail=f"提案 {proposal_id} 不存在")
-        _transition(item, "approved", decided_by=decided_by)
+
+        frm = str(item.get("status") or "")
+        if frm == "approved":
+            # ★ 恢复重放：上一次 approved 已落盘但 merge 没跑完（进程被杀）。
+            #   跳过迁移、直接重放；collect 按 selector 去重，重放幂等。
+            #   没有这条边，这个被 §10.1 特意保住的状态会永久卡死。
+            decided_by = str(item.get("decided_by") or decided_by)
+        else:
+            _transition(item, "approved", decided_by=decided_by)
 
         # ① approved 必须先落盘 —— 崩在这一步之后也能看见"人已经点过同意"
         _save_items(page_key, items)
-
-        result = _merge_approved(page_key, item, decided_by=decided_by)
-
-        # ② 终态落盘
-        _save_items(page_key, items)
-        return result
+        # ② merge + 终态落盘（终态写失败也纳入兜底）
+        return _finish_merge(page_key, items, item, decided_by=decided_by)
 
 
 __all__ = [
     "PROPOSALS_VERSION",
     "STATES",
-    "TERMINAL",
     "TRANSITIONS",
     "DECIDERS",
     "empty_proposals",

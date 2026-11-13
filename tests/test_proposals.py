@@ -233,8 +233,12 @@ def test_approve_merges_locator_with_ai_origin(data_root):
     assert "status" not in loc                        # D2：状态不住在 locator 上
 
 
-def test_approved_state_is_persisted_before_merge(data_root, monkeypatch):
-    """§10.1：approved 必须先落盘 —— merge 崩了也不能让提案消失。"""
+def test_merge_crash_is_apply_failed_not_5xx(data_root, monkeypatch):
+    """§9.4 + §10.3：merge 崩了 → apply_failed（HTTP 层 200），不冒泡 5xx。
+
+    同时验证 §10.1 的 approved 确实先落过盘：中间态在 revision 里留痕，
+    且失败后仍能通过恢复重放继续（见 test_approved_state_can_be_recovered）。
+    """
     _seed_page()
     pid = _create()["items"][0]["id"]
 
@@ -245,13 +249,44 @@ def test_approved_state_is_persisted_before_merge(data_root, monkeypatch):
 
     monkeypatch.setattr(sp, "_merge_approved", boom)
 
-    with pytest.raises(RuntimeError):
-        services_proposals.approve_proposal(PAGE_KEY, pid)
+    out = services_proposals.approve_proposal(PAGE_KEY, pid)
+    assert out["item"]["status"] == "apply_failed"
+    assert "merge 异常" in out["item"]["failure_reason"]
+    assert _item(pid)["status"] == "apply_failed"       # 磁盘也落了
+    assert _item(pid)["decided_by"] == "human"          # 人的批准没丢
+    assert services_proposals.read_proposals(PAGE_KEY)["revision"] == 3
 
-    # 崩在 merge 里，磁盘上必须留着"人已经点过同意"那一刻
-    item = _item(pid)
-    assert item["status"] == "approved"
-    assert item["decided_by"] == "human"
+
+def test_approved_state_can_be_recovered(data_root):
+    """§10.1 恢复边：磁盘停在 approved（进程被杀）时能重放 merge 完成。"""
+    _seed_page()
+    pid = _create()["items"][0]["id"]
+
+    # 手工制造"approved 已落盘、merge 没跑"的崩溃现场
+    items = list(services_proposals.read_proposals(PAGE_KEY)["items"])
+    item = items[0]
+    item["status"] = "approved"
+    item["decided_by"] = "human"
+    item["decided_at"] = "2026-01-01T00:00:00Z"
+    services_proposals._save_items(PAGE_KEY, items)  # noqa: SLF001
+
+    # ① 直接再调 approve：走恢复重放，不该 422
+    out = services_proposals.approve_proposal(PAGE_KEY, pid)
+    assert out["item"]["status"] == "applied"
+    assert services_locators.read_locators(PAGE_KEY)["locators"][0]["actor"] == "ai"
+
+    # ② 重放是幂等的：只写一条 locator
+    assert len(services_locators.read_locators(PAGE_KEY)["locators"]) == 1
+
+
+def test_retry_accepts_approved_state(data_root):
+    """人点「重试」也应能从卡住的 approved 继续。"""
+    _seed_page()
+    pid = _create()["items"][0]["id"]
+    items = list(services_proposals.read_proposals(PAGE_KEY)["items"])
+    items[0]["status"] = "approved"
+    services_proposals._save_items(PAGE_KEY, items)  # noqa: SLF001
+    assert services_proposals.retry_proposal(PAGE_KEY, pid)["item"]["status"] == "applied"
 
 
 def test_apply_failed_when_no_fallback_block(data_root):
@@ -338,24 +373,211 @@ def test_revision_increments_through_full_approve(data_root):
 
 
 def test_concurrent_approve_is_serialized(data_root):
-    """两个审批人并发点同一提案：只能有一个成功，另一个看到终态。"""
+    """两个**不同提案**并发 approve → 两条 locator 都在、revision 无丢失。
+
+    ★ 这是重写后的版本。旧版用「同一提案并发」并断言 ``[applied, 422]``，
+      是**假通过**：无锁时 T2 只要恰好读到 §10.1 持久化的 ``approved``，
+      ``_transition(approved→approved)`` 同样 422；而
+      ``len(locators)==1`` 由 ``collect`` 按 selector 去重天然保证，与锁无关。
+      两条断言在"完全没锁"的实现下也成立。
+
+      改成两个**不同 selector**的不同提案后，``collect`` 的
+      "读整份 → 改 → 整份覆盖"若无锁串行化，后写的那份会把前一份的
+      locator 整份盖掉 —— 测试才会真的红。Barrier 强制两个线程同时进入
+      读阶段，去掉 GIL 下"根本没重叠"的侥幸。
+    """
     from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
 
     _seed_page()
-    pid = _create()["items"][0]["id"]
+    pid_a = _create(selector="#c-a")["items"][0]["id"]
+    pid_b = _create(selector="#c-b")["items"][1]["id"]
+    barrier = Barrier(2)
 
-    def one():
-        try:
-            return services_proposals.approve_proposal(PAGE_KEY, pid)
-        except HTTPException as exc:
-            return {"http": exc.status_code, "detail": exc.detail}
+    def one(pid):
+        barrier.wait(timeout=5)
+        return services_proposals.approve_proposal(PAGE_KEY, pid)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(lambda _: one(), range(2)))
+        futures = [pool.submit(one, pid) for pid in (pid_a, pid_b)]
+        results = [f.result(timeout=10) for f in futures]
 
-    statuses = [
-        r["item"]["status"] if "item" in r else f"http:{r['http']}" for r in results
-    ]
-    assert "applied" in statuses
-    assert "http:422" in statuses or "apply_failed" in statuses
-    assert len(services_locators.read_locators(PAGE_KEY)["locators"]) == 1
+    assert all(r["item"]["status"] == "applied" for r in results)
+    sels = {l["selector"] for l in services_locators.read_locators(PAGE_KEY)["locators"]}
+    assert sels == {"#c-a", "#c-b"}, "并发写互相覆盖了（锁没生效）"
+    # 2 次 create + 每提案 2 次（approved / applied）= 6 次写
+    assert services_proposals.read_proposals(PAGE_KEY)["revision"] == 6
+
+
+# ---------------------------------------------------------------------------
+# 复核后补的用例（异常兜底 / 契约边界 / 排序 / brief / 终态）
+# ---------------------------------------------------------------------------
+
+
+def test_corrupt_regions_file_becomes_apply_failed_not_404(data_root):
+    """§9.4/§10.3：损坏 regions.json → apply_failed，绝不冒泡 HTTP 404。"""
+    _seed_page()
+    pid = _create()["items"][0]["id"]
+    layout.page_regions(PAGE_KEY).write_text("{ broken", encoding="utf-8")
+
+    out = services_proposals.approve_proposal(PAGE_KEY, pid)
+    assert out["item"]["status"] == "apply_failed"
+    assert out["locator"] is None
+    assert "region_missing" in out["item"]["failure_reason"]
+    assert _item(pid)["status"] == "apply_failed"    # 磁盘也是终态
+
+
+def test_malformed_multi_members_becomes_apply_failed(data_root):
+    """畸形 proposal（members 是字符串）→ invalid_proposal，不是 500。"""
+    _seed_page()
+    pid = _create(kind="multi", selector="#row", members="not-a-list",
+                  container="#list")["items"][0]["id"]
+    out = services_proposals.approve_proposal(PAGE_KEY, pid)
+    assert out["item"]["status"] == "apply_failed"
+    assert "invalid_proposal" in out["item"]["failure_reason"]
+
+
+def test_selector_over_500_is_invalid_proposal_not_write_conflict(data_root):
+    """§5.2(1000) vs _clean_item(500) 的既有冲突：至少报成明确类型，不归错。"""
+    _seed_page()
+    long_sel = "#" + "a" * 600
+    pid = _create(selector=long_sel)["items"][0]["id"]
+    out = services_proposals.approve_proposal(PAGE_KEY, pid)
+    assert out["item"]["status"] == "apply_failed"
+    assert "invalid_proposal" in out["item"]["failure_reason"]
+    assert services_locators.read_locators(PAGE_KEY)["locators"] == []
+
+
+def test_members_over_collect_limit_is_invalid_proposal(data_root):
+    """MAX_PER_COLLECT=128：130 条 members 不能静默丢一半。"""
+    _seed_page()
+    members = [{"selector": f"#m{i}", "text": ""} for i in range(130)]
+    pid = _create(kind="multi", selector="#row", members=members,
+                  container="#list")["items"][0]["id"]
+    out = services_proposals.approve_proposal(PAGE_KEY, pid)
+    assert out["item"]["status"] == "apply_failed"
+    assert "invalid_proposal" in out["item"]["failure_reason"]
+    assert services_locators.read_locators(PAGE_KEY)["locators"] == []
+
+
+def test_region_swap_on_merge(data_root):
+    """§10.2 规则 3：同 selector 已属于别的块 → 更新到兜底块。"""
+    layout.page_regions(PAGE_KEY).parent.mkdir(parents=True, exist_ok=True)
+    layout.page_regions(PAGE_KEY).write_text(
+        json.dumps({
+            "page_key": PAGE_KEY, "regions_version": "regions/2", "revision": 1,
+            "saved_at": "", "source": "manual",
+            "regions": [
+                {"id": "r-fallback", "kind": "block", "signature": "fb",
+                 "sel": "#fb", "boxes": {}},
+                {"id": "r-human", "kind": "left_rail", "signature": "hm",
+                 "sel": "#hm", "boxes": {}},
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+    services_locators.collect(
+        PAGE_KEY, "r-human", {"items": [{"selector": "#btn", "tag": "span", "text": "旧"}]},
+        archive_key=ARCHIVE_KEY)
+    assert services_locators.read_locators(PAGE_KEY)["locators"][0]["region_id"] == "r-human"
+
+    pid = _create()["items"][0]["id"]
+    out = services_proposals.approve_proposal(PAGE_KEY, pid)
+    assert out["item"]["status"] == "applied"
+    loc = services_locators.read_locators(PAGE_KEY)["locators"][0]
+    assert loc["region_id"] == "r-fallback"
+    assert out["item"]["applied_locator_id"] == loc["id"]
+
+
+def test_kind_region_written_as_locator_with_recorded_tradeoff(data_root):
+    """kind=region 一期按 §10.2 走 locators/2（§2 与 §10.2 的张力留此记录）。
+
+    ★ 这是**方向待裁决**的行为锁：若以后改成写 regions/2，这条会红，
+      提醒同步改文档（§附录「文档维护约定」）。
+    """
+    _seed_page()
+    pid = _create(kind="region", selector="#nav",
+                  container="#nav-root")["items"][0]["id"]
+    out = services_proposals.approve_proposal(PAGE_KEY, pid)
+    assert out["item"]["status"] == "applied"
+    loc = services_locators.read_locators(PAGE_KEY)["locators"][0]
+    assert loc["selector"] == "#nav"
+    assert "regions" not in {l.get("region_id") for l in [loc]}  # 没造新块
+    assert services_regions.read_regions(PAGE_KEY)["regions"][0]["id"] == "r-block"
+
+
+def test_list_is_desc_by_seq_not_created_at(data_root):
+    """秒级 created_at 相同 → 必须靠单调 seq 保证新提案在前。"""
+    pid1 = _create(selector="#a")["items"][0]["id"]
+    pid2 = _create(selector="#b")["items"][1]["id"]
+    out = services_proposals.list_proposals(PAGE_KEY)
+    assert [i["id"] for i in out["items"]] == [pid2, pid1]
+
+
+def test_list_items_are_brief(data_root):
+    """§9.3：列表不吐 why / members[] / 完整 verification。"""
+    _create()
+    item = services_proposals.list_proposals(PAGE_KEY)["items"][0]
+    assert "why" not in item["proposal"]
+    assert "members" not in item["proposal"]
+    assert item["proposal"]["kind"] == "single"
+    assert set(item["verification"]) == {"status", "hits"}
+    # 详情仍给全文
+    pid = item["id"]
+    assert "why" in services_proposals.get_proposal(PAGE_KEY, pid)["proposal"]
+
+
+def test_applied_is_terminal(data_root):
+    """applied 终态不可再迁移（#10 原先只测了 expired）。"""
+    _seed_page()
+    pid = _create()["items"][0]["id"]
+    services_proposals.approve_proposal(PAGE_KEY, pid)
+    for fn in (services_proposals.approve_proposal,
+               services_proposals.reject_proposal,
+               services_proposals.retry_proposal):
+        with pytest.raises(HTTPException) as exc:
+            fn(PAGE_KEY, pid)
+        assert exc.value.status_code == 422
+
+
+def test_corrupt_proposals_file_is_not_silently_overwritten(data_root):
+    """§10.3：损坏文件读取 404、写入也不该静默覆盖。"""
+    path = layout.page_proposals(PAGE_KEY)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{ broken", encoding="utf-8")
+
+    with pytest.raises(HTTPException) as exc:
+        services_proposals.read_proposals(PAGE_KEY)
+    assert exc.value.status_code == 404
+
+    with pytest.raises(HTTPException) as exc:
+        services_proposals.create_proposal(
+            PAGE_KEY, trace_id=1, action_key="call@1", archive_key=ARCHIVE_KEY,
+            proposal=_proposal(), verification={})
+    assert exc.value.status_code == 404
+    assert path.read_text(encoding="utf-8") == "{ broken"   # 原内容还在
+
+
+def test_illegal_utf8_is_404_not_500(data_root):
+    """非法 UTF-8 → 404 数据损坏，而不是 UnicodeDecodeError 冒泡 500。"""
+    path = layout.page_proposals(PAGE_KEY)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"\xff\xfe\x00bad")
+    with pytest.raises(HTTPException) as exc:
+        services_proposals.read_proposals(PAGE_KEY)
+    assert exc.value.status_code == 404
+
+
+def test_transition_does_not_mutate_on_bad_decider(data_root):
+    """校验失败不能留下半改过的 item（先校验、后改内存）。"""
+    item = {"id": "a-x", "status": "proposed"}
+    with pytest.raises(HTTPException):
+        services_proposals._transition(item, "approved", decided_by="robot")  # noqa: SLF001
+    assert item["status"] == "proposed"
+
+
+def test_saved_at_default_on_old_file(data_root):
+    """老文件缺 saved_at 时读侧补空串，不缺项。"""
+    path = layout.page_proposals(PAGE_KEY)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"page_key": PAGE_KEY, "revision": 2,
+                                "items": []}, ensure_ascii=False), encoding="utf-8")
+    assert services_proposals.read_proposals(PAGE_KEY)["saved_at"] == ""
