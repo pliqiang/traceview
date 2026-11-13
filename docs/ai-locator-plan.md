@@ -197,7 +197,7 @@ locator 上只留来源：actor="ai" / proposal_id / decided_by / decided_at
 （`store/mcp_registry.seed_defaults`，L82），之后改库即生效。
 `ai_providers` 表照这个做。
 
-env 只留**一个逃生舱**：`TRACEVIEW_AI_PROVIDER=none`（11 → 12 项），
+env 只留**一个逃生舱**：`TRACEVIEW_AI_PROVIDER=none`（实测 10 → 11 项，见 §12.1），
 用于"这台机器不该有 AI 能力"的部署。
 
 ### D4｜evidence 里必须显式写"不知道什么"
@@ -376,20 +376,32 @@ V2 的 `MAX_ITERATIONS = 20` + `MAX_TOOL_RESULT_CHARS = 8000` 是踩过坑的数
 
 #### pydantic 模型（`api/services_ai.py` 内定义，不复用 MCP 那层桥）
 
+> **实现期修订（2026-11-13，用户裁决）**：原稿写 `max_length=1000` 且
+> `members` 无上限，但 `services_locators._clean_item` 把 selector 限到 **500**、
+> `MAX_PER_COLLECT=128`。两者不一致会造出「schema 合法、merge 必失败」的提案
+> （实测 601 字符 selector / 130 条 members 都在 approve 时被拒）。
+> **按落盘口径对齐**：selector / container ≤ 500、members ≤ 128，
+> 在 schema 阶段就挡住，而不是让审批人撞上一个看不懂的失败。
+> `tests/test_services_ai.py::test_selector_limit_aligned_with_clean_item`
+> 用真实的 `_clean_item` 双向锁住这个边界。
+
 ```python
 from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+MAX_SELECTOR = 500      # 与 services_locators._clean_item 一致
+MAX_MEMBERS = 128       # 与 services_locators.MAX_PER_COLLECT 一致
+
 class Member(BaseModel):
-    selector: str = Field(min_length=1, max_length=1000)
+    selector: str = Field(min_length=1, max_length=MAX_SELECTOR)
     text: str = Field(default="", max_length=200)
 
 class Proposal(BaseModel):
     kind: Literal["single", "multi", "region", "none"]
-    selector: str = Field(default="", max_length=1000)
-    members: list[Member] = Field(default_factory=list)
-    container: str = Field(default="", max_length=1000)
+    selector: str = Field(default="", max_length=MAX_SELECTOR)
+    members: list[Member] = Field(default_factory=list, max_length=MAX_MEMBERS)
+    container: str = Field(default="", max_length=MAX_SELECTOR)
     confidence: float = Field(default=0.0, ge=0.0, le=1.0)
     why: str = Field(min_length=1, max_length=400)
     unknown: list[str] = Field(default_factory=list)
@@ -953,6 +965,25 @@ merge = 调 `services_locators.collect(page_key, region_id, items, actor="ai")`
 `services_regions` 里 `kind="block"` 的兜底块，并把 `region_assigned="fallback"`
 写进 locator 的 note。
 
+> **实现期修订（2026-11-13，用户裁决，按文档维护约定记录偏离）**
+>
+> **（a）一期一律走兜底块，不做"落在哪个块"的计算。** 原稿说要按元素
+> 几何判断归属，但 §7.2 / 附录 A 已实测：**冻结视图的元素键里没有
+> rect / bbox**（只有 10 个结构字段），服务端拿不到元素几何，这个判断
+> 在一期无法计算。所以 `services_proposals._fallback_region()` 直接取
+> 第一个 `kind="block"` 的块，没有就 `apply_failed(region_missing)`。
+> 兜底标记 `region_assigned=fallback` 写进 note（只补空 note，不覆盖人填的）。
+>
+> **（b）`kind=region` 一期统一写 `locators/2`，不写 `regions/2`。**
+> §2 的表格说 region → 页面级 `regions/2`，而本节说 merge 一律调
+> `collect`（→ `locators/2`）—— 这是**方案自身的张力**。裁决：一期按
+> 本节执行（唯一写入路径的价值 > 为 region 单开一条），`container` 只存档
+> 在 proposal 里、不单独造块。理由是 `regions/2` 的写入语义是"整体替换
+> 块集合 + 几何按归档分记"，AI 给不出几何（同样是没有 rect），硬写会造出
+> 一个没有框的块。`tests/test_proposals.py::test_kind_region_written_as_
+> locator_with_recorded_tradeoff` 是这条取舍的行为锁：若以后改成写
+> `regions/2`，那条会红，提醒同步改文档。
+
 ### 10.3 `apply_failed` 必须可见
 
 merge 失败（目标 locator 已被并发删、块被删、页面文件损坏）不能静默。
@@ -1142,7 +1173,7 @@ evidence 来自冻结视图的 `sel`，而 `locatorCandidates()` 是采集那一
 
 ### 12.1 配置
 
-`settings.py` 只加一项（11 → 12）：
+`settings.py` 只加一项（实测基线是 10 项，故 10 → 11；原稿写 11 → 12 系笔误）：
 
 ```python
 #: AI 定位能力的总开关。设为 "none" 时 /api/ai/* 一律 503 + 可执行原因。

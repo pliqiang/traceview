@@ -82,6 +82,11 @@ class Settings:
     #: 不做成"任意路径"：那等于给 API 一个任意文件读取探针（错误信息会漏出
     #: 路径是否存在）。CI 场景由运维显式指定一个目录即可。
     import_root: str
+    #: AI 定位能力的总开关（§12.1 / D3）。设为 ``"none"`` 时 ``/api/ai/*``
+    #: 一律 503 + 可执行原因，用于"这台机器不该有 AI 能力"的部署。
+    #: 其余配置（协议 / base_url / model / key）在 DB 的 ``ai_providers`` 表，
+    #: 改库即生效，不进这里。空串 = 用 DB 配置。
+    ai_provider: str = ""
 
     @property
     def mcp_endpoint(self) -> str:
@@ -108,6 +113,7 @@ def get_settings() -> Settings:
             mcp_default_token=_env("TRACEVIEW_MCP_DEFAULT_TOKEN", ""),
             max_trace_bytes=_env_int("TRACEVIEW_MAX_TRACE_MB", 512) * 1024 * 1024,
             import_root=_env("TRACEVIEW_IMPORT_ROOT", ""),
+            ai_provider=_env("TRACEVIEW_AI_PROVIDER", ""),
         )
     return _SETTINGS
 
