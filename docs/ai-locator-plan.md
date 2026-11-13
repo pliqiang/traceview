@@ -917,6 +917,14 @@ L84/L201）——**不用 `asyncio.create_task`**：`services_ai` 是同步的�
  "limits": ["同一 page_key 的提案共一份；跨页请分别查"]}
 ```
 
+> **实现期扩展（2026-11-13，P3-3）**：`GET /api/ai/proposals` 另接受可选的
+> `trace_id` + `action_key`，不给 `page_key` 时按 trace 跨页聚合（只读）。
+> 原因是 §12 P3-3 要求「Inspector 抽屉加只读 tab『AI 建议』」，而 Inspector
+> 只有 `trace_id` + `action_key`、没有 `pageKey`（前端没有后端的
+> `page_key_for` 哈希实现）。扫 `pages/` 下所有 `proposals.json` 即可，
+> 目录很小，不建第二份索引。原 `?page_key=` 契约一行未动，
+> 两者都不给则 422。
+
 ### 9.4 `POST /api/ai/proposals/{id}/approve` · `.../reject`
 
 **请求**：`{"decided_by": "human"}`（目前无登录体系，`decided_by` 只有 `"human"`

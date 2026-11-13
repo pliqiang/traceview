@@ -92,17 +92,22 @@ def test_analyze_error_mapping(client, monkeypatch, error, status, extra):
                                                status=status, raw=extra))
     r = client.post("/api/ai/analyze", json={"trace_id": 3, "action_key": "call@21"})
     assert r.status_code == status
-    body = r.json()["detail"]
-    assert body["error"] == error and body["detail"] == "人可读原因"
+    body = r.json()
+    assert body["error"] == error
     if extra:
-        assert body["raw"] == extra
+        assert body["detail"].startswith("人可读原因")
+        assert body["detail"].endswith(f"raw={extra}")
+    else:
+        assert body["detail"] == "人可读原因"
 
 
 def test_analyze_invalid_output_truncates_raw(client, monkeypatch):
     _stub(monkeypatch, exc=services_ai.AIError(
         "invalid_output", "两次都不合", status=422, raw="x" * 2000))
     r = client.post("/api/ai/analyze", json={"trace_id": 3, "action_key": "call@21"})
-    assert len(r.json()["detail"]["raw"]) == 500
+    body = r.json()
+    assert body["error"] == "invalid_output"
+    assert body["detail"].count("x") == 500   # raw 截断到 500
 
 
 def test_analyze_requires_action_key(client):
@@ -248,6 +253,38 @@ def test_batch_single_failure_does_not_abort(client, monkeypatch):
 # ---------------------------------------------------------------------------
 # config 掩码（§8.4）
 # ---------------------------------------------------------------------------
+
+
+def test_list_proposals_by_trace_for_inspector(client):
+    """§12 P3-3 的数据面：Inspector 只有 trace_id + action_key，没有 pageKey。"""
+    import json
+
+    from traceview.store import layout
+
+    pk = "p000000000000000b"
+    layout.page_proposals(pk).parent.mkdir(parents=True, exist_ok=True)
+    def item(i, trace_id, action_key, status="proposed"):
+        return {"id": f"a-{i}", "seq": i, "status": status,
+                "created_at": f"2026-01-0{i+1}", "created_by": "ai", "model": "m",
+                "trace_id": trace_id, "action_key": action_key, "archive_key": "ak",
+                "proposal": {"kind": "single", "selector": "#x"},
+                "verification": {}, "decided_by": None, "decided_at": None,
+                "applied_locator_id": None, "failure_reason": None}
+    layout.page_proposals(pk).write_text(json.dumps({
+        "page_key": pk, "proposals_version": "proposals/1", "revision": 1,
+        "saved_at": "", "items": [item(0, 3, "call@1"), item(1, 3, "call@2"),
+                                  item(2, 9, "call@1")]}, ensure_ascii=False),
+        encoding="utf-8")
+
+    r = client.get("/api/ai/proposals", params={"trace_id": 3, "action_key": "call@1"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["total"] == 1 and body["items"][0]["id"] == "a-0"
+
+    # 不带 page_key 也不带 trace_id → 422
+    assert client.get("/api/ai/proposals").status_code == 422
+    # 原契约 ?page_key= 仍然有效
+    assert client.get("/api/ai/proposals", params={"page_key": pk}).status_code == 200
 
 
 def test_config_masks_key(client):

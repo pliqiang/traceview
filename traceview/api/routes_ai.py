@@ -17,6 +17,7 @@ import threading
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from traceview.api import services_ai, services_proposals
@@ -26,13 +27,23 @@ from traceview.store import ai_registry, db, index_db
 router = APIRouter(prefix="/api/ai", tags=["ai"])
 
 
-def _error(exc: services_ai.AIError) -> HTTPException:
-    """``AIError`` → HTTP 错误体（§9.1 表格）。"""
-    detail: dict[str, Any] = {"error": exc.error, "detail": exc.detail}
+def _error(exc: services_ai.AIError) -> JSONResponse:
+    """``AIError`` → HTTP 错误体（§9.1 表格）。
+
+    ★ 形状必须与 ``app.py`` 的全局异常处理器一致：
+      ``{"error": <机器码>, "detail": <人可读字符串>}`` 在**顶层**。
+      前端 ``client.ts::request`` 只读这两个顶层字段；用
+      ``HTTPException(detail={...})`` 会把整个 dict 塞进 ``detail`` 里，
+      前端读到的 ``error`` 恒为 ``http_409`` 之类的兜底码，而不是机器码。
+    """
+    detail: Any = exc.detail
     if exc.error == "invalid_output" and exc.raw:
         # §9.1：带原始输出摘要，方便排查模型到底吐了什么
-        detail["raw"] = exc.raw[:500]
-    return HTTPException(status_code=exc.status, detail=detail)
+        detail = f"{exc.detail}｜raw={exc.raw[:500]}"
+    return JSONResponse(
+        status_code=exc.status,
+        content={"error": exc.error, "detail": detail},
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -65,7 +76,7 @@ class DecideBody(BaseModel):
 
 
 @router.post("/analyze")
-def analyze(body: AnalyzeBody) -> dict:
+def analyze(body: AnalyzeBody):
     """单 step 的 AI 定位分析 → 一条 ``proposed`` 提案（等人审批）。"""
     try:
         return services_ai.analyze_step(
@@ -73,7 +84,7 @@ def analyze(body: AnalyzeBody) -> dict:
             archive_key=body.archive_key, model=body.model,
         )
     except services_ai.AIError as exc:
-        raise _error(exc) from exc
+        return _error(exc)
 
 
 # ---------------------------------------------------------------------------
@@ -169,11 +180,62 @@ def get_job(job_id: str) -> dict:
 
 @router.get("/proposals")
 def list_proposals(
-    page_key: str = Query(..., min_length=1),
+    page_key: str = Query(default=""),
     status: str = Query(default=""),
     limit: int = Query(default=50, ge=1, le=200),
+    trace_id: int | None = Query(default=None),
+    action_key: str = Query(default=""),
 ) -> dict:
-    return services_proposals.list_proposals(page_key, status=status, limit=limit)
+    """提案列表（§9.3）。
+
+    ``page_key`` 是主入口。另有两个可选的**只读筛选**：
+    ``trace_id``（跨页聚合，供 Inspector 的只读 tab 用）与 ``action_key``。
+    它们是实现期对 §9.3 的小幅扩展：Inspector 只有 trace_id + action_key，
+    没有 page_key，而方案 §12 P3-3 要求"单 step 预览"。不给 page_key 时
+    扫 ``pages/`` 下所有 proposals.json 并按 trace_id 聚合 —— 目录很小，
+    不需要建第二份索引。
+    """
+    if page_key:
+        return services_proposals.list_proposals(page_key, status=status, limit=limit)
+    if trace_id is None:
+        raise HTTPException(status_code=422, detail={
+            "error": "bad_arguments", "detail": "page_key 或 trace_id 必填其一"})
+
+    import json
+
+    from traceview.store import layout
+
+    items: list[dict] = []
+    root = layout.pages_root()
+    if root.is_dir():
+        for child in sorted(root.iterdir()):
+            if not child.is_dir() or child.name.endswith(".tmp"):
+                continue
+            path = layout.page_proposals(child.name)
+            if not path.is_file():
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, UnicodeDecodeError):
+                continue
+            for it in data.get("items") or []:
+                if int(it.get("trace_id") or -1) != trace_id:
+                    continue
+                if action_key and str(it.get("action_key") or "") != action_key:
+                    continue
+                if status and str(it.get("status") or "") != status:
+                    continue
+                items.append(it)
+    items.sort(key=lambda i: (int(i.get("seq") or 0),
+                              str(i.get("created_at") or "")), reverse=True)
+    total = len(items)
+    return {
+        "page_key": "",
+        "total": total,
+        "returned": len(items[:limit]),
+        "items": items[:limit],
+        "limits": ["按 trace_id 跨页聚合（Inspector 只读预览用）；跨页请分别查"],
+    }
 
 
 @router.get("/proposals/{proposal_id}")

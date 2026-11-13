@@ -525,4 +525,71 @@ export const api = {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ url, original_name: originalName }),
     }),
+
+  // -------------------------------------------------------------------------
+  // AI 定位提案（§9）。★ 不重试：analyze 是写提案的操作，失败重开一屏
+  // 比静默重试更诚实（与 client.ts 文件头「不重试」的约定一致）。
+  // -------------------------------------------------------------------------
+
+  aiAnalyze: (body: { trace_id: number; action_key: string; archive_key?: string; model?: string }) =>
+    request<import("./types").AnalyzeResult>("/api/ai/analyze", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+
+  aiAnalyzeBatch: (body: {
+    trace_id: number;
+    scope: "page" | "trace";
+    page_key?: string;
+    action_keys?: string[];
+    limit?: number;
+  }) =>
+    request<{ job_id: string; total: number }>("/api/ai/analyze-batch", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+
+  aiJob: (jobId: string) =>
+    request<import("./types").AiJob>(`/api/ai/jobs/${encodeURIComponent(jobId)}`),
+
+  aiProposals: (pageKey: string, status = "", limit = 50) =>
+    request<import("./types").ProposalList>(
+      `/api/ai/proposals?page_key=${encodeURIComponent(pageKey)}` +
+        `&status=${encodeURIComponent(status)}&limit=${limit}`,
+    ),
+
+  /** Inspector 只读预览：按 trace + action 跨页筛出这一步的提案。 */
+  aiProposalsForStep: (traceId: number, actionKey: string) =>
+    request<import("./types").ProposalList>(
+      `/api/ai/proposals?trace_id=${traceId}&action_key=${encodeURIComponent(actionKey)}`,
+    ),
+
+  aiProposal: (pageKey: string, id: string) =>
+    request<import("./types").ProposalItem>(
+      `/api/ai/proposals/${encodeURIComponent(id)}?page_key=${encodeURIComponent(pageKey)}`,
+    ),
+
+  aiApprove: (pageKey: string, id: string, decidedBy = "human") =>
+    request<import("./types").DecideResult>(
+      `/api/ai/proposals/${encodeURIComponent(id)}/approve?page_key=${encodeURIComponent(pageKey)}`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ decided_by: decidedBy }),
+      },
+    ),
+
+  aiReject: (pageKey: string, id: string, decidedBy = "human") =>
+    request<{ item: import("./types").ProposalItem }>(
+      `/api/ai/proposals/${encodeURIComponent(id)}/reject?page_key=${encodeURIComponent(pageKey)}`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ decided_by: decidedBy }),
+      },
+    ),
+
+  aiConfig: () => request<import("./types").AiConfig>("/api/ai/config"),
 };

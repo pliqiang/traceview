@@ -31,6 +31,16 @@ export const keys = {
     ["page-regions", pageKey, archiveKey] as const,
   pageElements: (pageKey: string) => ["page-elements", pageKey] as const,
   /**
+   * AI 提案是**页面级**的（proposals.json 每页一份），与"当前看哪一屏"无关。
+   *
+   * ★ key 里**不带 archiveKey**（照 pageElements 的惯例，§12 P3-2）：
+   *   带上会让切快照时误以为提案变了、白拉一次；而提案状态机根本不随
+   *   快照变化。批准/拒绝后要失效的是这个 key 与 pageElements —— 后者
+   *   因为 merge 会写进 locators/2，不失效列表就还显示旧的。
+   */
+  proposals: (pageKey: string, status = "") =>
+    status ? (["proposals", pageKey, status] as const) : (["proposals", pageKey] as const),
+  /**
    * 定位失效检测。
    *
    * ★ key 里带 `archiveKey`：检测结果是"在这些条 vs **这一份快照**"的关系，
@@ -470,5 +480,78 @@ export function useDeleteElement() {
       qc.setQueryData(keys.pageElements(v.pageKey), data);
       void qc.invalidateQueries({ queryKey: keys.pageTree() });
     },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// AI 定位提案（§9 / §12 P3）
+// ---------------------------------------------------------------------------
+
+/**
+ * Inspector 的单 step 只读预览（§12 P3-3）。
+ * ★ key 里带 traceId + actionKey：这一步的结论只属于这一步。
+ *   不带 pageKey，因为 Inspector 没有 pageKey（只有 trace_id + action_key）。
+ */
+export function useStepProposals(traceId: number, actionKey: string, enabled = true) {
+  return useQuery({
+    queryKey: ["proposals-step", traceId, actionKey] as const,
+    queryFn: () => api.aiProposalsForStep(traceId, actionKey),
+    enabled: enabled && traceId > 0 && actionKey !== "",
+    staleTime: 0,
+  });
+}
+
+/** 提案列表。staleTime 0：批准/拒绝/新分析后必须立刻看到状态变化。 */
+export function useProposals(pageKey: string, status = "", enabled = true) {
+  return useQuery({
+    queryKey: keys.proposals(pageKey, status),
+    queryFn: () => api.aiProposals(pageKey, status),
+    enabled: enabled && pageKey !== "",
+    staleTime: 0,
+  });
+}
+
+/**
+ * 批准 / 拒绝后同时失效两个查询：
+ * - `keys.proposals`（状态机变了）
+ * - `keys.pageElements`（approve 会 merge 进 locators/2，不失效列表就还是旧的）
+ *
+ * ★ 这正是 §12 P3-2 说的"切快照不误失效"要配的另一半：不带 archiveKey
+ *   是为了不误失效，但**该**失效的 locators 一个都不能漏。
+ */
+function invalidateAfterDecision(qc: ReturnType<typeof useQueryClient>, pageKey: string) {
+  void qc.invalidateQueries({ queryKey: ["proposals", pageKey] });
+  void qc.invalidateQueries({ queryKey: keys.pageElements(pageKey) });
+  void qc.invalidateQueries({ queryKey: keys.pageTree() });
+}
+
+export function useAnalyzeStep() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (v: { pageKey: string; traceId: number; actionKey: string; archiveKey?: string }) =>
+      api.aiAnalyze({
+        trace_id: v.traceId,
+        action_key: v.actionKey,
+        archive_key: v.archiveKey ?? "",
+      }),
+    onSuccess: (_data, v) => {
+      void qc.invalidateQueries({ queryKey: ["proposals", v.pageKey] });
+    },
+  });
+}
+
+export function useApproveProposal() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (v: { pageKey: string; id: string }) => api.aiApprove(v.pageKey, v.id),
+    onSuccess: (_data, v) => invalidateAfterDecision(qc, v.pageKey),
+  });
+}
+
+export function useRejectProposal() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (v: { pageKey: string; id: string }) => api.aiReject(v.pageKey, v.id),
+    onSuccess: (_data, v) => invalidateAfterDecision(qc, v.pageKey),
   });
 }
