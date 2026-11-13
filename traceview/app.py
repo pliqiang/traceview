@@ -16,7 +16,6 @@ from fastapi.responses import JSONResponse
 
 from traceview import __version__
 from traceview.api import (
-    routes_ai,
     routes_archives,
     routes_extension,
     routes_import,
@@ -107,9 +106,6 @@ def create_app() -> FastAPI:
     app.include_router(routes_extension.router)
     app.include_router(routes_mcp.router)
     app.include_router(routes_mcp_config.router)
-    # ★ AI 定位入口必须在最后的 app.mount("/") 之前 —— Mount 会吞掉所有
-    #   未匹配路径（ai-locator-plan.md §9 / app.py 末尾已有同一条注释）。
-    app.include_router(routes_ai.router)
     app.include_router(mcp_oauth.consent_router(get_settings()))
 
     # ------------------------------------------------------------------

@@ -527,43 +527,16 @@ export const api = {
     }),
 
   // -------------------------------------------------------------------------
-  // AI 定位提案（§9）。★ 不重试：analyze 是写提案的操作，失败重开一屏
-  // 比静默重试更诚实（与 client.ts 文件头「不重试」的约定一致）。
+  // AI 定位辅助生成。四个层级共用同一套「提案 → 人审批 → 落库」流程，
+  // 差别只在分析入口与分析范围。★ 不重试：这些是写提案的操作，失败重开
+  // 一屏比静默重试更诚实（与 client.ts 文件头「不重试」的约定一致）。
   // -------------------------------------------------------------------------
 
-  aiAnalyze: (body: { trace_id: number; action_key: string; archive_key?: string; model?: string }) =>
-    request<import("./types").AnalyzeResult>("/api/ai/analyze", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    }),
-
-  aiAnalyzeBatch: (body: {
-    trace_id: number;
-    scope: "page" | "trace";
-    page_key?: string;
-    action_keys?: string[];
-    limit?: number;
-  }) =>
-    request<{ job_id: string; total: number }>("/api/ai/analyze-batch", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    }),
-
-  aiJob: (jobId: string) =>
-    request<import("./types").AiJob>(`/api/ai/jobs/${encodeURIComponent(jobId)}`),
-
+  /** 提案列表（页面级）。四层级产出的提案都落在同一页的 proposals.json。 */
   aiProposals: (pageKey: string, status = "", limit = 50) =>
     request<import("./types").ProposalList>(
       `/api/ai/proposals?page_key=${encodeURIComponent(pageKey)}` +
         `&status=${encodeURIComponent(status)}&limit=${limit}`,
-    ),
-
-  /** Inspector 只读预览：按 trace + action 跨页筛出这一步的提案。 */
-  aiProposalsForStep: (traceId: number, actionKey: string) =>
-    request<import("./types").ProposalList>(
-      `/api/ai/proposals?trace_id=${traceId}&action_key=${encodeURIComponent(actionKey)}`,
     ),
 
   aiProposal: (pageKey: string, id: string) =>

@@ -16,7 +16,7 @@ const NOISY = new Set(["waitForTimeout", "__waitInfo__", "evaluateExpression", "
 
 /**
  * Inspector。布局沿用旧版「左 action 列表 / 右真实页面预览」，
- * 元素树与 AI JSON 收进右侧抽屉。
+ * 元素树与视图 JSON 收进右侧抽屉。
  */
 export function Inspector({ traceId }: { traceId: number }) {
   const trace = useTrace(traceId);
@@ -25,7 +25,7 @@ export function Inspector({ traceId }: { traceId: number }) {
   // 浏览器前进/后退、直接编辑 URL、从别处贴一条深链，界面都不跟着变。
   const route = useRoute();
   const actionKey = route.params.get("a") ?? "";
-  const [drawer, setDrawer] = useState<null | "elements" | "json" | "ai">(null);
+  const [drawer, setDrawer] = useState<null | "elements" | "json">(null);
 
   /**
    * `/t/0` = 从未打开过任何 trace（侧边栏「操作详情」在没记住落点时会指到
@@ -87,10 +87,10 @@ export function Inspector({ traceId }: { traceId: number }) {
                 ? "bg-raised text-foreground"
                 : "text-muted-foreground hover:bg-accent hover:text-foreground")
             }
-            title={actionKey ? "元素树 / AI 输入 JSON（Esc 关闭）" : "先选一个 action"}
+            title={actionKey ? "元素树 / 视图 JSON（Esc 关闭）" : "先选一个 action"}
           >
             <PanelRightOpen className="h-3.5 w-3.5" />
-            {drawer ? "收起侧栏" : "元素 · JSON · AI 建议"}
+            {drawer ? "收起侧栏" : "元素 · JSON"}
           </button>
         </>
       }
@@ -286,8 +286,8 @@ function Detail({
 }: {
   traceId: number;
   actionKey: string;
-  drawer: null | "elements" | "json" | "ai";
-  onDrawer: (d: null | "elements" | "json" | "ai") => void;
+  drawer: null | "elements" | "json";
+  onDrawer: (d: null | "elements" | "json") => void;
 }) {
   const { data, isLoading, error } = useContext(traceId, actionKey);
   const [phase, setPhase] = useState<PreviewPhase>("after");
@@ -336,8 +336,6 @@ function Detail({
         onTab={onDrawer}
         view={current}
         json={data}
-        traceId={traceId}
-        actionKey={actionKey}
       />
     </div>
   );

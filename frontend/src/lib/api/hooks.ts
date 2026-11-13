@@ -488,20 +488,11 @@ export function useDeleteElement() {
 // ---------------------------------------------------------------------------
 
 /**
- * Inspector 的单 step 只读预览（§12 P3-3）。
- * ★ key 里带 traceId + actionKey：这一步的结论只属于这一步。
- *   不带 pageKey，因为 Inspector 没有 pageKey（只有 trace_id + action_key）。
+ * 提案列表。staleTime 0：批准/拒绝/新分析后必须立刻看到状态变化。
+ *
+ * ★ 不按层级区分：四个层级（trace 包 / DOM 页面 / 切块 / 单元素）产出的
+ *   提案都落在同一页的 `proposals.json`，所以在同一个列表里统一审批。
  */
-export function useStepProposals(traceId: number, actionKey: string, enabled = true) {
-  return useQuery({
-    queryKey: ["proposals-step", traceId, actionKey] as const,
-    queryFn: () => api.aiProposalsForStep(traceId, actionKey),
-    enabled: enabled && traceId > 0 && actionKey !== "",
-    staleTime: 0,
-  });
-}
-
-/** 提案列表。staleTime 0：批准/拒绝/新分析后必须立刻看到状态变化。 */
 export function useProposals(pageKey: string, status = "", enabled = true) {
   return useQuery({
     queryKey: keys.proposals(pageKey, status),
@@ -516,14 +507,11 @@ export function useProposals(pageKey: string, status = "", enabled = true) {
  *
  * - `keys.proposals`：状态机变了。
  * - `keys.pageElements`：`single`/`multi` 的批准会 merge 进 `locators/2`。
- * - `keys.pageRegions`：**`kind=region` 的批准写的是 `regions/2`**（§2 表格）。
+ * - `keys.pageRegions`：**`kind=region` 的批准写的是 `regions/2`**。
  *   漏掉这一条，批准后切块面板里看不到新块 —— 用户会以为"批了却没生效"，
  *   而实际上块已经落盘。region 查询的 key 带 `archiveKey`，所以按前缀
  *   批量失效该页的所有快照视角。
  * - `keys.pageTree`：计数投影在 `page.json` 的 manifest 镜像里。
- *
- * ★ 这正是 §12 P3-2 说的"切快照不误失效"要配的另一半：key 不带 archiveKey
- *   是为了不误失效，但**该**失效的资产一个都不能漏。
  */
 function invalidateAfterDecision(qc: ReturnType<typeof useQueryClient>, pageKey: string) {
   void qc.invalidateQueries({ queryKey: ["proposals", pageKey] });
@@ -531,34 +519,6 @@ function invalidateAfterDecision(qc: ReturnType<typeof useQueryClient>, pageKey:
   // 前缀匹配：pageRegions 的 key 是 ["page-regions", pageKey, archiveKey]
   void qc.invalidateQueries({ queryKey: ["page-regions", pageKey] });
   void qc.invalidateQueries({ queryKey: keys.pageTree() });
-}
-
-/**
- * 跑一次单 step 分析。
- *
- * ★ `pageKey` 可选：Inspector 只有 traceId + actionKey（没有 pageKey），
- *   而它是最自然的"对这一步做分析"的入口。给了就顺带失效页面级提案列表；
- *   没给则只失效 step 预览 —— 不能因为不知道 pageKey 就什么都不刷新，
- *   那样点完「AI 分析」界面上看不到任何变化。
- */
-export function useAnalyzeStep() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (v: { pageKey?: string; traceId: number; actionKey: string; archiveKey?: string }) =>
-      api.aiAnalyze({
-        trace_id: v.traceId,
-        action_key: v.actionKey,
-        archive_key: v.archiveKey ?? "",
-      }),
-    onSuccess: (_data, v) => {
-      void qc.invalidateQueries({
-        queryKey: ["proposals-step", v.traceId, v.actionKey],
-      });
-      if (v.pageKey) {
-        void qc.invalidateQueries({ queryKey: ["proposals", v.pageKey] });
-      }
-    },
-  });
 }
 
 export function useApproveProposal() {

@@ -176,7 +176,7 @@ def test_chatgpt_schema_is_strict_compliant(no_net):
     # ★ 上面那个 SCHEMA 是手写的最小样例（全字段 required），
     #   要验证"可选字段放宽成 null / 必填字段不放宽"，用真实的
     #   proposal_schema() 才有可选字段（selector 等 5 个有默认值）。
-    from traceview.api.services_ai import proposal_schema
+    from traceview.api.services_ai_contract import proposal_schema
 
     real_sent = p.to_strict_schema(proposal_schema())
     check(real_sent)
@@ -236,18 +236,18 @@ def test_config_errors_are_not_reported_as_upstream(no_net, status):
 
 def test_bad_request_maps_to_422_not_502():
     """``bad_request`` → HTTP 422 + ai_config_error（不是 502 upstream_error）。"""
-    from traceview.api import services_ai as ai
+    from traceview.api import services_ai_contract as contract
 
     res = p.ChatResult(content=None, raw="", usage=p.ChatUsage(),
                        error="请求被拒绝｜HTTP 400", error_kind="bad_request")
-    err = ai._upstream_error(res)
+    err = contract.for_chat_result(res)
     assert err.status == 422
     assert err.error == "ai_config_error"
 
     # 真正的上游故障仍是 502
     res2 = p.ChatResult(content=None, raw="", usage=p.ChatUsage(),
                         error="上游不可用｜HTTP 503", error_kind="upstream")
-    err2 = ai._upstream_error(res2)
+    err2 = contract.for_chat_result(res2)
     assert err2.status == 502 and err2.error == "upstream_error"
 
 

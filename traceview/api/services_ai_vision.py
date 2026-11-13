@@ -163,6 +163,45 @@ def _shot(trace_id: int, action: dict | None, phase: str) -> dict | None:
         return None
 
 
+# ---------------------------------------------------------------------------
+# 图片来源抽象（让裁剪/注入与「在哪一层分析」解耦）
+# ---------------------------------------------------------------------------
+
+#: 一个图片来源：给定 evidence，返回一帧 ``shot`` 字典或 ``None``。
+#:
+#: shot 必须含 ``data``（图片字节）、``width``/``height``（**该图自己的像素
+#: 尺寸**，§7.5 坑 1：绝不能拿归档 manifest 的 viewport 冒充）、
+#: ``total_frames``（0 表示"没有可用图"）。
+#: 可选 ``ts`` / ``delta_ms`` 用于说明这一帧与动作的时间关系。
+FrameSource = "Callable[[dict], dict | None]"
+
+
+def screencast_source(trace_id: int) -> Any:
+    """单 step 形态的图片来源：从 trace 的 screencast 取这一步那一帧。
+
+    ★ 必须回查**完整 action 行**（含 ``start_ms``/``end_ms``）才能选对帧，
+      见 :func:`_full_action` 的说明：用 evidence 里的 brief 会恒取最后一帧。
+    """
+    def _src(evidence: dict) -> dict | None:
+        full_action = _full_action(trace_id, evidence)
+        phase = str(evidence.get("phase_hint") or "after")
+        return _shot(trace_id, full_action, phase)
+
+    return _src
+
+
+def static_source(shot: dict) -> Any:
+    """把一帧现成的图包装成来源（页面 / 切块 / 单元素用）。
+
+    调用方（页面或块级别的分析）自己决定图从哪来 —— 归档页渲染截图、
+    区域裁剪、元素 bbox 裁剪都行 —— 本模块只负责"给定一帧怎么裁怎么发"。
+    """
+    def _src(_evidence: dict) -> dict | None:
+        return shot
+
+    return _src
+
+
 def _crop_or_resize(
     shot: dict, level: str, point: list[Any] | None, viewport_w: int | None
 ) -> tuple[bytes | None, str, list[str]]:
@@ -242,12 +281,13 @@ def _resize_only(im, long_edge: int | None) -> bytes | None:
 
 
 def attach(
-    trace_id: int,
+    trace_id: int | None,
     evidence: dict,
     *,
     vision_enabled: bool = True,
     force_level: str = "",
     images_used: int = 0,
+    frame_source: FrameSource | None = None,
 ) -> tuple[dict, list[str], dict | None]:
     """给 evidence 挂上 ``shot``，返回 ``(evidence, warnings, image_payload)``。
 
@@ -256,6 +296,18 @@ def attach(
 
     ★ **不修改入参**：返回一份浅拷贝，避免调用方拿着被改过的 evidence
       去做确定性复核时产生"图和数不一致"的错觉。
+
+    ★ **``frame_source`` 让本模块与「在哪一层分析」解耦**（2026-11-13）：
+      原来取帧硬绑 ``trace_id + action_key → services.screenshot``，
+      只适用于「单 step」这一种形态。现在四层级（trace 包 / DOM 页面 /
+      切块 / 单元素）各有自己的图片来源：
+
+      - 单 step：``screencast_source(trace_id)``（原来的行为）
+      - 页面 / 切块：归档页截图（``services_shot`` 渲染后裁）
+      - 单元素：同上，按元素 bbox 裁
+
+      不传 ``frame_source`` 时按 ``trace_id`` 走原路径，老调用方不受影响。
+      裁剪、缩放、协议注入、降级这些**与来源无关**的逻辑全部共用。
     """
     level, reason = decide(
         evidence, vision_enabled=vision_enabled,
@@ -278,11 +330,14 @@ def attach(
         out["shot"] = None
         return out, warnings, None
 
-    # ★ 取帧必须用**完整 action 行**（含 start_ms/end_ms），否则选到的是
-    #   整个 trace 的最后一帧而不是这一步的画面，见 _full_action。
-    full_action = _full_action(trace_id, out)
-    phase = str(out.get("phase_hint") or "after")
-    shot = _shot(trace_id, full_action, phase)
+    # ★ 取帧走 frame_source：给了就用它（页面/切块/单元素各用自己的图），
+    #   没给则按 trace_id 走 screencast 的老路径（单 step 形态）。
+    if frame_source is not None:
+        shot = frame_source(out)
+    elif trace_id is not None:
+        shot = screencast_source(trace_id)(out)
+    else:
+        shot = None
     # 裁剪只要**点击坐标**，而它就在 evidence 的 brief 里（point）。
     # 回查失败时仍能用 brief 的坐标 —— 坐标不依赖时序，这点比取帧宽松。
     brief_action = out.get("action") if isinstance(out.get("action"), dict) else None
@@ -292,7 +347,7 @@ def attach(
             unknown.append("no_screenshot")
         out["unknown"] = unknown
         out["shot"] = None
-        warnings.append("该 trace 没有 screencast 帧，按 L0 处理（不重试）")
+        warnings.append("没有可用的图片帧，按 L0 处理（不重试）")
         return out, warnings, None
 
     # ★ 用 evidence 里"该快照的 viewport.w"（§7.5 坑 2），不是归档 manifest

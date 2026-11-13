@@ -696,11 +696,19 @@ token 按 `W×H/750` 估（Claude 视觉口径）。OpenAI 高细节档按 512×
 > **实现期修订（2026-11-13）**：这里需要的「该快照 viewport.w」在 §5.1 的
 > evidence 契约里没有字段。为让 vision 层不必反向去查归档 manifest（那正是
 > 坑 1 警告的**另一个**尺寸），`build_evidence()` 把 lite 视图现成的
-> `view_to_dict().viewport` 原样放进 evidence，作为 §5.1 的**唯一增补字段**。
+> `view_to_dict().viewport` 原样放进 evidence，作为 §5.1 的**增补字段之一**。
 > 它是服务端能独立验证的事实，且不影响模型读 JSON。
-> `tests/test_ai_vision.py::test_l1_crop_uses_frame_size_and_snapshot_viewport`
-> 锁住「帧尺寸 1920×960 × viewport 1000 → scale 1.92」这条换算，
-> 并在 viewport 缺失 / 缩放比离谱时断言**退回整屏而不是裁偏**。
+> `tests/test_ai_vision.py::test_l1_crop_centers_on_the_click_point`
+> 锁住「帧尺寸 1920×960 × viewport 1000 → scale 1.92」这条换算
+> （断言裁窗**中心像素**就是点击点的标记色，而不只是"输出是 400×300"），
+> `tests/test_ai_vision.py::test_l1_without_viewport_falls_back_to_fullscreen`
+> 断言 viewport 缺失 / 缩放比离谱时**退回整屏而不是裁偏**。
+>
+> **另一处增补（审计发现，2026-11-13 补记）**：`evidence.shot` 除本节列出的
+> `level/width/height/anchor/source/frame_ts/delta_ms` 外，实际还多
+> `frame_width` / `frame_height`（帧自身像素尺寸）。加它们是为了让复核时
+> 能直接看出"这张图是从多大的帧上裁的"，不必回头再查照。原稿称 viewport
+> 是「唯一增补字段」的说法不准确，此处更正。
 
 ### 7.6 注入方式（两级协议不同）
 

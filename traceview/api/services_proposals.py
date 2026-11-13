@@ -7,7 +7,7 @@ AI 的输出**不是一段文字，是一次「写入提案」**（``docs/ai-loc
 所以本模块只负责四件事：读、写、状态迁移、把批准的提案 merge 进资产库
 （``single``/``multi`` → ``locators/2``；``region`` → ``regions/2``，§2）。
 **不调模型、不组装 evidence、不定义 proposal 的 pydantic 模型** —— 那是
-``services_ai``（P2）的事，本模块只把已经校验过的 dict 存起来。
+分析层的事，本模块只把已经校验过的 dict 存起来。
 
 为什么状态属于 proposal 而不是 locator（D2）
 ==========================================
@@ -220,7 +220,7 @@ def create_proposal(
 ) -> dict:
     """落一条 ``proposed`` 提案，返回完整文件（含 ``items``）。
 
-    ``proposal`` / ``verification`` 由 ``services_ai`` 组装并校验好；本函数
+    ``proposal`` / ``verification`` 由分析层组装并校验好；本函数
     **不重复校验形状**（那是 P2 的 pydantic 模型的职责），只做状态机的入口。
     """
     with page_lock(page_key):

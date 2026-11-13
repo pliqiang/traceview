@@ -1,12 +1,11 @@
-import { useEffect, useState } from "react";
-import { ExternalLink, Loader2, Sparkles, X } from "lucide-react";
+import { useEffect } from "react";
+import { ExternalLink, X } from "lucide-react";
 
 import type { Element, View } from "@/lib/api/types";
 import { num } from "@/lib/format";
-import { useAnalyzeStep, useStepProposals } from "@/lib/api/hooks";
 
 /**
- * 右侧抽屉：元素树 / AI 输入 JSON / AI 建议（只读）。
+ * 右侧抽屉：元素树 / AI 输入 JSON。
  *
  * 迁移决策（按你的要求「放进右侧抽屉，不占主视图」）：
  * 主视图永远留给真实页面预览，这三个是"需要时才拉出来看"的旁证。
@@ -14,13 +13,8 @@ import { useAnalyzeStep, useStepProposals } from "@/lib/api/hooks";
  * 为什么还留着它们：旧版只有页面预览，所以无法回答
  *   - 这步操作的目标元素在元素列表里是哪个（target 高亮）
  *   - AI 实际收到的 payload 长什么样（调 prompt 的唯一依据）
- *   - 这一步 AI 给过什么结论、复核命中几个（§12 P3-3 的只读预览）
- *
- * ★ 第三个 tab **只读**：这里不提供批准/拒绝，写入只发生在页面级
- *   「AI 提案」面板。分开是刻意的 —— Inspector 是"看这一屏"，
- *   审批是"改资产"，两个动作不该在同一个抽屉里。
  */
-export type DrawerTab = "elements" | "json" | "ai";
+export type DrawerTab = "elements" | "json";
 
 export function Drawer({
   open,
@@ -29,8 +23,6 @@ export function Drawer({
   onTab,
   view,
   json,
-  traceId = 0,
-  actionKey = "",
 }: {
   open: boolean;
   onClose: () => void;
@@ -38,9 +30,6 @@ export function Drawer({
   onTab: (t: DrawerTab) => void;
   view: View | null;
   json: unknown;
-  /** 只读 AI 建议用：按 trace_id + action_key 查这一步的提案。 */
-  traceId?: number;
-  actionKey?: string;
 }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -75,17 +64,6 @@ export function Drawer({
         >
           AI 输入 JSON
         </button>
-        <button
-          type="button"
-          onClick={() => onTab("ai")}
-          className={
-            "flex items-center gap-0.5 rounded px-1.5 py-0.5 text-2xs transition-colors " +
-            (tab === "ai" ? "bg-raised text-foreground" : "text-muted-foreground hover:text-foreground")
-          }
-          title="只读预览这一步的 AI 结论；批准在页面级「AI 提案」面板"
-        >
-          <Sparkles className="h-3 w-3" /> AI 建议
-        </button>
         <span className="flex-1" />
         <button
           type="button"
@@ -97,152 +75,11 @@ export function Drawer({
         </button>
       </div>
 
-      {tab === "elements" ? (
-        <ElementList view={view} />
-      ) : tab === "json" ? (
-        <JsonView value={json} />
-      ) : (
-        <AiSuggestions traceId={traceId} actionKey={actionKey} />
-      )}
+      {tab === "elements" ? <ElementList view={view} /> : <JsonView value={json} />}
     </div>
   );
 }
 
-/**
- * 这一步的 AI 提案（只读预览）+ 「AI 分析」触发入口。
- *
- * ★ 用 `useStepProposals(traceId, actionKey)` 拿这一步的提案（后端按
- *   trace_id + action_key 跨页聚合，见 §9.3 实现期扩展）。
- * ★ 这里**只**放触发分析，不放入口审批：批准/拒绝在页面级「AI 提案」面板。
- *   两个动作分开是刻意的 —— Inspector 是"看这一屏"，审批是"改资产"。
- * ★ `verification` 分歧显性提示：审批人要看的正是"AI 以为唯一、
- *   实际命中多个"这种不一致（§5.2）。
- */
-function AiSuggestions({ traceId, actionKey }: { traceId: number; actionKey: string }) {
-  const q = useStepProposals(traceId, actionKey);
-  const analyze = useAnalyzeStep();
-  const items = q.data?.items ?? [];
-  const [note, setNote] = useState("");
-
-  if (traceId <= 0 || !actionKey) {
-    return <p className="p-3 text-xs text-faint-foreground">先选中一个 step 再看 AI 建议。</p>;
-  }
-
-  async function run() {
-    setNote("");
-    try {
-      const out = await analyze.mutateAsync({ traceId, actionKey });
-      const warn = out.warnings ?? [];
-      setNote(
-        warn.length
-          ? `已生成提案 ${out.proposal.id}（${warn.length} 条提示：${warn[0]}）`
-          : `已生成提案 ${out.proposal.id}`,
-      );
-    } catch (e) {
-      setNote(e instanceof Error ? e.message : String(e));
-    }
-  }
-
-  const header = (
-    <div className="flex shrink-0 items-center gap-1 border-b hairline px-2 py-1">
-      <button
-        type="button"
-        disabled={analyze.isPending}
-        onClick={() => void run()}
-        className="flex items-center gap-0.5 rounded border border-border px-1.5 py-0.5 text-2xs text-foreground hover:bg-accent disabled:opacity-50"
-        title="对这一 step 跑一次 AI 定位分析（会先花一次模型调用）"
-      >
-        {analyze.isPending ? (
-          <Loader2 className="h-3 w-3 animate-spin" />
-        ) : (
-          <Sparkles className="h-3 w-3" />
-        )}
-        AI 分析
-      </button>
-      <span className="flex-1" />
-      {items.length ? (
-        <span className="mono text-2xs text-faint-foreground">{items.length} 条</span>
-      ) : null}
-    </div>
-  );
-
-  if (q.isLoading) {
-    return (
-      <>
-        {header}
-        <p className="p-3 text-xs text-faint-foreground">加载中…</p>
-      </>
-    );
-  }
-  if (q.isError) {
-    return (
-      <>
-        {header}
-        <p className="p-3 text-xs text-red-600">
-          加载失败：{q.error instanceof Error ? q.error.message : String(q.error)}
-        </p>
-      </>
-    );
-  }
-  if (items.length === 0) {
-    return (
-      <>
-        {header}
-        <p className="p-3 text-xs leading-relaxed text-faint-foreground">
-          这一步还没有 AI 提案。点上方「AI 分析」跑一次；批准要去页面级
-          「AI 提案」面板（这里只预览）。
-        </p>
-        {note ? <p className="px-3 pb-2 text-2xs text-muted-foreground">{note}</p> : null}
-      </>
-    );
-  }
-
-  return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      {header}
-      {note ? (
-        <p className="shrink-0 px-2 py-1 text-2xs text-muted-foreground">{note}</p>
-      ) : null}
-      <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-auto p-2">
-      {items.map((it) => {
-        const p = it.proposal as {
-          kind?: string;
-          selector?: string;
-          confidence?: number;
-          /** 详情里才给 why；列表 brief 没有，故可选（§9.3）。 */
-          why?: string;
-        };
-        const v = it.verification ?? {};
-        return (
-          <div key={it.id} className="rounded border border-border bg-card p-2 text-2xs">
-            <div className="mb-1 flex items-center gap-1">
-              <span className="mono text-faint-foreground">{it.id}</span>
-              <span className="flex-1" />
-              <span className="rounded border border-border px-1 py-px">{it.status}</span>
-            </div>
-            <div className="mono truncate" title={p?.selector}>
-              {p?.kind ?? "—"} · {p?.selector ?? "（无 selector）"}
-            </div>
-            {p?.why ? <div className="mt-1 text-muted-foreground">{String(p.why)}</div> : null}
-            {v.status && v.status !== "hit" ? (
-              <div className="mt-1 rounded border border-amber-500/40 bg-amber-500/10 px-1 py-0.5 text-amber-700 dark:text-amber-300">
-                复核 {v.status} · 命中 {v.hits ?? 0} 个
-              </div>
-            ) : null}
-            {it.failure_reason ? (
-              <div className="mt-1 text-red-700 dark:text-red-300">{it.failure_reason}</div>
-            ) : null}
-            <div className="mt-1 text-faint-foreground">
-              模型 {it.model || "—"} · conf{" "}
-              {typeof p?.confidence === "number" ? p.confidence.toFixed(2) : "—"}
-            </div>
-          </div>
-        );
-      })}
-      </div>
-    </div>
-  );
-}
 
 function ElementList({ view }: { view: View | null }) {
   if (!view) {

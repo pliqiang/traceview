@@ -48,6 +48,52 @@ def _evidence(**kw) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def test_static_frame_source_supports_page_and_region_levels(monkeypatch):
+    """★ 图片源可插拔：页面 / 切块 / 单元素层可以自带一张图。
+
+    动机：AI 定位要在 **trace 包 / DOM 页面 / 切块 / 单元素** 四个层级上做，
+    每个层级的图片来源不同（screencast 帧 / 归档页整屏截图 / 区域裁剪 /
+    元素 bbox 裁剪）。裁剪、缩放、注入、降级这些逻辑完全共用，只有
+    "图从哪来"不同 —— 所以抽成 ``frame_source`` 回调。
+
+    这条用 ``static_source`` 证明：不依赖 trace_id、不需要 action 时序，
+    给一帧图就能走完 L1 裁剪 + 注入。
+    """
+    shot = {"data": _jpeg(1920, 960), "width": 1920, "height": 960,
+            "total_frames": 1, "ts": 0.0, "delta_ms": 0.0,
+            "mime": "image/jpeg", "frame": "page.png"}
+    ev = _evidence(target={"found": False, "reason": "not_found"},
+                   action={"point": [400, 300]})
+    # 注意：trace_id 传 None —— 证明这条路完全不依赖 trace
+    out, warns, image = v.attach(
+        None, ev, force_level="L1", frame_source=v.static_source(shot),
+    )
+    assert image is not None, "给了图却没用上"
+    assert out["shot"]["frame_width"] == 1920
+    assert (out["shot"]["width"], out["shot"]["height"]) == (v.CROP_W, v.CROP_H)
+    assert warns == []
+
+
+def test_frame_source_returning_none_degrades_to_l0():
+    """来源说"没有图"时按 L0 降级，且如实记 no_screenshot。"""
+    ev = _evidence(target={"found": False, "reason": "not_found"})
+    out, warns, image = v.attach(
+        None, ev, force_level="L1",
+        frame_source=v.static_source({"total_frames": 0}),
+    )
+    assert image is None and out["shot"] is None
+    assert "no_screenshot" in out["unknown"]
+    assert warns, "降级要给一条 warning，不能静默"
+
+
+def test_no_trace_id_and_no_source_degrades_gracefully():
+    """两者都不给 → 不崩、按 L0 处理。"""
+    ev = _evidence(target={"found": False, "reason": "not_found"})
+    out, warns, image = v.attach(None, ev, force_level="L1")
+    assert image is None
+    assert "no_screenshot" in out["unknown"]
+
+
 def test_default_is_l0():
     level, reason = v.decide(_evidence())
     assert level == "L0" and reason == "evidence_closed"
@@ -108,7 +154,7 @@ def test_zero_frames_is_l0_with_no_screenshot(monkeypatch):
     assert ev["shot"] is None and image is None
     assert "no_screenshot" in ev["unknown"]
     assert calls["n"] == 1, "0 帧不重试（不和一个不存在的资源较劲）"
-    assert any("没有 screencast" in w for w in warns)
+    assert any("没有可用" in w for w in warns)
 
 
 def test_zero_total_frames_also_l0(monkeypatch):
