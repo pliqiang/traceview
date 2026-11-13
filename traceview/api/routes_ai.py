@@ -16,7 +16,7 @@ import hashlib
 import threading
 from typing import Any
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -49,6 +49,29 @@ def _error(exc: services_ai.AIError) -> JSONResponse:
         # §9.1：带原始输出摘要，方便排查模型到底吐了什么
         detail = f"{exc.detail}｜raw={exc.raw[:500]}"
     return _fail(exc.status, exc.error, detail)
+
+
+#: ``services_proposals`` 抛 ``HTTPException`` 时的状态码 → 机器码。
+#: ★ 服务层沿用项目既有的"抛 HTTPException"，但它产出的响应体是
+#:   ``{"detail": "..."}``（没有 `error`），与 AI 端点约定的顶层形状不一致。
+#:   前端 client.ts 只读顶层 `body.error`，于是这些错误退化成 ``http_422``
+#:   之类的兜底码。路由层统一重包，比让服务层认识 HTTP 形状更分层清晰。
+_STATUS_ERROR = {
+    400: "bad_arguments", 404: "not_found", 409: "conflict", 422: "bad_arguments",
+}
+
+
+def _from_http(exc: HTTPException) -> JSONResponse:
+    detail = exc.detail
+    # 服务层已给结构化 detail（{"error","detail"}）就直接用，否则按状态码推
+    if isinstance(detail, dict) and "error" in detail:
+        return _fail(exc.status_code, str(detail["error"]),
+                     str(detail.get("detail") or ""))
+    return _fail(
+        exc.status_code,
+        _STATUS_ERROR.get(exc.status_code, f"http_{exc.status_code}"),
+        str(detail),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -234,7 +257,11 @@ def list_proposals(
     不需要建第二份索引。
     """
     if page_key:
-        return services_proposals.list_proposals(page_key, status=status, limit=limit)
+        try:
+            return services_proposals.list_proposals(
+                page_key, status=status, limit=limit)
+        except HTTPException as exc:
+            return _from_http(exc)
     if trace_id is None:
         return _fail(422, "bad_arguments", "page_key 或 trace_id 必填其一")
 
@@ -276,8 +303,11 @@ def list_proposals(
 
 
 @router.get("/proposals/{proposal_id}")
-def get_proposal(proposal_id: str, page_key: str = Query(..., min_length=1)) -> dict:
-    return services_proposals.get_proposal(page_key, proposal_id)
+def get_proposal(proposal_id: str, page_key: str = Query(..., min_length=1)):
+    try:
+        return services_proposals.get_proposal(page_key, proposal_id)
+    except HTTPException as exc:
+        return _from_http(exc)
 
 
 # ---------------------------------------------------------------------------
@@ -287,17 +317,23 @@ def get_proposal(proposal_id: str, page_key: str = Query(..., min_length=1)) -> 
 
 @router.post("/proposals/{proposal_id}/approve")
 def approve(proposal_id: str, body: DecideBody,
-            page_key: str = Query(..., min_length=1)) -> dict:
+            page_key: str = Query(..., min_length=1)):
     """批准 → merge。**失败仍 200**（业务结果，不是传输故障，§9.4）。"""
-    return services_proposals.approve_proposal(
-        page_key, proposal_id, decided_by=body.decided_by)
+    try:
+        return services_proposals.approve_proposal(
+            page_key, proposal_id, decided_by=body.decided_by)
+    except HTTPException as exc:
+        return _from_http(exc)
 
 
 @router.post("/proposals/{proposal_id}/reject")
 def reject(proposal_id: str, body: DecideBody,
-           page_key: str = Query(..., min_length=1)) -> dict:
-    return {"item": services_proposals.reject_proposal(
-        page_key, proposal_id, decided_by=body.decided_by)}
+           page_key: str = Query(..., min_length=1)):
+    try:
+        return {"item": services_proposals.reject_proposal(
+            page_key, proposal_id, decided_by=body.decided_by)}
+    except HTTPException as exc:
+        return _from_http(exc)
 
 
 # ---------------------------------------------------------------------------

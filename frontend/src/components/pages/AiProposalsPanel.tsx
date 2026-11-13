@@ -111,9 +111,11 @@ export function AiProposalsPanel({
           >
             <option value="">全部</option>
             <option value="proposed">待审批</option>
+            <option value="approved">合并中</option>
             <option value="applied">已应用</option>
             <option value="apply_failed">应用失败</option>
             <option value="rejected">已拒绝</option>
+            <option value="expired">已过期</option>
           </select>
           {onClose ? (
             <button
@@ -142,8 +144,8 @@ export function AiProposalsPanel({
 
       {!q.isLoading && !q.isError && items.length === 0 ? (
         <div className="p-3 text-2xs leading-relaxed text-faint-foreground">
-          这一页还没有 AI 提案。在 Inspector 里对某一步点「AI 分析」，
-          或跑一次整页扫描，结论会出现在这里等人审批。
+          这一页还没有 AI 提案。对某个 step 的分析入口在「操作详情」右侧抽屉的
+          「AI 建议」页签里（那里有「AI 分析」按钮）；结论生成后会出现在这里等人审批。
         </div>
       ) : null}
 
@@ -158,8 +160,17 @@ export function AiProposalsPanel({
         {items.map((item) => {
           const b = briefOf(item);
           const v = item.verification ?? {};
-          const canDecide = item.status === "proposed" || item.status === "apply_failed";
-          const divergent = v.status && v.status !== "hit";
+          /* ★ 按钮必须按状态给，不能只分"能批/不能批"：
+             - proposed      → 批准 / 拒绝
+             - apply_failed  → 只能「重试合并」（状态机只允许 → approved，
+                               点拒绝必 422）
+             - approved      → 只能「重试合并」（进程崩在 approved 落盘之后
+                               是 §10.1 特意保住的恢复态；不给入口它永远卡住） */
+          const canApprove = item.status === "proposed";
+          const canRetry =
+            item.status === "apply_failed" || item.status === "approved";
+          const showActions = canApprove || canRetry;
+          const divergent = v.evaluated && v.status && v.status !== "hit";
           return (
             <div
               key={item.id}
@@ -188,6 +199,14 @@ export function AiProposalsPanel({
                 </div>
               ) : null}
 
+              {/* ★ 「没复核」不能说成「不一致」：kind=none / 无归档时
+                  verification.evaluated=false、status=unsupported。 */}
+              {!v.evaluated ? (
+                <div className="rounded border border-border bg-muted px-1 py-0.5 text-2xs text-faint-foreground">
+                  未复核（这一步没有可求值的 selector 或归档）
+                </div>
+              ) : null}
+
               {item.status === "apply_failed" && item.failure_reason ? (
                 <div className="flex items-start gap-1 rounded border border-red-500/40 bg-red-500/10 px-1 py-0.5 text-2xs leading-relaxed text-red-700 dark:text-red-300">
                   <AlertCircle className="mt-px h-3 w-3 shrink-0" />
@@ -199,7 +218,7 @@ export function AiProposalsPanel({
                 <div className="text-2xs text-faint-foreground">模型：{item.model}</div>
               ) : null}
 
-              {canDecide ? (
+              {showActions ? (
                 <div className="flex gap-1 pt-0.5">
                   <button
                     type="button"
@@ -212,16 +231,18 @@ export function AiProposalsPanel({
                     ) : (
                       <Check className="h-3 w-3" />
                     )}
-                    批准
+                    {canRetry ? "重试合并" : "批准"}
                   </button>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    className="flex items-center gap-0.5 rounded border border-border px-1.5 py-0.5 text-2xs text-muted-foreground hover:bg-accent disabled:opacity-50"
-                    onClick={() => void decide(item.id, "reject")}
-                  >
-                    <X className="h-3 w-3" /> 拒绝
-                  </button>
+                  {canApprove ? (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      className="flex items-center gap-0.5 rounded border border-border px-1.5 py-0.5 text-2xs text-muted-foreground hover:bg-accent disabled:opacity-50"
+                      onClick={() => void decide(item.id, "reject")}
+                    >
+                      <X className="h-3 w-3" /> 拒绝
+                    </button>
+                  ) : null}
                   <span className="flex-1" />
                   <span className="mono text-2xs text-faint-foreground">
                     conf {b.confidence.toFixed(2)}

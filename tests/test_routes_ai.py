@@ -143,7 +143,7 @@ def test_list_proposals_uses_brief(client):
     assert r.status_code == 200
     item = r.json()["items"][0]
     assert "why" not in item["proposal"]
-    assert set(item["verification"]) == {"status", "hits"}
+    assert set(item["verification"]) == {"evaluated", "status", "hits"}
     assert "同一 page_key" in r.json()["limits"][0]
 
 
@@ -387,6 +387,36 @@ def test_every_error_body_has_top_level_error(client, method, path, body, status
     # detail 必须是人可读字符串，不是嵌套 dict
     assert isinstance(payload["detail"], str), (
         f"detail 应是字符串（人话），实际 {type(payload['detail']).__name__}: {payload['detail']}")
+
+
+def test_service_layer_errors_also_have_top_level_error(client):
+    """★ service 层抛的 HTTPException 也要被重包成顶层形状。
+
+    回归：``services_proposals`` 沿用项目既有约定抛 ``HTTPException``，
+    产出的是 ``{"detail": "提案 a-x 不存在"}`` —— 没有 ``error``。
+    前端 client.ts 只读顶层 ``body.error``，于是这些错误退化成
+    ``http_404`` 之类的兜底码。路由层的 ``_fail`` 只管了自己 raise 的，
+    从 service 漏出来的这些没被覆盖。
+    """
+    # 提案不存在 → 404
+    r = client.get("/api/ai/proposals/a-does-not-exist",
+                   params={"page_key": PAGE_KEY})
+    assert r.status_code == 404
+    body = r.json()
+    assert "error" in body and body["error"] == "not_found", body
+    assert isinstance(body["detail"], str)
+
+    # status 非法 → 422
+    r2 = client.get("/api/ai/proposals",
+                    params={"page_key": PAGE_KEY, "status": "nonsense"})
+    assert r2.status_code == 422
+    assert r2.json()["error"] == "bad_arguments", r2.json()
+
+    # 批准不存在的提案 → 404
+    r3 = client.post("/api/ai/proposals/a-nope/approve",
+                     params={"page_key": PAGE_KEY}, json={"decided_by": "human"})
+    assert r3.status_code == 404
+    assert r3.json()["error"] == "not_found", r3.json()
 
 
 def test_config_masks_key(client):

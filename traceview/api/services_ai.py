@@ -83,6 +83,19 @@ def _invalid_output(detail: str, raw: str) -> AIError:
 
 
 def _upstream_error(result: provider_mod.ChatResult) -> AIError:
+    """provider 失败 → ``AIError``。
+
+    ★ ``bad_request`` 单独映射成 **422 + ai_config_error**，不是 502：
+      它表示"我们的请求不被接受"（schema 不合 strict、model 名错、
+      base_url 路径错），重试不会成功，用户该去改配置而不是稍后再试。
+      沿用 502 会让人一直重试同一个必然失败的操作（§8.3 只把 5xx 定为上游）。
+    """
+    if result.error_kind == "bad_request":
+        return AIError(
+            "ai_config_error",
+            result.error or "模型服务拒绝了这次请求（检查配置，重试无效）",
+            status=422,
+        )
     return AIError("upstream_error", result.error or "模型调用失败", status=502)
 
 
@@ -125,7 +138,12 @@ class Proposal(BaseModel):
 
 
 def proposal_schema() -> dict:
-    """交给 provider 的 JSON Schema（§8.2：两家都要能表达"给定 schema"）。"""
+    """交给 provider 的 JSON Schema（§8.2：两家都要能表达"给定 schema"）。
+
+    ★ 这是**通用** schema（Anthropic 的 ``input_schema`` 直接用它）。
+      OpenAI 的 strict structured outputs 有更硬的约束，由
+      ``services_ai_provider.to_strict_schema`` 在发送前转换。
+    """
     return Proposal.model_json_schema()
 
 

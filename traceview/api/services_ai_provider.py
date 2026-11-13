@@ -41,6 +41,10 @@ ERROR_MESSAGES: dict[str, str] = {
     "upstream": "上游不可用，稍后重试",
     "schema": "模型没按格式返回；已附原始错误",
     "network": "检查 base_url 与网络",
+    # ★ 与 upstream 分开：这是**我们的请求**不被接受，重试不会成功，
+    #   要用户改配置（base_url / model / 中转是否支持 response_format）。
+    "bad_request": "请求被拒绝（检查 base_url、model 名、以及该中转是否支持 "
+                   "response_format / tools）；重试不会成功",
 }
 
 #: ``propose_locator`` 是 provider 侧 tool-use schema 的函数名（§16.2）。
@@ -102,6 +106,61 @@ class Provider(Protocol):
 # ---------------------------------------------------------------------------
 
 
+def to_strict_schema(node: Any) -> Any:
+    """递归把 JSON Schema 改写成 OpenAI strict 模式可接受的形状。
+
+    两条硬性前置（不满足就 400 ``Invalid schema for response_format``）：
+
+    1. **每个 object 都必须有 ``additionalProperties: false``**；
+    2. **``required`` 必须覆盖该 object 的全部 ``properties``** ——
+       可选字段不能省，只能把类型放宽成 ``[T, "null"]``。
+
+    ★ 为什么必须做这一步：``Proposal.model_json_schema()`` 生成的
+      ``required`` 只有 ``["kind", "why"]``（其余 5 个字段有默认值），
+      ``additionalProperties`` 干脆不出现。原样透传给 ``strict: true``
+      会让 ``protocol=chatgpt`` 的**每一次**调用都 400 —— 而单测全是 mock，
+      看不出来。§5.2 的 pydantic 两层校验仍在，这里只负责"让请求被接受"。
+
+    ★ ``$defs`` / ``$ref`` 保留：OpenAI 支持 ``$ref``，不必内联展开。
+      ``default`` 一并去掉 —— strict 模式下它与 required 语义冲突，
+      去掉后由模型决定，仍由 pydantic 决定最终合法性。
+    """
+    if isinstance(node, list):
+        return [to_strict_schema(x) for x in node]
+    if not isinstance(node, dict):
+        return node
+
+    out: dict[str, Any] = {}
+    for key, value in node.items():
+        if key in ("properties", "$defs"):
+            out[key] = {k: to_strict_schema(v) for k, v in (value or {}).items()}
+        elif key == "items":
+            out[key] = to_strict_schema(value)
+        elif key == "default":
+            continue          # strict 模式不要 default
+        else:
+            out[key] = value
+
+    props = out.get("properties")
+    if isinstance(props, dict) and props:
+        out["additionalProperties"] = False
+        # 只有**原本是可选的**字段才放宽成可 null；原本就 required 的
+        # （kind / why）保持原类型 —— 给它们加 null 等于主动邀请模型
+        # 输出 null，而 pydantic 那边会拒（触发一次无谓的回灌）。
+        originally_required = set(node.get("required") or [])
+        for name, sub in list(props.items()):
+            if name in originally_required:
+                continue
+            if isinstance(sub, dict) and "anyOf" not in sub and "$ref" not in sub:
+                t = sub.get("type")
+                if isinstance(t, str) and t != "null":
+                    props[name] = {**sub, "type": [t, "null"]}
+                elif isinstance(t, list) and "null" not in t:
+                    props[name] = {**sub, "type": [*t, "null"]}
+        # strict 要求 required 覆盖全部 properties（排序只为输出稳定）
+        out["required"] = sorted(props)
+    return out
+
 def _api_url(base: str, default_base: str, resource: str) -> str:
     """拼端点，避免重复的 ``/v1``（§8.2，照 V2 ``ai_provider._api_url``）。
 
@@ -144,14 +203,24 @@ def redact(text: str, secrets: list[str]) -> str:
 
 
 def _classify_status(status: int) -> str:
-    """HTTP 状态码 → ``error_kind``（§8.3）。比文本正则硬。"""
+    """HTTP 状态码 → ``error_kind``（§8.3）。比文本正则硬。
+
+    ★ 4xx 里的 400/404/413/422 **不是**"上游不可用"，而是**我们自己发错了
+      请求**：400 常见于 schema 不被 strict 接受、模型名写错、中转不支持
+      ``response_format``；404 是 ``base_url`` 路径错；413 是请求体过大。
+      重试永远不会成功，而旧实现把它们全归 ``upstream``，文案说"上游不可用，
+      稍后重试"，用户照着重试只是浪费钱，还掩盖了真正的原因。
+      所以单列 ``bad_request``，文案指向"检查配置"。
+    """
     if status in (401, 403):
         return "auth"
     if status == 429:
         return "rate"
     if status >= 500:
         return "upstream"
-    return "upstream"  # 其余非 2xx 归到上游，交给用户看响应体
+    if status in (400, 404, 405, 406, 413, 415, 422):
+        return "bad_request"
+    return "upstream"
 
 
 def _err(
@@ -204,8 +273,12 @@ class ClaudeProvider:
     def __init__(self, config: dict) -> None:
         self.api_key = str(config.get("api_key") or "")
         self.model = str(config.get("model") or "")
-        self.max_tokens = _to_int(config.get("max_tokens")) or 4096
-        self.temperature = float(config.get("temperature") or 0.2)
+        _mt = _to_int(config.get("max_tokens"))
+        self.max_tokens = _mt if _mt > 0 else 4096
+        # ★ 0 是合法取值（确定性输出），不能用 ``or 0.2`` —— 那会把显式
+        #   的 0 静默改成 0.2，输出不可复现。只对 None / 缺失用默认值。
+        _t = config.get("temperature")
+        self.temperature = float(_t) if _t is not None else 0.2
         self.base_url = str(config.get("base_url") or "")
 
     def _url(self) -> str:
@@ -262,14 +335,20 @@ class ClaudeProvider:
         try:
             resp = httpx.post(self._url(), json=body, headers=self._headers(),
                               timeout=timeout)
-        except (httpx.TimeoutException, httpx.ConnectError, httpx.RequestError) as exc:
+        # ★ 必须够宽：`httpx.InvalidURL` 的 MRO 是 InvalidURL -> Exception
+        #   （不是 RequestError），而 key 含非 ASCII 时 headers 编码会抛
+        #   UnicodeEncodeError。这两类曾直接逃出 chat()，绕过脱敏与错误分类，
+        #   在 FastAPI 侧变成 500 + 堆栈（§9.1 要求一律映射成 network）。
+        except (httpx.HTTPError, httpx.InvalidURL, UnicodeEncodeError, ValueError) as exc:
             return _err("network", f"{type(exc).__name__}: {exc}", secrets=secrets)
 
         if resp.status_code != 200:
             kind = _classify_status(resp.status_code)
             # 429 无条件就是 rate，别被响应体的措辞覆盖掉。
             # 只有"状态码没给出明确分类"时才看 quota / overloaded 关键字。
-            if kind == "upstream" and resp.status_code < 500:
+            # ★ 兜底也覆盖 bad_request：400 上回显 "quota exceeded" /
+            #   "overloaded" 是常见形态，那是额度/容量问题而不是我们发错请求。
+            if kind in ("upstream", "bad_request") and resp.status_code < 500:
                 low = resp.text.lower()
                 if "quota" in low:
                     kind = "rate"
@@ -301,8 +380,12 @@ class ChatGptProvider:
     def __init__(self, config: dict) -> None:
         self.api_key = str(config.get("api_key") or "")
         self.model = str(config.get("model") or "")
-        self.max_tokens = _to_int(config.get("max_tokens")) or 4096
-        self.temperature = float(config.get("temperature") or 0.2)
+        _mt = _to_int(config.get("max_tokens"))
+        self.max_tokens = _mt if _mt > 0 else 4096
+        # ★ 0 是合法取值（确定性输出），不能用 ``or 0.2`` —— 那会把显式
+        #   的 0 静默改成 0.2，输出不可复现。只对 None / 缺失用默认值。
+        _t = config.get("temperature")
+        self.temperature = float(_t) if _t is not None else 0.2
         self.base_url = str(config.get("base_url") or "")
 
     def _url(self) -> str:
@@ -328,7 +411,12 @@ class ChatGptProvider:
                 "json_schema": {
                     "name": TOOL_NAME,
                     "strict": True,
-                    "schema": schema,
+                    # ★ 必须转成 strict 合规形状，否则 OpenAI 直接 400
+                    #   ``Invalid schema for response_format``：
+                    #   pydantic 生成的 schema 缺 ``additionalProperties:false``，
+                    #   且 ``required`` 只含 kind/why（其余字段有默认值）。
+                    #   见 ``to_strict_schema`` 的说明。
+                    "schema": to_strict_schema(schema),
                 },
             },
         }
@@ -357,14 +445,20 @@ class ChatGptProvider:
         try:
             resp = httpx.post(self._url(), json=body, headers=self._headers(),
                               timeout=timeout)
-        except (httpx.TimeoutException, httpx.ConnectError, httpx.RequestError) as exc:
+        # ★ 必须够宽：`httpx.InvalidURL` 的 MRO 是 InvalidURL -> Exception
+        #   （不是 RequestError），而 key 含非 ASCII 时 headers 编码会抛
+        #   UnicodeEncodeError。这两类曾直接逃出 chat()，绕过脱敏与错误分类，
+        #   在 FastAPI 侧变成 500 + 堆栈（§9.1 要求一律映射成 network）。
+        except (httpx.HTTPError, httpx.InvalidURL, UnicodeEncodeError, ValueError) as exc:
             return _err("network", f"{type(exc).__name__}: {exc}", secrets=secrets)
 
         if resp.status_code != 200:
             kind = _classify_status(resp.status_code)
             # 与 Claude 分支同一口径：429 无条件 rate；只有"状态码没给出
             # 明确分类"时才看 quota / overloaded 关键字。
-            if kind == "upstream" and resp.status_code < 500:
+            # ★ 兜底也覆盖 bad_request：400 上回显 "quota exceeded" /
+            #   "overloaded" 是常见形态，那是额度/容量问题而不是我们发错请求。
+            if kind in ("upstream", "bad_request") and resp.status_code < 500:
                 low = resp.text.lower()
                 if "quota" in low:
                     kind = "rate"

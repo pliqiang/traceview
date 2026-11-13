@@ -1159,9 +1159,10 @@ export interface ProposalItem {
   /** 列表里是 brief，详情里是完整 §5.2 proposal。 */
   proposal: ProposalBrief | Record<string, unknown>;
   verification: {
+    /** 是否真的做过确定性复核。false = 「未复核」，不能说成「不一致」。 */
+    evaluated?: boolean;
     status?: VerificationStatus;
     hits?: number;
-    evaluated?: boolean;
     members_checked?: number;
   };
   decided_by: string | null;

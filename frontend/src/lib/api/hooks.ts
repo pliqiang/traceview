@@ -533,17 +533,30 @@ function invalidateAfterDecision(qc: ReturnType<typeof useQueryClient>, pageKey:
   void qc.invalidateQueries({ queryKey: keys.pageTree() });
 }
 
+/**
+ * 跑一次单 step 分析。
+ *
+ * ★ `pageKey` 可选：Inspector 只有 traceId + actionKey（没有 pageKey），
+ *   而它是最自然的"对这一步做分析"的入口。给了就顺带失效页面级提案列表；
+ *   没给则只失效 step 预览 —— 不能因为不知道 pageKey 就什么都不刷新，
+ *   那样点完「AI 分析」界面上看不到任何变化。
+ */
 export function useAnalyzeStep() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (v: { pageKey: string; traceId: number; actionKey: string; archiveKey?: string }) =>
+    mutationFn: (v: { pageKey?: string; traceId: number; actionKey: string; archiveKey?: string }) =>
       api.aiAnalyze({
         trace_id: v.traceId,
         action_key: v.actionKey,
         archive_key: v.archiveKey ?? "",
       }),
     onSuccess: (_data, v) => {
-      void qc.invalidateQueries({ queryKey: ["proposals", v.pageKey] });
+      void qc.invalidateQueries({
+        queryKey: ["proposals-step", v.traceId, v.actionKey],
+      });
+      if (v.pageKey) {
+        void qc.invalidateQueries({ queryKey: ["proposals", v.pageKey] });
+      }
     },
   });
 }

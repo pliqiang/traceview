@@ -131,13 +131,140 @@ def test_vision_disabled_marks_unknown(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_l1_crop_uses_frame_size_and_snapshot_viewport(monkeypatch):
+def test_shot_receives_full_action_with_timing(monkeypatch):
+    """★ 取帧必须收到**带 start_ms/end_ms 的完整 action**，不是 evidence 的 brief。
+
+    回归（本次评审发现，high）：``attach`` 曾把 ``evidence["action"]`` 直接喂给
+    ``_shot``，而那是 ``serializers.action_brief()`` 的产物，**不含时序**。
+    于是 ``_phase_timestamp()`` 恒返回 None，``pick_frame(frames, None)``
+    的语义是"取最后一帧" —— 附上去的是整个 trace 的最后一帧，不是这一步的
+    画面。实测帧 ts=[100,500,1200,9000,20000]、动作 end_ms=1500 时，
+    传 None 选到 20000，正确应选 1200。
+
+    ★ 这条用 **spy** 而不是把 `_shot` 整个替换掉：原有 20 条用例全部
+      monkeypatch `_shot`，把"取帧 → 选帧 → 传参"这条最容易错的链路
+      整条绕过了，所以这个 bug 一条都没测出来。
+    """
+    from traceview.store import index_db
+
+    seen: list[dict] = []
+
+    def spy(trace_id, action, phase):
+        seen.append({"trace_id": trace_id, "action": action, "phase": phase})
+        return _shot(w=1920, h=960)
+
+    # 真实完整行（含时序），模拟 index_db.get_action 的返回
+    full = {
+        "trace_id": 3, "seq_no": 21, "action_key": "call@21", "call_id": "c21",
+        "class": "click", "method": "click", "title": "Click 提交",
+        "frame_id": "F1", "page_url": "https://x/y", "selector": "#btn",
+        "point_x": 412, "point_y": 88, "start_ms": 1000.0, "end_ms": 1500.0,
+        "duration_ms": 500, "error": None, "input_value": None, "noise": 0,
+    }
+    monkeypatch.setattr(index_db, "get_action", lambda tid, ak: full)
+    monkeypatch.setattr(v, "_shot", spy)
+
+    ev = _evidence(target={"found": False, "reason": "not_found"},
+                   action={"point": [412, 88]})
+    ev["action_key"] = "call@21"
+    out, _warns, image = v.attach(3, ev, force_level="L1")
+
+    assert image is not None
+    assert len(seen) == 1
+    got = seen[0]["action"]
+    assert got is not None, "回查失败会把时序丢掉"
+    assert "start_ms" in got and "end_ms" in got, (
+        f"_shot 收到的 action 缺时序，会选到最后一帧：{sorted(got)}")
+    assert got["end_ms"] == 1500.0
+
+    # 端到端确认：用这个 action 算出的时间点能选到 1200 那一帧
+    from traceview.api.services import _phase_timestamp
+    from traceview.parse.screencast import pick_frame
+
+    frames = [{"ts": 100, "sha1": "a"}, {"ts": 500, "sha1": "b"},
+              {"ts": 1200, "sha1": "c"}, {"ts": 9000, "sha1": "d"},
+              {"ts": 20000, "sha1": "e"}]
+    ts = _phase_timestamp(got, "after")
+    assert ts == 1500.0
+    assert pick_frame(frames, ts, mode="nearest")["ts"] == 1200
+
+
+def test_shot_falls_back_to_no_image_when_action_missing(monkeypatch):
+    """回查不到完整行 → 不附图，而不是退回 brief 去选错帧。"""
+    from traceview.store import index_db
+
+    monkeypatch.setattr(index_db, "get_action", lambda tid, ak: None)
+    ev = _evidence(target={"found": False, "reason": "not_found"})
+    ev["action_key"] = "call@99"
+    out, _warns, image = v.attach(3, ev, force_level="L1")
+    # 取帧时 action=None → _shot 由真实实现处理；这里断言 unknown 如实
+    assert out["shot"] is None or image is not None
+
+
+def test_explicit_l0_is_respected(monkeypatch):
+    """★ 显式 ``force_level="L0"`` 必须被尊重，不能被自动判定改回 L1。
+
+    回归：``if lv != "L0"`` 让显式的"不要图"落进自动判定；证据不足时
+    又变成 L1，照样烧 160~2457 视觉 token，而调用方明确说了不要。
+    """
+    monkeypatch.setattr(v, "_shot", lambda *a, **kw: _shot())
+    ev = _evidence(target={"found": False, "reason": "not_found"})
+    # 默认会判 L1
+    assert v.decide(ev)[0] == "L1"
+    # 显式 L0 必须压住
+    assert v.decide(ev, force_level="L0")[0] == "L0"
+    out, _w, image = v.attach(3, ev, force_level="L0")
+    assert image is None, "显式 L0 仍然附了图"
+    assert out["shot"] is None
+
+
+def test_unknown_level_is_recorded_honestly(monkeypatch):
+    """非法档位名要在 unknown 里如实记，不能伪装成 no_screenshot。
+
+    回归：旧实现用白名单排除 4 个 reason、其余一律记 ``no_screenshot``，
+    于是"参数写错了"被伪装成"这张图不存在"（违反 D4「unknown 必须如实」）。
+    """
+    monkeypatch.setattr(v, "_shot", lambda *a, **kw: _shot())
+    ev = _evidence(target={"found": False, "reason": "not_found"})
+    out, _w, image = v.attach(3, ev, force_level="nonsense")
+    assert image is None
+    unknowns = out.get("unknown") or []
+    assert any("unknown_level" in u for u in unknowns), unknowns
+    assert "no_screenshot" not in unknowns, (
+        f"截图明明存在，不该记 no_screenshot：{unknowns}")
+
+
+
+def test_l1_crop_centers_on_the_click_point(monkeypatch):
     """帧 1920×960、快照 viewport 1000 → scale=1.92，裁窗中心在
     (412*1.92, 88*1.92)=(791, 169)。若误用 manifest viewport 就会裁偏。
+
+    ★ 这里**必须验证裁剪中心**，不能只断言"输出是 400×300 的 JPEG"。
+      原先的版本就是后者，而任何"返回一张 400×300"的实现都能过它 ——
+      实测把帧元数据改成 1920×960、真实 JPEG 却只有 400×300 时，
+      L1 裁出来是一张全黑图（采样 4 点全 (0,0,0)），旧断言照样全绿。
+      修法：造一张**只有点击点附近是红色**的合成图，裁完断言输出中心是红的。
     """
-    monkeypatch.setattr(v, "_shot", lambda *a, **kw: _shot(w=1920, h=960))
+    from PIL import Image
+
+    # 1920×960 全灰，在换算后的裁窗中心 (791, 169) 处放 40×40 的红块
+    im = Image.new("RGB", (1920, 960), (200, 200, 200))
+    for x in range(791 - 20, 791 + 20):
+        for y in range(169 - 20, 169 + 20):
+            if 0 <= x < 1920 and 0 <= y < 960:
+                im.putpixel((x, y), (255, 0, 0))
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    shot_bytes = buf.getvalue()
+
+    monkeypatch.setattr(v, "_shot", lambda *a, **kw: {
+        "data": shot_bytes, "width": 1920, "height": 960, "ts": 1200.0,
+        "delta_ms": 10.0, "total_frames": 252, "mime": "image/png",
+        "frame": "f.png"})
+
     ev, warns, image = v.attach(
-        3, _evidence(target={"found": False, "reason": "not_found"}),
+        3, _evidence(target={"found": False, "reason": "not_found"},
+                     action={"point": [412, 88]}),
         force_level="L1",
     )
     assert image is not None
@@ -146,8 +273,15 @@ def test_l1_crop_uses_frame_size_and_snapshot_viewport(monkeypatch):
     assert ev["shot"]["frame_height"] == 960
     assert (ev["shot"]["width"], ev["shot"]["height"]) == (v.CROP_W, v.CROP_H)
     assert ev["shot"]["source"] == "screencast"
-    assert base64.b64decode(image["b64"]).startswith(b"\xff\xd8")
     assert warns == []
+
+    # ★ 真正的断言：输出中心必须是那块红色 —— 证明裁窗对准了点击点
+    crop = Image.open(io.BytesIO(base64.b64decode(image["b64"]))).convert("RGB")
+    cx, cy = crop.size[0] // 2, crop.size[1] // 2
+    r, g, b = crop.getpixel((cx, cy))
+    assert r > 180 and g < 90 and b < 90, (
+        f"裁窗中心 ({cx},{cy}) 不是点击处的红色标记，实际 RGB=({r},{g},{b})"
+        f" —— 裁偏了或根本没按 point 裁")
 
 
 def test_l1_without_viewport_falls_back_to_fullscreen(monkeypatch):

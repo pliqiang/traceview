@@ -287,6 +287,11 @@ def _brief(item: dict) -> dict:
         "members_count": len(members) if isinstance(members, list) else 0,
     }
     out["verification"] = {
+        # ★ evaluated 必须带上：kind=none / 无归档时 verification 是
+        #   {"evaluated": False, "status": "unsupported"}，而前端只判
+        #   status !== "hit" 会把「没做过复核」显示成「复核不一致」——
+        #   那是"把没检查说成检查了"，比不显示更误导（D4 同一口径）。
+        "evaluated": bool(v.get("evaluated")),
         "status": v.get("status"),
         "hits": v.get("hits"),
     }

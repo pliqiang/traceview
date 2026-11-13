@@ -649,7 +649,7 @@ def test_list_items_are_brief(data_root):
     assert "why" not in item["proposal"]
     assert "members" not in item["proposal"]
     assert item["proposal"]["kind"] == "single"
-    assert set(item["verification"]) == {"status", "hits"}
+    assert set(item["verification"]) == {"evaluated", "status", "hits"}
     # 详情仍给全文
     pid = item["id"]
     assert "why" in services_proposals.get_proposal(PAGE_KEY, pid)["proposal"]

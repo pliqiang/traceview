@@ -41,6 +41,7 @@ from typing import Any
 
 from traceview.api import services
 from traceview.model import NotFound
+from traceview.store import index_db
 
 #: 档位（§7.3）。L0 是默认。
 LEVELS = ("L0", "L1", "L2", "L3")
@@ -82,8 +83,10 @@ def decide(
         lv = force_level.upper()
         if lv not in LEVELS:
             return "L0", f"unknown_level:{force_level}"
-        if lv != "L0":
-            return lv, "explicit_request"      # 前端显式点"看图"
+        # ★ "L0" 也是显式请求，必须被尊重。旧写法 ``if lv != "L0"`` 会让
+        #   显式的"不要图"落进下面的自动判定 —— 证据不足时又变成 L1，
+        #   照样烧 160~2457 视觉 token，而调用方明确说了不要。
+        return lv, "explicit_request"
 
     target = evidence.get("target") or {}
     trunc = evidence.get("elements_truncated") or {}
@@ -117,6 +120,31 @@ def _pil():
         from PIL import Image  # noqa: PLC0415
 
         return Image
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _full_action(trace_id: int, evidence: dict) -> dict | None:
+    """取这一步的**完整** action 行（含 ``start_ms`` / ``end_ms``）。
+
+    ★ 这是"附图是不是当时那一屏"的关键。``evidence["action"]`` 是
+      ``serializers.action_brief()`` 的产物，**不含 start_ms / end_ms**
+      （它只给 UI 看的摘要字段）。直接把它喂给 ``services.screenshot()``
+      会让 ``_phase_timestamp()`` 恒返回 ``None``，而
+      ``pick_frame(frames, None)`` 的语义是**取最后一帧** ——
+      于是附上去的是"整个 trace 的最后一帧"，不是这一步的画面。
+      实测：帧 ts=[100,500,1200,9000,20000]、动作 end_ms=1500，
+      传 None 选到 20000，正确应选 1200。除"被分析动作恰好是最后一步"
+      外，所有附图都是错的时刻，而模型据此消歧必然出错（违反 §7.5 前提）。
+
+    ★ 回查失败就返回 ``None``（= 不附图），**不退回 brief** ——
+      退回 brief 等于明知会选错帧还照做，比不给图更糟。
+    """
+    ek = str(evidence.get("action_key") or "")
+    if not ek:
+        return None
+    try:
+        return index_db.get_action(trace_id, ek)
     except Exception:  # noqa: BLE001
         return None
 
@@ -240,17 +268,24 @@ def attach(
         unknown = list(out.get("unknown") or [])
         if reason == "vision_disabled":
             unknown.append("vision_disabled")
-        # 0 帧不是"没给图"的策略问题，是资源不存在：记 no_screenshot
-        if reason not in ("evidence_closed", "vision_disabled", "budget_exhausted",
-                          "default_off"):
-            unknown.append("no_screenshot")
+        # ★ 只有**确实取不到帧**才记 no_screenshot。旧写法用白名单排除 4 个
+        #   reason、其余一律记 no_screenshot，于是 ``unknown_level:xxx`` 这类
+        #   "参数写错了"被伪装成"这张图不存在"（D4 要求 unknown 必须如实，
+        #   而 §7.4 的诊断口径是"0 帧不重试"—— 两者混在一起就查不动）。
+        if reason.startswith("unknown_level:"):
+            unknown.append(reason)
         out["unknown"] = unknown
         out["shot"] = None
         return out, warnings, None
 
-    action = out.get("action") or {}
+    # ★ 取帧必须用**完整 action 行**（含 start_ms/end_ms），否则选到的是
+    #   整个 trace 的最后一帧而不是这一步的画面，见 _full_action。
+    full_action = _full_action(trace_id, out)
     phase = str(out.get("phase_hint") or "after")
-    shot = _shot(trace_id, action if isinstance(action, dict) else None, phase)
+    shot = _shot(trace_id, full_action, phase)
+    # 裁剪只要**点击坐标**，而它就在 evidence 的 brief 里（point）。
+    # 回查失败时仍能用 brief 的坐标 —— 坐标不依赖时序，这点比取帧宽松。
+    brief_action = out.get("action") if isinstance(out.get("action"), dict) else None
     if shot is None or int(shot.get("total_frames") or 0) == 0:
         unknown = list(out.get("unknown") or [])
         if "no_screenshot" not in unknown:
@@ -265,7 +300,8 @@ def attach(
     vp = out.get("viewport")
     viewport_w = int(vp["w"]) if isinstance(vp, dict) and vp.get("w") else None
     data, mime, warns = _crop_or_resize(
-        shot, level, action.get("point") if isinstance(action, dict) else None,
+        shot, level,
+        (brief_action or {}).get("point"),
         viewport_w,
     )
     warnings.extend(warns)
@@ -273,11 +309,14 @@ def attach(
         out["shot"] = None
         return out, warnings, None
 
+    # ★ 只解一次 JPEG：旧写法在同一个 dict 里调了两次 _jpeg_size(data)，
+    #   每张图多一次完整解码（1920×960 也不便宜），而这是热点路径。
+    jw, jh = _jpeg_size(data)
     out["shot"] = {
         "level": level,
-        "width": _jpeg_size(data)[0],
-        "height": _jpeg_size(data)[1],
-        "anchor": action.get("point") if isinstance(action, dict) else None,
+        "width": jw,
+        "height": jh,
+        "anchor": (brief_action or {}).get("point"),
         "source": "screencast",
         "frame_ts": shot.get("ts"),
         "delta_ms": shot.get("delta_ms"),

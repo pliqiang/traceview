@@ -1,9 +1,9 @@
-import { useEffect } from "react";
-import { ExternalLink, Sparkles, X } from "lucide-react";
+import { useEffect, useState } from "react";
+import { ExternalLink, Loader2, Sparkles, X } from "lucide-react";
 
 import type { Element, View } from "@/lib/api/types";
 import { num } from "@/lib/format";
-import { useStepProposals } from "@/lib/api/hooks";
+import { useAnalyzeStep, useStepProposals } from "@/lib/api/hooks";
 
 /**
  * 右侧抽屉：元素树 / AI 输入 JSON / AI 建议（只读）。
@@ -109,42 +109,101 @@ export function Drawer({
 }
 
 /**
- * 这一步的 AI 提案（只读）。
+ * 这一步的 AI 提案（只读预览）+ 「AI 分析」触发入口。
  *
- * ★ 用 `useProposals(pageKey)` 拿整页再按 action_key 过滤 —— 提案是页面级
- *   文件，没有"按 action 查"的端点；过滤放在前端只是展示，不改变数据。
- * ★ 不渲染任何写入按钮（§12 P3-3：单 step 预览，不写入）。
+ * ★ 用 `useStepProposals(traceId, actionKey)` 拿这一步的提案（后端按
+ *   trace_id + action_key 跨页聚合，见 §9.3 实现期扩展）。
+ * ★ 这里**只**放触发分析，不放入口审批：批准/拒绝在页面级「AI 提案」面板。
+ *   两个动作分开是刻意的 —— Inspector 是"看这一屏"，审批是"改资产"。
  * ★ `verification` 分歧显性提示：审批人要看的正是"AI 以为唯一、
  *   实际命中多个"这种不一致（§5.2）。
  */
 function AiSuggestions({ traceId, actionKey }: { traceId: number; actionKey: string }) {
   const q = useStepProposals(traceId, actionKey);
+  const analyze = useAnalyzeStep();
   const items = q.data?.items ?? [];
+  const [note, setNote] = useState("");
 
   if (traceId <= 0 || !actionKey) {
     return <p className="p-3 text-xs text-faint-foreground">先选中一个 step 再看 AI 建议。</p>;
   }
+
+  async function run() {
+    setNote("");
+    try {
+      const out = await analyze.mutateAsync({ traceId, actionKey });
+      const warn = out.warnings ?? [];
+      setNote(
+        warn.length
+          ? `已生成提案 ${out.proposal.id}（${warn.length} 条提示：${warn[0]}）`
+          : `已生成提案 ${out.proposal.id}`,
+      );
+    } catch (e) {
+      setNote(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  const header = (
+    <div className="flex shrink-0 items-center gap-1 border-b hairline px-2 py-1">
+      <button
+        type="button"
+        disabled={analyze.isPending}
+        onClick={() => void run()}
+        className="flex items-center gap-0.5 rounded border border-border px-1.5 py-0.5 text-2xs text-foreground hover:bg-accent disabled:opacity-50"
+        title="对这一 step 跑一次 AI 定位分析（会先花一次模型调用）"
+      >
+        {analyze.isPending ? (
+          <Loader2 className="h-3 w-3 animate-spin" />
+        ) : (
+          <Sparkles className="h-3 w-3" />
+        )}
+        AI 分析
+      </button>
+      <span className="flex-1" />
+      {items.length ? (
+        <span className="mono text-2xs text-faint-foreground">{items.length} 条</span>
+      ) : null}
+    </div>
+  );
+
   if (q.isLoading) {
-    return <p className="p-3 text-xs text-faint-foreground">加载中…</p>;
+    return (
+      <>
+        {header}
+        <p className="p-3 text-xs text-faint-foreground">加载中…</p>
+      </>
+    );
   }
   if (q.isError) {
     return (
-      <p className="p-3 text-xs text-red-600">
-        加载失败：{q.error instanceof Error ? q.error.message : String(q.error)}
-      </p>
+      <>
+        {header}
+        <p className="p-3 text-xs text-red-600">
+          加载失败：{q.error instanceof Error ? q.error.message : String(q.error)}
+        </p>
+      </>
     );
   }
   if (items.length === 0) {
     return (
-      <p className="p-3 text-xs leading-relaxed text-faint-foreground">
-        这一步还没有 AI 提案。在页面级「AI 提案」面板里点「AI 分析」或跑整页扫描，
-        结论会出现在这里供预览；批准也要在那个面板里完成。
-      </p>
+      <>
+        {header}
+        <p className="p-3 text-xs leading-relaxed text-faint-foreground">
+          这一步还没有 AI 提案。点上方「AI 分析」跑一次；批准要去页面级
+          「AI 提案」面板（这里只预览）。
+        </p>
+        {note ? <p className="px-3 pb-2 text-2xs text-muted-foreground">{note}</p> : null}
+      </>
     );
   }
 
   return (
-    <div className="flex flex-col gap-2 overflow-auto p-2">
+    <div className="flex min-h-0 flex-1 flex-col">
+      {header}
+      {note ? (
+        <p className="shrink-0 px-2 py-1 text-2xs text-muted-foreground">{note}</p>
+      ) : null}
+      <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-auto p-2">
       {items.map((it) => {
         const p = it.proposal as {
           kind?: string;
@@ -180,6 +239,7 @@ function AiSuggestions({ traceId, actionKey }: { traceId: number; actionKey: str
           </div>
         );
       })}
+      </div>
     </div>
   );
 }
