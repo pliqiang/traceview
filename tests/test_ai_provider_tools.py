@@ -76,6 +76,23 @@ class _Resp:
         return self._data
 
 
+class _RawResp:
+    """真实 httpx.Response 的替身：``.json()`` 真的去解析**原始字节**。
+
+    ★ 为什么需要它：``_Resp`` 直接返回那个 dict，所以**永远造不出
+      "顶层是 [] / 'x' / 5 / true / null" 的合法 JSON** —— 那正是
+      「顶层非对象」这条路径此前一条测试都没有的原因（复核者指出的缺口）。
+    """
+
+    def __init__(self, raw: bytes, status: int = 200):
+        self.status_code = status
+        self.content = raw
+        self.text = raw.decode("utf-8", "replace")
+
+    def json(self):
+        return json.loads(self.content)
+
+
 class _Recorder:
     """按顺序返回预设响应，并记录**每一次**实际发出的 body。"""
 
@@ -1213,3 +1230,176 @@ def test_malformed_function_on_second_turn_keeps_first_turn_trace(rec):
     assert len(res.trace) == 1, "第 1 轮的 trace 不该因为第 2 轮畸形而丢"
     assert res.trace[0]["turn"] == 1
     assert res.trace[0]["tool_calls"][0]["id"] == "c1"
+
+
+# ---------------------------------------------------------------------------
+# 复核三轮必修：顶层 JSON **非对象**必须被显式锁住
+# ---------------------------------------------------------------------------
+#
+# ★ 缺口（复核者 blocker 级测试缺口）：``resp.json()`` 可以合法返回
+#   ``[]`` / ``"x"`` / ``5`` / ``true`` / ``null``。代码行为**当时是对的**
+#   （靠 except 元组里的 AttributeError 兜住），但**一条测试都没有**：
+#   此前所有用例的顶层都是 dict（``{'choices': "abc"}``），而 ``_Resp``
+#   直接返回那个 dict，根本造不出"顶层非对象"。
+#
+#   复核者实测：把外层 except 收窄成 ``except (TypeError,)`` 之后，
+#   149 个测试**全绿**，而真实行为已经抛 AttributeError 逃出。
+#   也就是说保护完全依赖"没人动 except 元组"这一假设。
+#
+#   修法两条都做：
+#   A. 加 ``_json_object()`` 结构守卫（不依赖异常路径）；
+#   B. 补这一组测试（唯一验收标准：收窄 except 后必须变红）。
+
+#: 合法的非对象 JSON —— ``json.loads`` 都成功，但都不是 dict。
+NON_DICT_JSON = [b"[]", b"[1]", b'"x"', b"5", b"true", b"null", b"0", b'""']
+
+
+@pytest.mark.parametrize("raw", NON_DICT_JSON, ids=lambda b: b.decode())
+def test_chatgpt_chat_with_tools_never_raises_on_non_dict_top_level(rec, raw):
+    """★ 顶层非对象 → ``("error", "schema")``，**绝不抛**（两协议各一组）。"""
+    rec([_RawResp(raw)])
+    res = p.ChatGptProvider(_cfg("chatgpt")).chat_with_tools(
+        system="s", user="u", tools=[TOOL], run_tool=_run_tool_ok,
+        max_turns=2, timeout=1.0)
+    assert res.stop_reason == "error", f"{raw!r} 没有收敛成错误"
+    assert res.error_kind == "schema", (
+        f"{raw!r} 收敛成 {res.error_kind!r}，应 schema")
+    assert not res.ok
+    assert res.raw, "结构畸形的证据要留在 raw 里"
+
+
+@pytest.mark.parametrize("raw", NON_DICT_JSON, ids=lambda b: b.decode())
+def test_claude_chat_with_tools_never_raises_on_non_dict_top_level(rec, raw):
+    """Claude 侧同样：顶层非对象 → schema，不抛。"""
+    rec([_RawResp(raw)])
+    res = p.ClaudeProvider(_cfg("claude")).chat_with_tools(
+        system="s", user="u", tools=[TOOL], run_tool=_run_tool_ok,
+        max_turns=2, timeout=1.0)
+    assert res.stop_reason == "error", f"{raw!r} 没有收敛成错误"
+    assert res.error_kind == "schema", (
+        f"{raw!r} 收敛成 {res.error_kind!r}，应 schema")
+    assert not res.ok
+
+
+@pytest.mark.parametrize("raw", NON_DICT_JSON, ids=lambda b: b.decode())
+def test_non_dict_top_level_does_not_consume_extra_turns(rec, raw):
+    """顶层非对象是**致命**的：第 1 轮就该停，不能白烧后续轮次的钱。"""
+    r = rec([_RawResp(raw)])
+    res = p.ChatGptProvider(_cfg("chatgpt")).chat_with_tools(
+        system="s", user="u", tools=[TOOL], run_tool=_run_tool_ok,
+        max_turns=4, timeout=1.0)
+    assert res.turns == 1, f"{raw!r} 用掉了 {res.turns} 轮"
+    assert len(r.bodies) == 1
+
+
+def test_json_object_helper_contract():
+    """``_json_object`` 的直接契约：只有 dict 才算对象。"""
+    assert p._json_object({"a": 1}) == {"a": 1}
+    assert p._json_object({}) == {}
+    for not_object in ([], [1], "x", 5, 1.5, True, None, b"x", (1,)):
+        assert p._json_object(not_object) is None, (
+            f"{not_object!r} 被误判成 JSON 对象")
+
+
+@pytest.mark.parametrize("raw", [b"[]", b"null", b'"x"'])
+def test_non_dict_top_level_on_second_turn_keeps_trace(rec, raw):
+    """第 2 轮才变成顶层非对象：报 schema，第 1 轮成果不丢。"""
+    rec([
+        _Resp(200, {"choices": [{"finish_reason": "tool_calls", "message": {
+            "tool_calls": [{"id": "c1", "type": "function", "function": {
+                "name": "check_selectors", "arguments": "{}"}}]}}], "usage": {}}),
+        _RawResp(raw),
+    ])
+    res = p.ChatGptProvider(_cfg("chatgpt")).chat_with_tools(
+        system="s", user="u", tools=[TOOL], run_tool=_run_tool_ok,
+        max_turns=3, timeout=1.0)
+    assert res.error_kind == "schema"
+    assert res.turns == 2
+    assert len(res.trace) == 1 and res.trace[0]["turn"] == 1
+
+
+#: chat_with_tools 的结构解包保护区必须覆盖的异常类型。
+#:
+#: ★ 这不是"风格检查"，是**契约的组成部分**：``chat_with_tools`` 的最高优先级
+#:   契约是"永不抛异常"（M5 的 run_tool_loop 没有 try/except，一抛整批 30 个
+#:   元素全丢）。而畸形 JSON 的结构错误会以 AttributeError（list/str 上 .get）、
+#:   TypeError（对 int 下标）、KeyError（dict 取不存在的 key）、IndexError
+#:   （空 list 取 [0]）四种形态出现 —— 少任何一个都是缺口。
+#:
+#:   复核者实测：把这里收窄成 ``except (TypeError,)`` 后，此前 149 个测试全绿，
+#:   而真实行为已经抛 AttributeError 逃出。有了 `_json_object` 守卫之后，
+#:   单收窄 except 会被守卫掩盖（守卫生效），所以这条元测试直接钉住
+#:   "两者至少有一个是完整的"：**要么守卫在，要么 except 宽**，不能都没有。
+REQUIRED_STRUCT_EXCEPTIONS = ("AttributeError", "TypeError", "KeyError", "IndexError")
+
+_STRUCT_GUARD = 'if _json_object(data) is None:'
+
+
+def _chat_with_tools_sources() -> dict[str, str]:
+    """取两个 chat_with_tools 的源码文本（按 class 名索引）。"""
+    import inspect
+    return {
+        "ClaudeProvider": inspect.getsource(p.ClaudeProvider.chat_with_tools),
+        "ChatGptProvider": inspect.getsource(p.ChatGptProvider.chat_with_tools),
+    }
+
+
+@pytest.mark.parametrize("cls_name", ["ClaudeProvider", "ChatGptProvider"])
+def test_struct_protection_has_both_guard_and_wide_except(cls_name):
+    """★ 结构保护必须是**双保险**：``_json_object`` 守卫 **且** 宽 ``except``。
+
+    ★ 为什么要"两者都要"，而不是"两者有其一"：
+      - 只有宽 ``except``（本轮之前的写法）：顶层非对象靠异常路径兜。
+        复核者实测把它收窄成 ``except (TypeError,)`` 后，**149 个测试全绿
+        而真实行为已抛 AttributeError 逃出** —— 保护完全依赖"没人动
+        except 元组"这个假设。这是本轮要修的缺口。
+      - 只有守卫：``data`` 是 dict 之后、更深层（function / blocks /
+        tool_calls[i]）的畸形仍要靠 except 兜；那些是**同一性质**的解包，
+        上一轮的 blocker 正是它们。
+
+      所以两条防线都必须在位，任何一条被单独移除都要有测试尖叫。
+      这条测试就是为"未来某次收窄/删除"准备的绊脚线。
+    """
+    src = _chat_with_tools_sources()[cls_name]
+    has_guard = _STRUCT_GUARD in src
+
+    import re as _re
+    # ★ 只认**结构解包保护区**那一个 except：chat_with_tools 里还有 HTTP 网络
+    #   错误的 except（httpx.HTTPError / InvalidURL / UnicodeEncodeError /
+    #   ValueError），它不是结构保护，不能拿来充数。特征：以 `as exc:` 结尾
+    #   且元组里含结构异常名。
+    struct_excepts = []
+    for m in _re.finditer(r"except \(([^)]*)\) as exc:", src):
+        names = {n.strip() for n in m.group(1).split(",")}
+        if names & set(REQUIRED_STRUCT_EXCEPTIONS):
+            struct_excepts.append(names)
+    assert struct_excepts, (
+        f"{cls_name} 里找不到结构解包保护区（含 "
+        f"{list(REQUIRED_STRUCT_EXCEPTIONS)} 的 except）")
+
+    problems = []
+    if not has_guard:
+        problems.append(
+            "缺 _json_object 守卫：顶层非对象 JSON（[] / \"x\" / 5 / null）"
+            "会依赖 except 元组的宽度，一旦被收窄就重新逃逸")
+    for covered in struct_excepts:
+        missing = set(REQUIRED_STRUCT_EXCEPTIONS) - covered
+        if missing:
+            problems.append(
+                f"结构 protect 的 except 只覆盖 {sorted(covered)}，"
+                f"缺 {sorted(missing)}：深层结构畸形（list/str 上 .get、"
+                f"int 下标、空 list 取 [0]）会穿透到 M5 → 整批 30 个元素全丢")
+    assert not problems, f"{cls_name}: " + "；".join(problems)
+
+
+@pytest.mark.parametrize("cls_name", ["ClaudeProvider", "ChatGptProvider"])
+def test_top_level_guard_precedes_first_data_get(cls_name):
+    """守卫必须出现在**第一个** ``data.get(...)`` 之前，不能是马后炮。"""
+    src = _chat_with_tools_sources()[cls_name]
+    guard_at = src.find(_STRUCT_GUARD)
+    first_get = src.find('data.get(')
+    assert guard_at >= 0, f"{cls_name} 缺 _json_object 守卫"
+    assert first_get >= 0
+    assert guard_at < first_get, (
+        f"{cls_name} 的守卫在第 {guard_at} 字符、第一个 data.get 在第 "
+        f"{first_get} 字符 —— 守卫必须在前面，否则已经抛了")

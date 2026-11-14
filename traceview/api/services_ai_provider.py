@@ -526,6 +526,12 @@ class ClaudeProvider:
                 return _tool_err("schema", "响应不是 JSON", raw=resp.text,
                                  secrets=secrets, usage=usage_total,
                                  turns=turn, trace=trace)
+            # ★ 顶层必须是 JSON 对象（见 _json_object 的说明）：不依赖 except
+            #   元组宽度，任何形式的顶层非对象都直接收敛成 schema。
+            if _json_object(data) is None:
+                return _tool_err("schema", "响应顶层不是 JSON 对象",
+                                 raw=resp.text, secrets=secrets,
+                                 usage=usage_total, turns=turn + 1, trace=trace)
 
             round_usage = _round_usage(self, data, self.model)
             usage_total = ChatUsage(
@@ -540,7 +546,7 @@ class ClaudeProvider:
                 raw_blocks = data.get("content")
                 blocks = raw_blocks if isinstance(raw_blocks, list) else []
                 stop_reason = str(data.get("stop_reason") or "")
-            except (AttributeError, TypeError) as exc:
+            except (AttributeError, TypeError, KeyError, IndexError) as exc:
                 return _tool_err("schema", f"响应结构异常：{type(exc).__name__}: {exc}",
                                  raw=str(getattr(resp, "text", "") or "")[:2000],
                                  secrets=secrets, usage=usage_total,
@@ -824,6 +830,11 @@ class ChatGptProvider:
                 return _tool_err("schema", "响应不是 JSON", raw=resp.text,
                                  secrets=secrets, usage=usage_total,
                                  turns=turn, trace=trace)
+            # ★ 顶层必须是 JSON 对象（同 Claude 侧，见 _json_object 的说明）
+            if _json_object(data) is None:
+                return _tool_err("schema", "响应顶层不是 JSON 对象",
+                                 raw=resp.text, secrets=secrets,
+                                 usage=usage_total, turns=turn + 1, trace=trace)
 
             round_usage = _round_usage(self, data, self.model)
             usage_total = ChatUsage(
@@ -991,6 +1002,24 @@ def _usage_dict(usage: ChatUsage) -> dict:
         "output_tokens": usage.output_tokens,
         "model": usage.model,
     }
+
+
+def _json_object(data: Any) -> dict | None:
+    """**顶层**响应必须是 JSON 对象；不是就返回 ``None``（调用方转 schema）。
+
+    ★ 为什么单独加这一层，而不是靠 ``except`` 元组里的 ``AttributeError``：
+      ``resp.json()`` 合法返回 ``[]`` / ``"x"`` / ``5`` / ``true`` / ``null``
+      这类**非对象** JSON 时，后面第一个 ``data.get(...)`` 会抛
+      ``AttributeError: 'list' object has no attribute 'get'``。抓到它确实
+      也能收敛，但那样保护就**依赖 except 元组的宽度** —— 任何人日后把
+      ``except (AttributeError, TypeError, KeyError, IndexError)`` 收窄成
+      ``except TypeError``（看起来"更精确"），就会带着一屏绿测试重新引入
+      「穿透 M5 → 整批 30 个元素全丢」的 blocker。
+
+      显式判类型让这条契约**不依赖异常路径**，也让错误信息直接说清原因
+      （"响应顶层不是 JSON 对象" 比 "list has no attribute get" 有用得多）。
+    """
+    return data if isinstance(data, dict) else None
 
 
 def _safe_usage(read: Callable[[], ChatUsage]) -> ChatUsage:
