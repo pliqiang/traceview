@@ -94,7 +94,9 @@ selector 分类求值、多模式陷阱探测、失败反馈组装。
   1. `tag.class`（取第一个 class）
   2. `.class`
   3. `tag.2class`（≥2 个 class 时）
-  4. `attr[<name>]`：对 title/data-auto/name/role/aria-label/type **取第一个非空**
+  4. `attr[<name>]`：对 **每个**有值的候选属性各产出一条
+   （`title` / `data-auto` / `placeholder` / `name` / `role` / `aria-label` / `type`），
+   ★ **不是只取第一个** —— 见下方 T1-6 的说明
   5. `nth`：`:nth-of-type(n)`（有同 tag 兄弟时）
 - [ ] 测试：构造已知元素，断言产出清单符合预期
 
@@ -106,7 +108,20 @@ selector 分类求值、多模式陷阱探测、失败反馈组装。
 
 - [ ] 按优先级遍历 10 个属性，返回**能唯一命中该元素**的属性名列表
 - [ ] 优先级：data-testid / data-test / data-cy / data-auto / id / title /
-  name / role / aria-label / type
+  **placeholder** / name / role / aria-label / type
+- [ ] ★ **必须遍历全部候选属性求唯一性，不能只试第一个**
+
+  > **为什么**（实测修正）：原任务书只写了「取第一个非空」，导致
+  > `<input title='' type='text' placeholder='搜索    (Ctrl+F)' id='search-input'>`
+  > 只产出 `input[type="text"]`（命中多个），而**完全错过 `placeholder`** ——
+  > 它在这个元素上**唯一**（实测命中 1 个），是最稳的锚点。
+  >
+  > 真实归档里带 `placeholder` 的元素只有 1 个，但它恰好就是 T1-9b 空格诊断
+  > 要点名的那一个。漏掉它等于让 AI 在最需要提示的地方没有提示。
+  >
+  > **性能约束**：遍历全部属性会让模式数上升（每元素最多 7 条 attr）。
+  > 若 60 元素超 100ms，用唯一性剪枝，但**每个元素至少保留 1 条**
+  > （哪怕不唯一），否则 `traps[use]` 会变成空列表，等于没给任何线索。
 - [ ] 用 `tree.cssselect(f'{tag}[{a}="{v}"]')` 判唯一
 - [ ] 转义属性值里的 `"`（否则构造出的 selector 语法错）
 - [ ] 测试：11 个 `div.file-name` 元素，每个都应返回 `["title"]`
@@ -128,13 +143,19 @@ selector 分类求值、多模式陷阱探测、失败反馈组装。
 
 **验收**：三条实测数据达标
 
+- [ ] ★ 额外验收：`use` 只在**该元素确实没有任何唯一属性**时才为空。
+      抽样检查真实归档里带 `placeholder` 的 `<input>`：
+      `traps[use]` 必须包含 `placeholder`
+
+**验收**：四条实测数据达标
+
 ---
 
 ### T1-8 实现 `describe()`
 
 - [ ] 输入节点列表，返回 `[{"text": str, "attrs": dict}]`
 - [ ] `text` 取 `text_content()` 压缩空白后截断 40 字符
-- [ ] `attrs` 只保留 title/data-auto/name/role/aria-label/id/type
+- [ ] `attrs` 只保留 title/data-auto/**placeholder**/name/role/aria-label/id/type
 - [ ] 测试：真实节点产出符合预期
 
 **验收**：测试全绿
