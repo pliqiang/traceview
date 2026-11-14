@@ -18,6 +18,104 @@
 
 ---
 
+## M5 已交付的 HTTP 契约（照这个写类型，不要自己发明）
+
+M5 已完成并提交（`9b454aa`）。四个端点：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `POST` | `/api/ai/suggest/region` | 层级① 生成 |
+| `GET` | `/api/ai/suggestions` | 读 `{page_key, archive_key?}` |
+| `DELETE` | `/api/ai/suggestions` | 丢弃 `{page_key, archive_key, region_id?, key?}` |
+| `GET` | `/api/ai/config` | 配置状态（供前端判开关） |
+
+### 请求体（POST）
+
+```python
+class ElementIn:
+    key: str                    # 前端生成，建议 "${regionId}:${index}"
+    identity_sel: str           # 前端 stableSelector() 的结果
+    tag: str
+    text: str
+    frontend_candidates: list   # 前端已算好的候选
+
+class SuggestRegionBody:
+    page_key: str
+    archive_key: str
+    region_id: str
+    no_image: bool = False
+    model: str = ""
+    elements: list[ElementIn]   # 1..300
+```
+
+### 响应体（关键字段）
+
+```python
+{
+  "written": int,               # 成功生成并落盘的条数
+  "requested": int,             # 请求了几个（必须与 written 对照看）
+  "batches": int,
+  "turns": int,                 # 实际用了几轮（1-4）
+  "stop_reason": str,           # all_hit / max_turns / error
+  "usage": {"input_tokens", "output_tokens", "model"},
+  "items": [                    # 成功落盘的（status 是 hit）
+    {"key", "identity_sel", "selector", "kind", "confidence",
+     "confidence_basis", "ai_why", "score_why", "verified": {...}}
+  ],
+  "rejected": [{"key", "reason", "selector", "hits"}],
+  "missing": [str],             # 模型漏条
+  "gave_up": [str],             # 模型主动放弃
+  "unverified": [str],          # 轮数用尽的 key 列表
+  "unverified_items": [         # ★ 落盘的明细（含 multi 的 hts）
+    {"key", "identity_sel", "selector", "kind", "confidence",
+     "confidence_basis", "verified": {"status", "hits", ...}}
+  ],
+  "warnings": [str],
+  "trace": [...],               # 每轮 {turn, proposed, passed}
+  "partition_key": str,
+}
+```
+
+### ★ 三个前端必须知道的语义
+
+**1. `multi` 在 `unverified_items` 里，不在 `items` 里**
+
+`multi` = 命中多个元素。它**已落盘**（`unverified_items` 里保留真实的
+`status="multi"` 与 `hits`），但桶归属算 `unverified`。
+
+前端展示要按 `verified.status` 分支：
+- `hit` → 绿色，普通候选
+- `multi` → **黄色 + 「命中 N 个」**（`verified.hits` 有真实值）
+- `unverified` → 灰色 + 「未校验」（模型没给出候选）
+
+**2. 等式必须成立**
+
+```
+written + len(rejected) + len(gave_up) + len(unverified) == requested
+```
+
+前端可以用这个等式自检，不平说明后端有 bug。
+
+**3. `stop_reason == "max_turns"` 不是错误**
+
+它表示「4 轮用完了，但部分条目已落盘」。**不要**当失败提示用户，
+应该显示「N 个已生成，M 个未通过」。
+
+只有 `stop_reason == "error"` 才是真失败。
+
+### 错误形状
+
+```python
+{"error": "机器码", "detail": "给人看的原因"}
+```
+
+机器码（前端按它分支）：
+- `ai_disabled` → 503，AI 未配置
+- `no_source_trace` / `region_not_found` / `region_ambiguous` / `no_elements` → 409
+- `bad_request` → 400（`page_key` 非法等）
+
+---
+
 ## 任务清单
 
 ### T6-1 加 TypeScript 类型
