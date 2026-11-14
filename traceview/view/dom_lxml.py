@@ -604,10 +604,100 @@ def compute_traps(
                 "kind": kind,
                 "naive": pattern,
                 "hits": hits,
-                "use": distinguishing_attrs(tree, el),
+                "use": usable_anchors(tree, el),
             }
             break
     return out
+
+
+def usable_anchors(tree: DomTree, el: Any) -> list[str]:
+    """``use`` 的内容：**所有**能唯一命中该元素的锚点（属性名与模式串混排）。
+
+    ★ 为什么不能只返回 :func:`distinguishing_attrs`：
+
+      ``distinguishing_attrs`` 只看 :data:`ATTR_PRIORITY` 里的 11 个属性。
+      但 ``patterns_of`` 算出的 ``tag.2class`` / ``class`` 模式**经常是唯一的**，
+      而 ``class`` 是复合值、天然不在 ``ATTR_PRIORITY`` 里。
+
+      实测（归档 ``4c9bc87e153fee76``，2529 个元素）：``use`` 为空且有陷阱的
+      元素有 **979 个**，其中 **82 个**的 class 组合唯一命中且就是目标自己：
+
+          <div class='body-right'>  撞车 div:nth-of-type(2) 命中 74
+                                    现成唯一锚点 div.body-right
+          <span class='go-back'>    撞车 span:nth-of-type(1) 命中 87
+                                    现成唯一锚点 span.go-back
+          <div class='file-colum-title file-name'>
+                                    撞车 div.file-colum-title 命中 3
+                                    现成唯一锚点 div.file-colum-title.file-name
+
+      只返回 ``distinguishing_attrs`` 等于告诉模型「你撞了 74 个」却不告诉它
+      「你手上的 ``body-right`` 是唯一的」。这正是任务书为 ``placeholder``
+      修掉的那类缺陷在 ``class`` 上的复现。
+
+    ★ 返回格式：纯属性名（``"title"``）与可直接照抄的模式串
+      （``'div[class="a b"]'``）混排。调用方（M5 的提示词）两者都能直接展示。
+
+    ★ 顺序：先 ``distinguishing_attrs``（高优先级属性），再唯一 class 模式
+      （双 token 组合 → 单 token → 完整 class 值），去重保序。
+    """
+    out: list[str] = list(distinguishing_attrs(tree, el))
+    seen = set(out)
+
+    tag = str(getattr(el, "tag", "") or "")
+    if not tag:
+        return out
+
+    counts = tree.counts()
+    tag_class = counts.get("tag_class") or {}
+    class_only = counts.get("class") or {}
+
+    toks = list(dict.fromkeys(str(el.get("class") or "").split()))
+
+    # 1) 双 token 组合（`tag.a.b`）：基础类 + 修饰类，通常最稳
+    for i, a in enumerate(toks):
+        for b in toks[i + 1 :]:
+            for pair in ((a, b), (b, a)):
+                if tag_class.get((tag, pair[0]), 0) == 1 and _pair_unique(
+                    tree, tag, pair
+                ):
+                    sel = f"{tag}.{pair[0]}.{pair[1]}"
+                    if sel not in seen:
+                        seen.add(sel)
+                        out.append(sel)
+
+    # 2) 单 token（`tag.tok`，其次是裸 `.tok`）
+    for tok in toks:
+        if tag_class.get((tag, tok), 0) == 1:
+            sel = f"{tag}.{tok}"
+            if sel not in seen:
+                seen.add(sel)
+                out.append(sel)
+        elif class_only.get(tok, 0) == 1:
+            sel = f".{tok}"
+            if sel not in seen:
+                seen.add(sel)
+                out.append(sel)
+
+    # 3) 完整 class 值（`tag[class="a b"]`）：最精确，能命中就一定能用
+    full = el.get("class")
+    if full:
+        key = (tag, "class", str(full))
+        if (counts.get("tag_attr") or {}).get(key, 0) == 1:
+            sel = _attr_selector(tag, "class", str(full))
+            if sel not in seen:
+                seen.add(sel)
+                out.append(sel)
+
+    return out
+
+
+def _pair_unique(tree: DomTree, tag: str, pair: tuple[str, str]) -> bool:
+    """``tag.a.b`` 是否唯一命中（回落到真实求值，组合计数索引里没有）。"""
+    try:
+        hits = tree.css(f"{tag}.{pair[0]}.{pair[1]}")
+    except Exception:  # noqa: BLE001 —— 见 _safe_css：单条失败只影响这条
+        return False
+    return hits is not None and len(hits) == 1
 
 
 def _safe_css(tree: DomTree, selector: str) -> list[Any] | None:

@@ -653,28 +653,198 @@ def test_traps_use_empty_only_when_no_unique_attr(real_tree: DomTree) -> None:
         assert bool(trap["use"]) == bool(unique), (key, trap["naive"], trap["use"], unique)
 
 
-def test_header_div_honestly_has_empty_use(real_tree: DomTree) -> None:
-    """契约：确实没有唯一属性的元素，``use=[]`` 是**诚实结果**，要钉住。
+def test_header_div_use_falls_back_to_unique_class(real_tree: DomTree) -> None:
+    """契约：``ATTR_PRIORITY`` 里没有唯一属性时，``use`` 必须回落到唯一 class。
 
     第一个 ``div.file-name`` 是表头（text=「文件名」），属性只有
     ``{data-v-932e8ecc: '', data-auto: 'click', class: 'file-colum-title file-name'}``
-    —— ``data-auto="click"`` 在页面上命中 23 个。它**判出**陷阱
-    （``div.file-colum-title`` 命中 3 个）但 ``use`` 必然为空。
+    —— ``data-auto="click"`` 在页面上命中 23 个，所以
+    :func:`distinguishing_attrs` 返回 ``[]``。
 
-    ★ 这条测试的作用是防止将来有人「顺手」把 ``use`` 改成非空 —— 那会等于
-      编造一条不唯一的属性给模型照抄。
+    ★ 但它并非「没有可用锚点」：``div.file-colum-title.file-name`` 唯一命中
+      且就是它自己（实测 ``len(css(...)) == 1``）。
+
+    ★ 这是**曾经的缺陷**：``use`` 只取 ``distinguishing_attrs``，于是这样的
+      元素被告知「你撞了 3 个」却不被告知「你的两个 class 组合是唯一的」。
+      全页实测 979 个 ``use`` 为空的元素里有 82 个属于这种情况。
+
+    ★ 本条测试同时钉住两件事：
+      1. ``ATTR_PRIORITY`` 里确实没有唯一属性（否则回落逻辑就没被验证到）
+      2. ``use`` 里确实出现了那条唯一 class 模式，且它真能唯一命中
     """
     divs = real_tree.css("div.file-name") or []
     header = divs[0]
     assert header.text_content().strip() == "文件名"
+
+    # 前提：属性优先级里没有唯一项（否则测不到回落分支）
     assert distinguishing_attrs(real_tree, header) == []
+    assert len(real_tree.css('div[data-auto="click"]') or []) > 1
+
     traps = compute_traps(real_tree, {"e0": header})
     assert "e0" in traps  # 撞车了，要报
     assert traps["e0"]["naive"] == "div.file-colum-title"
     assert traps["e0"]["hits"] == 3
-    assert traps["e0"]["use"] == []  # 但确实没有可用属性 → 空是诚实的
-    # 反证：它唯一有的候选属性在页面上确实不唯一
-    assert len(real_tree.css('div[data-auto="click"]') or []) > 1
+
+    # 契约：use 非空，且里面那条 class 模式真的唯一命中目标自己
+    use = traps["e0"]["use"]
+    assert use, "唯一 class 存在时 use 不能为空"
+    class_anchors = [u for u in use if "class=" in u or u.startswith(".")]
+    assert class_anchors, f"use 里应含 class 锚点，实际 {use!r}"
+    for anchor in class_anchors:
+        hits = real_tree.css(anchor) or []
+        assert len(hits) == 1, f"{anchor} 应唯一命中，实际 {len(hits)} 个"
+        assert hits[0] is header, f"{anchor} 命中的不是目标元素"
+
+
+def test_did_you_mean_withheld_by_own_uniqueness_gate(real_tree: DomTree) -> None:
+    """契约：``_did_you_mean`` 的**自己那层**唯一性闸门有效。
+
+    ★ 复核发现的问题：原来只有一条 ``test_did_you_mean_withheld_when_not_unique``，
+      但它能通过是因为上游 ``if not attr or attr not in values: return ""``
+      先短路了 —— 把 ``_did_you_mean`` 里的
+      ``len(hits) == 1 and hits[0] is target`` 删掉、改成 ``>=1``、
+      或去掉身份比较，89 个测试**全绿**。
+
+    ★ 本条绕过上游短路，直接喂一个「``target_values`` 里有点击值、但那个值
+      在页面上不唯一」的诊断，断言返回空串。这样闸门被删就一定会红。
+    """
+    from traceview.view.dom_lxml import _did_you_mean
+
+    # aria-label="图标: caret-down" 在这一页有 2 个 → 不唯一
+    _, hits = real_tree.select('[aria-label="图标: caret-down"]')
+    assert hits is not None and len(hits) == 2, "前提：该值在页面上不唯一"
+    target = hits[0]
+
+    diag = {
+        "kind": "suspected_translation",
+        "attribute": "aria-label",
+        # ★ 关键：故意把不唯一的值塞进 target_values（模拟上游被放宽）
+        "target_values": {"aria-label": "图标: caret-down"},
+    }
+    assert _did_you_mean(real_tree, target, diag) == ""
+
+
+def test_did_you_mean_returned_when_truly_unique(real_tree: DomTree) -> None:
+    """契约：唯一命中时**必须**给出候选（否则闸门太严，模型没东西可抄）。"""
+    from traceview.view.dom_lxml import _did_you_mean
+
+    _, hits = real_tree.select('div[title="信创V8"]')
+    assert hits is not None and len(hits) == 1
+    target = hits[0]
+
+    diag = {
+        "kind": "suspected_translation",
+        "attribute": "title",
+        "target_values": {"title": "信创V8"},
+    }
+    got = _did_you_mean(real_tree, target, diag)
+    assert got, "唯一命中时必须给出 did_you_mean"
+    assert "信创V8" in got
+    hits2 = real_tree.css(got) or []
+    assert len(hits2) == 1 and hits2[0] is target
+
+
+def test_did_you_mean_rejects_value_pointing_at_other_element(real_tree: DomTree) -> None:
+    """契约：``target_values`` 里的值即使唯一，若命中的**不是目标元素**也不给。
+
+    这一条钉住身份比较（``hits[0] is target``），去掉它就红。
+    """
+    from traceview.view.dom_lxml import _did_you_mean
+
+    _, a = real_tree.select('div[title="信创V8"]')
+    _, b = real_tree.select('div[title="服务平台"]')
+    assert a and b
+    target = a[0]
+    other_value = b[0].get("title")
+
+    diag = {
+        "kind": "suspected_translation",
+        "attribute": "title",
+        # 值唯一（属于另一个元素），但不是目标自己的值
+        "target_values": {"title": other_value},
+    }
+    assert _did_you_mean(real_tree, target, diag) == ""
+
+
+def test_unique_hit_reflects_real_counts(real_tree: DomTree) -> None:
+    """契约：``_unique_hit`` 必须真按计数判唯一，不能恒真也不能恒假。
+
+    ★ 复核发现：把 ``_unique_hit`` 改成恒 ``True``（等于所有引用属性都不校验
+      唯一性）或恒 ``False``（等于 referenced 分支死掉），89 个测试全绿 ——
+      说明这条逻辑是未被触达的死代码。
+    """
+    from traceview.view.dom_lxml import _unique_hit
+
+    assert _unique_hit(real_tree, "div", "title", "信创V8") is True
+    assert _unique_hit(real_tree, "div", "title", "服务平台") is True
+    # 这一页有 11 个 div.file-name，class 属性不算（走 tag_attr 键仍为 11）
+    assert _unique_hit(real_tree, "div", "class", "file-name") is False
+    assert _unique_hit(real_tree, "div", "data-auto", "click") is False
+
+
+def test_target_values_includes_unique_non_priority_attribute(real_tree: DomTree) -> None:
+    """契约：``ATTR_PRIORITY`` 之外的属性，只要唯一也要进 ``target_values``。
+
+    ★ 复核发现：把 ``_target_values`` 的 referenced 分支整个跳过，95 个测试
+      全绿 —— 说明这段（为 ``alt`` / ``href`` / ``src`` 兜底）从未被触达。
+
+    ★ 为什么不能用 ``placeholder`` 测：它**在** ``ATTR_PRIORITY`` 里，
+      走的是第一个循环，测不到 referenced 分支。必须用优先级之外的属性。
+
+    实测真实归档里有唯一值的优先级外属性：``alt`` / ``href`` / ``src`` /
+    ``width`` / ``height`` / ``autocomplete``。
+    """
+    from traceview.view.dom_lxml import ATTR_PRIORITY, _target_values
+
+    assert "alt" not in ATTR_PRIORITY and "href" not in ATTR_PRIORITY
+
+    # 唯一的一定进：alt="arrow-down" 全页唯一
+    _, hits = real_tree.select('[alt="arrow-down"]')
+    assert hits is not None and len(hits) == 1, "前提：alt 值全页唯一"
+    target = hits[0]
+    tv = _target_values(real_tree, target, ["alt"])
+    assert tv.get("alt") == "arrow-down", (
+        f"唯一的 alt 应进 target_values，实际 {tv!r}"
+    )
+
+    # 不唯一的不进：aria-label 有 2 个
+    _, two = real_tree.select('[aria-label="图标: caret-down"]')
+    assert two is not None and len(two) == 2, "前提：该 aria-label 有 2 个"
+    tv2 = _target_values(real_tree, two[0], ["aria-label"])
+    assert "aria-label" not in tv2, "不唯一的值不能进 target_values"
+
+    # 不存在的属性不进
+    tv3 = _target_values(real_tree, target, ["nosuchattr"])
+    assert "nosuchattr" not in tv3
+
+
+def test_use_is_empty_only_when_truly_no_unique_anchor(real_tree: DomTree) -> None:
+    """契约：``use`` 为空必须等价于「确实没有任何唯一锚点」。
+
+    反过来扫描全页：凡是 ``use == []`` 的元素，它的**完整 class 值**选择器
+    也不能唯一命中 —— 否则就是丢掉了现成的锚点。
+    """
+    _, all_els = real_tree.select("*")
+    assert all_els is not None
+
+    checked = 0
+    for el in all_els:
+        traps = compute_traps(real_tree, {"e": el})
+        if not traps or traps["e"]["use"]:
+            continue
+        cls = el.get("class")
+        if not cls:
+            continue
+        checked += 1
+        # 若完整 class 值唯一命中自己，use 不该为空
+        hits = real_tree.css(f'{el.tag}[class="{cls}"]') or []
+        if len(hits) == 1 and hits[0] is el:
+            raise AssertionError(
+                f"<{el.tag} class={cls!r}> 的 use 为空但 class 选择器唯一，"
+                f"锚点被丢弃了"
+            )
+        if checked >= 300:
+            break
     """契约（T1-7 验收，真实数据）：11 个 ``div[title]`` 里 ≥10 个判出陷阱。
 
     ``div.file-name`` 命中 11 个就是最典型的撞车；撞了必须被事前告知模型。
