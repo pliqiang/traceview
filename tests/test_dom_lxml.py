@@ -638,19 +638,50 @@ def test_input_placeholder_is_a_trap_anchor(real_tree: DomTree) -> None:
     assert "id" in traps["s1"]["use"]
 
 
-def test_traps_use_empty_only_when_no_unique_attr(real_tree: DomTree) -> None:
-    """契约（T1-7 额外验收）：``use`` 只在元素**确实没有任何唯一属性**时为空。
+def test_traps_use_empty_only_when_no_anchor_exists(real_tree: DomTree) -> None:
+    """契约：``use`` 为空 ⟺ 该元素**既没有唯一属性，也没有唯一完整 class 值**。
 
-    全页逐元素核对这条等价关系：``use`` 为空 ⟺ ``distinguishing_attrs`` 为空。
-    任何一侧不等都说明 `use` 的计算和唯一性判定脱节了。
+    ★ 这条契约改过一次，改的原因值得记住：它原本写的是「``use`` 为空 ⟺
+      ``distinguishing_attrs`` 为空」。而 :func:`usable_anchors` 加入 class 兜底
+      **正是为了**让这两者在 82 个元素上不再相等（``attrs`` 为空但 ``use``
+      非空）。旧契约等于断言「新功能没生效」。
+
+      更糟的是旧版用 ``[:400]`` 取样，而那 82 个失配元素全在文档序 1688 之后
+      —— 测试靠取样巧合活着，断言的是一个已被推翻的等价关系。任何维护者把
+      取样放宽（最自然的改动）都会在**正确行为**上看到红。
+
+    ★ 所以这里**扫全页**：2529 个元素，82 个 class 兜底元素全部在覆盖范围内。
     """
-    skip = {"html", "head", "meta", "script", "style", "link", "title", "body"}
-    sample = [el for el in real_tree.root.iter() if el.tag not in skip][:400]
-    traps = compute_traps(real_tree, {f"e{i}": el for i, el in enumerate(sample)})
+    from traceview.view.dom_lxml import usable_anchors
+
+    all_els = [el for el in real_tree.root.iter() if isinstance(el.tag, str)]
+    traps = compute_traps(real_tree, {f"e{i}": el for i, el in enumerate(all_els)})
     assert traps
+
+    # 新契约：use 为空 ⟺ 无任何唯一锚点（属性名或完整 class 值）
     for key, trap in traps.items():
-        unique = distinguishing_attrs(real_tree, sample[int(key[1:])])
-        assert bool(trap["use"]) == bool(unique), (key, trap["naive"], trap["use"], unique)
+        el = all_els[int(key[1:])]
+        anchors = usable_anchors(real_tree, el)
+        assert bool(trap["use"]) == bool(anchors), (
+            key, trap["naive"], trap["use"], anchors
+        )
+
+    # 且旧契约确实**已被推翻**：存在 attrs 空但 use 非空的元素。
+    # 没有这一句，上面那条等价关系也可能被「两者恰好一直相等」蒙对。
+    rescued = [
+        key
+        for key in traps
+        if traps[key]["use"]
+        and not distinguishing_attrs(real_tree, all_els[int(key[1:])])
+    ]
+    assert rescued, "class 兜底一个都没生效，说明回落分支坏了"
+    assert len(rescued) == 82, f"实测应为 82 个，实际 {len(rescued)}"
+    # 抽查一个：body-right 是这 82 个里最典型的
+    body = next(
+        (k for k in rescued if all_els[int(k[1:])].get("class") == "body-right"), None
+    )
+    assert body is not None, "本页应有 <div class='body-right'>"
+    assert traps[body]["use"] == ['div[class="body-right"]']
 
 
 def test_header_div_use_falls_back_to_unique_class(real_tree: DomTree) -> None:
@@ -666,7 +697,9 @@ def test_header_div_use_falls_back_to_unique_class(real_tree: DomTree) -> None:
 
     ★ 这是**曾经的缺陷**：``use`` 只取 ``distinguishing_attrs``，于是这样的
       元素被告知「你撞了 3 个」却不被告知「你的完整 class 值是唯一的」。
-      全页实测 897 个 ``use`` 为空的元素里有 82 个属于这种情况。
+      全页实测有 82 个元素属于这种情况（``attrs`` 为空、``use`` 靠 class 兜底
+      非空）；另有 897 个元素 ``use`` 为空，那是**确实**没有任何唯一锚点
+      （589 个无 class + 308 个 class 不唯一），空是诚实的。
 
     ★ 本条测试同时钉住两件事：
       1. ``ATTR_PRIORITY`` 里确实没有唯一属性（否则回落逻辑就没被验证到）
@@ -745,44 +778,74 @@ def test_usable_anchors_has_no_redundant_class_forms(real_tree: DomTree) -> None
 
     # 且实现里确实不再产出 `tag.a` / `tag.a.b` 形态的锚点：
     # 每条锚点要么是纯属性名（在 ATTR_PRIORITY 里），要么是 `tag[...]` 模式。
+    #
+    # ★ 扫**全页所有产出锚点的元素**（实测 742 个），不是只抽几个 div。
+    #   只抽 `div.file-name[:3]` 时，一个「只对 span 生效」的变异（把 pair
+    #   分支加回来）就能悄悄通过 —— 实测那种变异在旧取样下 NOT CAUGHT。
     from traceview.view.dom_lxml import ATTR_PRIORITY
 
-    for el in (real_tree.css("div.file-name") or [])[:3]:
-        for anchor in usable_anchors(real_tree, el):
+    scanned = 0
+    for el in real_tree.root.iter():
+        if not isinstance(el.tag, str):
+            continue
+        anchors = usable_anchors(real_tree, el)
+        if not anchors:
+            continue
+        scanned += 1
+        for anchor in anchors:
             is_attr = anchor in ATTR_PRIORITY
             is_pattern = "[" in anchor and anchor.endswith("]")
-            assert is_attr or is_pattern, f"不该出现这种锚点形态：{anchor!r}"
+            assert is_attr or is_pattern, (
+                f"不该出现这种锚点形态：{anchor!r}（元素 <{el.tag} "
+                f"class={el.get('class')!r}>）"
+            )
+    assert scanned > 500, f"全页应扫到 700+ 个带锚点元素，实际 {scanned}"
 
 
 def test_usable_anchors_every_anchor_really_unique(real_tree: DomTree) -> None:
-    """契约：``use`` 里的每一条锚点都**真的唯一命中该元素**。
+    """契约：``use`` 里的每一条锚点都**真的唯一命中该元素**（扫全页，不取样）。
 
     锚点有两类，分别校验：
     - 纯属性名（``"title"``）：用计数索引查 ``(tag, attr, value)`` 命中数 == 1
     - 模式串（``'div[class="a b"]'``）：真的跑一遍 ``css`` 并比身份
 
     ★ 这是「零泄漏」的反向：正方向（``use`` 为空则确实没有唯一锚点）由
-      ``test_use_is_empty_only_when_truly_no_unique_anchor`` 覆盖；这里锁
+      ``test_traps_use_empty_only_when_no_anchor_exists`` 覆盖；这里锁
       **不编造** —— 给出一个不唯一的锚点比不给更糟，模型会照着它再错一轮。
+
+    ★ 为什么必须扫全页：旧版用 ``[:400]`` 取样，只覆盖到 6% 的带锚点元素。
+      实测本页有 **340 个** class 值不唯一的元素，其中 **339 个**落在
+      ``[:400]`` 之外 —— 「对不唯一 class 破例输出假锚点」这种变异完全测不到。
+      而编造假锚点正是任务书点名的「比不给更糟」的方向。
     """
     from traceview.view.dom_lxml import usable_anchors
 
     counts = real_tree.counts()
-    skip = {"html", "head", "meta", "script", "style", "link", "title", "body"}
-    sample = [el for el in real_tree.root.iter() if el.tag not in skip][:400]
     checked = 0
-    for el in sample:
-        for anchor in usable_anchors(real_tree, el):
+    scanned = 0
+    for el in real_tree.root.iter():
+        if not isinstance(el.tag, str):
+            continue
+        anchors = usable_anchors(real_tree, el)
+        if not anchors:
+            continue
+        scanned += 1
+        for anchor in anchors:
             checked += 1
             if "class=" in anchor:
                 hits = real_tree.css(anchor) or []
-                assert len(hits) == 1 and hits[0] is el, anchor
+                assert len(hits) == 1, (
+                    f"{anchor} 命中 {len(hits)} 个（应为 1）"
+                    f"——元素 <{el.tag} class={el.get('class')!r}>"
+                )
+                assert hits[0] is el, f"{anchor} 命中的不是目标元素"
             else:
                 value = el.get(anchor)
                 assert value is not None, (anchor, el.tag)
                 n = counts["tag_attr"].get((el.tag, anchor, str(value)), 0)
                 assert n == 1, (anchor, value, n)
     assert checked > 0
+    assert scanned > 500, f"全页应扫到 700+ 个带锚点元素，实际 {scanned}"
 
 
 def test_did_you_mean_withheld_by_own_uniqueness_gate(real_tree: DomTree) -> None:
