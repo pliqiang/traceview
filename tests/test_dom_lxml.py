@@ -1078,7 +1078,7 @@ def test_target_values_includes_unique_non_priority_attribute(real_tree: DomTree
 def test_use_is_empty_only_when_truly_no_unique_anchor(real_tree: DomTree) -> None:
     """契约（零泄漏）：``use`` 为空时，该元素的完整 class 值**也**必须不唯一。
 
-    这是 :func:`_independent_has_anchor` 的**反方向**表述，专门盯「丢锚点」：
+    这是 :func:`_independent_anchors` 的**反方向**表述，专门盯「丢锚点」：
     凡是 ``use == []`` 且带 class 的元素，``tag[class="..."]`` 都不能唯一命中它
     自己 —— 否则就是明明有现成锚点却没给出来。
 
