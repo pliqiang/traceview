@@ -156,6 +156,64 @@ selector 分类求值、多模式陷阱探测、失败反馈组装。
 
 ---
 
+### T1-9b 实现 `diagnose_miss()` —— 区分「写错」和「编造」
+
+> **为什么加这一条**（来自参考实现 `zxpFreesky/ai_locator_agent` 的
+> `utils.extract_all_texts` + `is_translated`，以及真实归档实测）：
+>
+> 只说「这个 selector 不存在」，模型**不知道该改什么**，第二轮往往还在同一个错上
+> 打转。必须从 selector 里抽出它引用的值，反查这些值在不在目标元素上，
+> 才能给出可执行的修正方向。
+
+- [ ] 新增 `diagnose_miss(tree, target, selector) -> dict`，从 selector 里抽取
+  **所有**被引用的字面量（CSS 属性值、class 名、XPath 的字符串字面量、id）
+- [ ] 对每个抽出的值，判断它落在哪一类（按优先级返回**第一个**命中的）：
+
+| 情形 | 判定 | 反馈内容 |
+|---|---|---|
+| 值在**目标元素**的某个属性里，但 selector 写错了别处（如 class 拼错） | `value_matches_but_selector_wrong` | 列出「这个值在目标上是 `attr=<v>`」 |
+| 值在**别的元素**上（同页其他节点） | `value_on_other_element` | 「`v` 出现在页面上，但不在这条元素上」 |
+| 值含非 ASCII 而目标元素的值是中文（或反之），且两者疑似互译 | `suspected_translation` | 「你可能翻译了。目标上的原文是 `X`，请**逐字符照抄**」 |
+| 把空白压缩后能匹配（去掉多余空格/把 `\n` 换成空格后相等） | `suspected_whitespace` | 「目标上的原文是 `X`（注意中间的空格），请逐字符照抄」 |
+| 值在整个 DOM 里都不存在 | `fabricated` | 「`v` 在整页都不存在，你可能在编造」 |
+
+- [ ] 上述五类都追加到 `miss` 的返回里：`{"status":"miss","hint":...,"diagnosis":{...}}`
+- [ ] `diagnosis` 里必须带 `target_values`：目标元素上**真实存在**的可区分属性值
+  （复用 T1-6 的 `distinguishing_attrs`），让模型有东西可抄
+- [ ] 单条 pattern 求值异常时降级为只有 `hint`，不抛异常
+- [ ] **测试（每条都要有真实数据支撑）**：
+  - [ ] `fabricated`：`div[title="不存在的值"]` → 判 `fabricated`
+  - [ ] `suspected_translation`：目标 `title="信创V8"`，selector 用
+        `div[title="Xinchuang V8"]` → 判 `suspected_translation`，
+        且反馈里含 `信创V8`
+  - [ ] `suspected_whitespace`：目标 `placeholder="搜索    (Ctrl+F)"`
+        （中间 4 个空格），selector 用压缩成一格的版本 → 判 `suspected_whitespace`
+  - [ ] `value_on_other_element`：用一个只属于别的元素的值
+  - [ ] `value_matches_but_selector_wrong`：值对但 class 拼错
+  - [ ] `target_values` 非空
+
+**验收**：五类判定各有测试，且**用真实归档的 26 个中文属性值 + 多空格 placeholder 验证**
+
+**为什么必须是这五类（实测依据）**：真实归档 `4c9bc87e153fee76` 的非 SVG 元素上有
+**26 个中文属性值**，其中 7 个 `div` 同属 `file-name` 族，
+**唯一的区分依据就是中文 title**（`信创V8` / `开放平台` / `License平台` /
+`服务平台` / `其他版本`）。模型一旦翻译，这 7 个全部无法区分。
+另有一个 `placeholder="搜索    (Ctrl+F)"` 含连续 4 空格，压缩后即不匹配。
+
+---
+
+### T1-9c 给 `feedback_for()` 补 `did_you_mean`
+
+- [ ] 当 `miss` 且 `diagnose_miss` 判出 `suspected_translation` 或
+      `suspected_whitespace` 时，在反馈里给一条**可直接照抄**的候选：
+      `{"did_you_mean": "div[title=\"信创V8\"]"}`
+      构造方式：用目标元素上真实的属性值套上 AI 原本用的属性名
+- [ ] 只在能**唯一命中**目标时才给（复用 T1-6 的唯一性校验），否则不给
+      —— 给一条错的 `did_you_mean` 比不给更糟
+- [ ] 测试：翻译场景给出正确候选；构造不出唯一候选时**不给**
+
+---
+
 ### T1-10 质量门禁
 
 - [ ] `mypy traceview/view/dom_lxml.py --ignore-missing-imports` → 0 error

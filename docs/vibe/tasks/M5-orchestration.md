@@ -76,6 +76,58 @@ def validate_batch(content: dict) -> tuple[list[SuggestItem], list[dict]]:
 
 ---
 
+#### T5-3b 加「禁止翻译 / 逐字符照抄」硬约束
+
+> **为什么必须加**（真实归档实测，不是臆测）：
+>
+> `4c9bc87e153fee76` 的非 SVG 元素上有 **26 个中文属性值**，其中：
+>
+> ```
+> <div title='信创V8'>      <div title='开放平台'>    <div title='License平台'>
+> <div title='服务平台'>    <div title='其他版本'>    <span title='最近访问'>
+> <span title='企业空间'>   <span title='群组空间'>
+> ```
+>
+> 前 7 个 `div` 同属 `file-name` 族，**唯一的区分依据就是中文 title**。
+> 模型一旦把它翻译成 `"Xinchuang V8"`，这 7 个元素全部无法区分，
+> 而这正是本功能最需要 AI 解决的场景。
+>
+> 另有一个 `<input placeholder='搜索    (Ctrl+F)'>`，中间是**连续 4 个空格**。
+> 模型很可能压缩成 1 个，同样导致不匹配。
+
+- [ ] 在 `SYSTEM_COVERAGE` 里加入下面这段（措辞可直接用）：
+
+```
+★ 属性值与文本必须**逐字符原样照抄** DOM 里出现的字符。
+
+- 中文就写中文。**绝对不要翻译**成英文或其他语言。
+  例如 title 是 "信创V8" 就写 title="信创V8"，不要写 "Xinchuang V8"。
+- 空格、括号、标点都要原样保留。例如 placeholder 是 "搜索    (Ctrl+F)"
+  （中间 4 个空格）就照抄 4 个空格，不要压缩成 1 个。
+- 不要"美化"大小写，不要补全缩写，不要去掉空格。
+
+你抄错一个字符，这条定位就会命中 0 个元素。而页面上很多元素
+**唯一的区别就在这些字符上**。
+```
+
+- [ ] 同时加一条「不要编造」（与 `give_up_keys` 配套）：
+
+```
+若你找不到能唯一命中的属性，把它放进 give_up_keys。
+**不要强行生成**一条你自己都不确定的 selector ——
+一条错误的定位比"没给出"更有害。
+```
+
+- [ ] 测试：`SYSTEM_COVERAGE` 必须包含 `翻译`、`逐字符`、`照抄` 三个词
+- [ ] 测试：`SYSTEM_COVERAGE` 必须包含 `不要强行生成`
+- [ ] 测试：`SYSTEM_COVERAGE` 必须点名 `give_up_keys`
+
+**验收**：三条测试通过
+
+---
+
+---
+
 #### T5-4 提示词的 trap 说明与轮次差异
 
 - [ ] `build_user_prompt(elements, *, turn: int, feedback: dict | None) -> str`：
