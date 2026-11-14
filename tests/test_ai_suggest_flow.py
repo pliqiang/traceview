@@ -233,32 +233,34 @@ def test_unverified_has_zero_confidence(wired):
 
 
 @pytest.mark.parametrize("status", ["unverified", "invalid_syntax", "miss",
-                                    "wrong_target", "unknown", ""])
+                                    "wrong_target", "unknown", "", "multi"])
 def test_score_gate_excludes_every_unverified_status(status):
     """★ 直接测打分闸门（语义 4 的最小单元）。
 
-    ``SCORED_STATUSES`` 只含 ``hit`` / ``multi``，其余一律 ``(0, "", "")``。
-    这条断言与 ``_unverified_entry`` 里硬编码的 0 是**两道独立的闸**：
-    只测前者会被"条目构造时恰好写死 0"掩盖，只测后者会被"闸门放宽"掩盖。
+    ``SCORED_STATUSES`` 只含 ``hit``，其余一律 ``(0, "", "")``。
+
+    ★ 含 ``multi``（M5 复核观察项 1）：命中多个**不算**通过校验，不能给分。
+      生产路径里 ``multi`` 走 ``_unverified_entry`` 并硬编码 0 分，所以这条
+      断言与那条路径是两道独立的闸：只测前者会被"条目构造时写死 0"掩盖，
+      只测后者会被"闸门放宽"掩盖。
     """
     score, basis, why = suggest._score(status, 'div[title="V11"]')
     assert (score, basis, why) == (0, "", "")
 
 
-@pytest.mark.parametrize("status", ["hit", "multi"])
-def test_score_gate_allows_verified_statuses(status):
-    """``hit`` / ``multi`` 都算"有事实结论"，规则分照算（分数只看写法质量）。"""
+def test_score_gate_allows_hit_only():
+    """只有 ``hit`` 能拿分（``_item_entry`` 的唯一调用传的就是它）。"""
     from traceview.view.confidence import confidence_of
 
-    score, basis, _why = suggest._score(status, 'div[title="V11"]')
+    score, basis, _why = suggest._score("hit", 'div[title="V11"]')
     assert score == confidence_of('div[title="V11"]')[0]
     assert score > 0
     assert basis
 
 
 def test_scored_statuses_constant_is_narrow():
-    """常量本身也要钉住：加进来一个 ``unverified`` 就是放开整个闸门。"""
-    assert suggest.SCORED_STATUSES == frozenset({"hit", "multi"})
+    """常量本身也要钉住：加进来一个 ``multi`` / ``unverified`` 就是放开闸门。"""
+    assert suggest.SCORED_STATUSES == frozenset({"hit"})
 
 
 def test_multi_is_persisted_but_counted_as_unverified(wired):
@@ -426,6 +428,310 @@ def test_requested_equation_batch_error(wired):
     out = suggest.suggest_region(_PAGE, _ARCHIVE, _REGION, _elements(), provider=provider)
     assert out["stop_reason"] == STOP_ERROR
     _assert_balance(out)
+
+
+# ---------------------------------------------------------------------------
+# M5 复核 F1：give_up_keys 必须与 pending 求交集（否则幻觉 key 破坏等式）
+# ---------------------------------------------------------------------------
+
+
+def test_hallucinated_give_up_key_does_not_break_equation(wired):
+    """★★ F1 回归：模型给出**请求里不存在**的 give_up key 时，等式必须仍成立。
+
+    复核者复现的原始场景：
+
+        3 个元素 + {"results":[e1 正确], "give_up_keys":["完全不存在的key"]}
+        written(1) + rejected(0) + gave_up(1) + unverified(1) = 4 ≠ requested(3)
+
+    ``SuggestResult.give_up_keys`` 没有"必须属于本批"的结构约束，模型可以回
+    任意字符串，而多轮对话里给出幻觉 key 是常见行为。修法是在
+    ``run_tool_loop`` 里与**当轮 pending** 求交集，在 ``_assemble`` 里再按
+    请求 key 全集夹一道。
+    """
+    provider = _Scripted([
+        {"results": [_good(0)], "give_up_keys": ["完全不存在的key"]},
+        {"results": [_good(1)]},
+        {"results": [_good(2)]},
+    ])
+
+    out = suggest.suggest_region(_PAGE, _ARCHIVE, _REGION, _elements(3),
+                                 provider=provider, max_turns=3)
+
+    assert "完全不存在的key" not in out["gave_up"], "幻觉 key 不能被当成放弃"
+    assert out["gave_up"] == []
+    assert out["written"] == 3
+    _assert_balance(out)
+
+
+def test_hallucinated_give_up_key_alone_keeps_all_unverified(wired):
+    """模型**只**回幻觉 give_up、不给任何合法候选 → 3 条全 unverified，等式仍平。"""
+    provider = _Scripted([
+        {"results": [_good(0)], "give_up_keys": ["ghost-a", "ghost-b"]},
+        {"results": [], "give_up_keys": ["ghost-a"]},
+        {"results": [], "give_up_keys": ["ghost-c"]},
+    ])
+
+    out = suggest.suggest_region(_PAGE, _ARCHIVE, _REGION, _elements(3),
+                                 provider=provider, max_turns=3)
+
+    assert out["gave_up"] == []
+    assert sorted(out["unverified"]) == ["e2", "e3"]
+    _assert_balance(out)
+
+
+def test_give_up_of_already_accepted_key_is_ignored(wired):
+    """已通过的 key 出现在 give_up_keys 里也不能撤销（锁定语义）。"""
+    provider = _Scripted([
+        {"results": [_good(0), _good(1)],
+         "give_up_keys": ["e1", "e3"]},          # e1 已 hit，e3 是真放弃
+    ])
+
+    out = suggest.suggest_region(_PAGE, _ARCHIVE, _REGION, _elements(3),
+                                 provider=provider, max_turns=2)
+
+    assert out["written"] == 2
+    assert out["gave_up"] == ["e3"]
+    _assert_balance(out)
+
+
+def test_loop_level_give_up_filters_hallucinations():
+    """循环层也要挡：``run_tool_loop`` 返回的 ``gave_up`` 不含幻觉 key。"""
+    import lxml.html
+
+    from traceview.api.services_ai_provider import STOP_ALL_HIT as _ALL
+    from traceview.view.dom_lxml import DomTree as _Tree
+
+    titles = ["A", "B"]
+    tree = _Tree(lxml.html.fromstring(
+        "<html><body><div id='r'>"
+        + "".join(f'<div class="file-name" title="{t}">{t}</div>' for t in titles)
+        + "</div></body></html>"
+    ))
+    targets = {f"e{i + 1}": tree.css(f'div[title="{t}"]')[0]
+               for i, t in enumerate(titles)}
+    batch = [{"key": f"e{i + 1}", "identity_sel": f'div[title="{t}"]', "tag": "div"}
+             for i, t in enumerate(titles)]
+
+    class _P:
+        def chat_with_tools(self, *, system, user, tools, run_tool, max_turns, timeout):
+            return ToolChatResult(
+                final={"results": [
+                    {"key": "e1", "selector": 'div[title="A"]', "kind": "css", "why": ""}
+                ], "give_up_keys": ["nope", "e2"]},
+                turns=1, stop_reason=_ALL, usage=ChatUsage(1, 1, "m"),
+            )
+
+    out = suggest.run_tool_loop(batch, tree, targets, provider=_P())  # type: ignore[arg-type]
+    assert out["gave_up"] == ["e2"], "只保留本批 pending 里的 key"
+    assert sorted(out["accepted"]) == ["e1"]
+
+
+# ---------------------------------------------------------------------------
+# F1 的第二层防御（_assemble 自己也要挡）
+#
+# ★ 为什么要单独测 `_assemble`：它是纯函数，正常流程下进入它的 `gave_up`
+#   已经被 `run_tool_loop` 过滤过（所以路径层测试打不到这一层防御）。
+#   但 `_assemble` 是**响应契约的最后一道**：如果将来有人绕过 `run_tool_loop`
+#   直接组装（或给它一份手搓的 results），这一层必须仍然守住等式。
+#   直接喂它一份带幻觉/已通过 key 的 `results`，把它钉住。
+# ---------------------------------------------------------------------------
+
+
+def _fake_evidence(excluded: list[dict] | None = None):
+    """`_assemble` 只读 `evidence.excluded` / `evidence.budget` / `screenshot`。"""
+    from traceview.api.services_ai_evidence import Evidence
+
+    return Evidence(
+        block={}, elements=[], budget={}, screenshot=None,
+        excluded=list(excluded or []),
+    )
+
+
+def _fake_loop_result(*, gave_up: list[str], accepted: dict | None = None,
+                      verdicts: dict | None = None) -> dict:
+    from traceview.api.services_ai_provider import ChatUsage as _U
+
+    return {
+        "final": None, "turns": 1, "trace": [], "usage": _U(1, 1, "m"),
+        "stop_reason": "all_hit", "unverified_keys": [], "gave_up": list(gave_up),
+        "accepted": dict(accepted or {}), "verdicts": dict(verdicts or {}),
+        "attempts": {}, "missing": [], "error": "", "error_kind": "",
+    }
+
+
+def test_assemble_drops_give_up_keys_outside_request():
+    """★ F1 第二层：`_assemble` 收到的 `gave_up` 若含请求外的 key，必须被丢掉。"""
+    elements = [
+        {"key": "e1", "identity_sel": "div:nth-of-type(1)"},
+        {"key": "e2", "identity_sel": "div:nth-of-type(2)"},
+        {"key": "e3", "identity_sel": "div:nth-of-type(3)"},
+    ]
+    item = suggest.SuggestItem(key="e1", selector='div[title="A"]', kind="css")
+    results = [_fake_loop_result(
+        gave_up=["完全不存在的key", "e2"],
+        accepted={"e1": (item, 1)},
+    )]
+
+    out = suggest._assemble(
+        results, evidence=_fake_evidence(), page_key="p", archive_key="a" * 16,
+        region_id="r", elements=elements, warnings=[], model="m",
+    )
+
+    assert "完全不存在的key" not in out["gave_up"]
+    assert out["gave_up"] == ["e2"]
+    assert (
+        out["written"] + len(out["rejected"]) + len(out["gave_up"])
+        + len(out["unverified"])
+        == out["requested"] == 3
+    )
+
+
+def test_assemble_drops_give_up_of_accepted_keys():
+    """★ F1 第二层：已通过的 key 出现在 `gave_up` 里也不能被撤销。"""
+    elements = [
+        {"key": "e1", "identity_sel": "div:nth-of-type(1)"},
+        {"key": "e2", "identity_sel": "div:nth-of-type(2)"},
+    ]
+    item = suggest.SuggestItem(key="e1", selector='div[title="A"]', kind="css")
+    results = [_fake_loop_result(
+        gave_up=["e1"],                       # e1 已 accepted
+        accepted={"e1": (item, 1)},
+        verdicts={"e2": {"status": "miss", "hits": 0, "same_target": False,
+                         "rule": ""}},
+    )]
+
+    out = suggest._assemble(
+        results, evidence=_fake_evidence(), page_key="p", archive_key="a" * 16,
+        region_id="r", elements=elements, warnings=[], model="m",
+    )
+
+    assert out["written"] == 1
+    assert out["gave_up"] == []
+    assert [r["key"] for r in out["rejected"]] == ["e2"]
+
+
+# ---------------------------------------------------------------------------
+# M5 复核 F2：服务层必须自己防重复 key（HTTP 层那道挡不住直调）
+# ---------------------------------------------------------------------------
+
+
+def test_duplicate_keys_raise_bad_request_at_service_layer(wired):
+    """★ F2：``suggest_region`` 是导出的公共入口，重复 key 必须 400。
+
+    只靠 HTTP 层的 ``SuggestRegionBody._keys_unique`` 不够：等式是**服务层**
+    的承诺。重复 key 会让 ``identity`` 后写覆盖先写（只剩 1 条），
+    而 ``requested = len(elements)`` 仍算 2 —— 等式当场破。
+    """
+    dup = [
+        {"key": "e1", "identity_sel": 'div[title="信创V8"]', "tag": "div"},
+        {"key": "e1", "identity_sel": 'div[title="开放平台"]', "tag": "div"},
+    ]
+
+    with pytest.raises(AIError) as exc:
+        suggest.suggest_region(_PAGE, _ARCHIVE, _REGION, dup, provider=_Scripted([]))
+
+    assert exc.value.error == "bad_request"
+    assert exc.value.status == 400
+    assert "e1" in exc.value.detail
+
+
+def test_empty_key_raises_bad_request(wired):
+    with pytest.raises(AIError) as exc:
+        suggest.suggest_region(
+            _PAGE, _ARCHIVE, _REGION,
+            [{"identity_sel": 'div[title="信创V8"]', "tag": "div"}],
+            provider=_Scripted([]),
+        )
+    assert exc.value.error == "bad_request"
+    assert exc.value.status == 400
+
+
+def test_duplicate_keys_rejected_before_touching_archive(wired, monkeypatch):
+    """校验必须在**任何 IO 之前** —— 否则坏请求会先建树/读归档再报错。"""
+    from traceview.api import services_ai_evidence as ev_mod
+
+    called: list[str] = []
+
+    def _spy(*_a, **_kw):
+        called.append("resolve")
+        raise AssertionError("重复 key 不该走到 resolve_archive_context")
+
+    monkeypatch.setattr(ev_mod, "resolve_archive_context", _spy)
+
+    with pytest.raises(AIError):
+        suggest.suggest_region(
+            _PAGE, _ARCHIVE, _REGION,
+            [{"key": "e1", "identity_sel": "div"}, {"key": "e1", "identity_sel": "div"}],
+            provider=_Scripted([]),
+        )
+    assert called == []
+
+
+# ---------------------------------------------------------------------------
+# M5 复核 F3：missing 是单轮语义，终态必须剔除已补回的 key
+# ---------------------------------------------------------------------------
+
+
+def test_missing_excludes_keys_recovered_in_later_round(wired):
+    """★ F3：第 1 轮漏 e2、第 2 轮补上 → ``missing`` 里不能还有 e2。
+
+    否则响应自相矛盾：``missing=['e2']`` 同时 ``items`` 含 e2，
+    前端会显示"模型漏了 e2"而 e2 明明在里面。
+    """
+    provider = _Scripted([
+        {"results": [_good(0)]},              # 第 1 轮只给 e1，漏 e2/e3
+        {"results": [_good(1), _good(2)]},    # 第 2 轮补上
+    ])
+
+    out = suggest.suggest_region(_PAGE, _ARCHIVE, _REGION, _elements(3),
+                                 provider=provider, max_turns=4)
+
+    assert out["written"] == 3
+    assert out["missing"] == [], f"补回来的 key 不该留在 missing：{out['missing']}"
+    _assert_balance(out)
+
+
+def test_missing_still_reports_keys_never_recovered(wired):
+    """确实一直没给的 key 仍要在 ``missing`` 里（不能为了干净就全清掉）。
+
+    ★ 这条守着 F3 修复的**边界**：如果按"所有已落盘 key"过滤，``missing``
+      会永远是空数组（因为每个请求 key 最终都会落进某个桶）—— 一个永远为
+      空的字段等于没有。真正的口径是"模型**从头到尾都没给过**"。
+    """
+    provider = _Scripted([
+        {"results": [_good(0)]},
+        {"results": [_good(0)]},
+    ])
+
+    out = suggest.suggest_region(_PAGE, _ARCHIVE, _REGION, _elements(3),
+                                 provider=provider, max_turns=2)
+
+    assert sorted(out["missing"]) == ["e2", "e3"]
+    # 这两个 key 同时也在 unverified 里 —— 不矛盾：一个说"没验过"，
+    # 一个说"模型一次都没试"。
+    assert sorted(out["unverified"]) == ["e2", "e3"]
+    _assert_balance(out)
+
+
+def test_missing_never_overlaps_written_items(wired):
+    """F3 的硬约束：已落盘（items）的 key **绝不能**出现在 missing 里。"""
+    provider = _Scripted([
+        {"results": [_good(0)]},               # 漏 e2/e3
+        {"results": [_good(1), _good(2)]},     # 全补上
+    ])
+    out = suggest.suggest_region(_PAGE, _ARCHIVE, _REGION, _elements(3),
+                                 provider=provider, max_turns=4)
+    written = {row["key"] for row in out["items"]}
+    assert written == {"e1", "e2", "e3"}
+    assert written & set(out["missing"]) == set()
+
+
+def test_missing_is_subset_of_requested_keys(wired):
+    """``missing`` 不能含请求外的 key（模型回幻觉 key 时也一样）。"""
+    provider = _Scripted([{"results": [_good(0), _good(1), _good(2)]}])
+    out = suggest.suggest_region(_PAGE, _ARCHIVE, _REGION, _elements(3),
+                                 provider=provider)
+    assert set(out["missing"]) <= {"e1", "e2", "e3"}
 
 
 def test_requested_equation_when_model_returns_nothing(wired):

@@ -110,15 +110,6 @@ class SuggestRegionBody(BaseModel):
         return self
 
 
-class SuggestionsQuery(BaseModel):
-    """``GET /api/ai/suggestions`` 的查询参数。"""
-
-    model_config = ConfigDict(extra="forbid")
-
-    page_key: str
-    archive_key: str = ""
-
-
 class DiscardBody(BaseModel):
     """``DELETE`` 的 body（不给 ``key`` = 清空分区）。"""
 
@@ -343,7 +334,6 @@ __all__ = [
     "DiscardBody",
     "ElementIn",
     "SuggestRegionBody",
-    "SuggestionsQuery",
     "ai_disabled_middleware",
     "ai_enabled",
     "ai_error_handler",

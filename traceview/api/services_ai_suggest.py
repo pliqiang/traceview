@@ -77,7 +77,6 @@ from traceview.api.services_ai_provider import (
 )
 from traceview.view.confidence import confidence_of
 from traceview.view.dom_lxml import DomTree, classify_selector
-from traceview.view.selector_blacklist import selector_uses_blacklist
 
 #: 单批元素数（§9）。30 × ~350B ≈ 10KB evidence；再大模型开始漏条。
 BATCH_SIZE = 30
@@ -106,12 +105,24 @@ TIMEOUT_S = 120.0
 #: 落盘 ``level`` 字段。层级①就是 region。
 LEVEL_REGION = "region"
 
-#: 算通过（可写 ``confidence``）的两态：``hit`` 与 ``multi``。
+#: 算通过（可写 ``confidence``）的状态集合：**只有 ``hit``**。
 #:
-#: ★ ``multi`` 也算「有事实结论」：命中了几个是确定验出来的，规则分描述的是
-#:   「这个写法有多稳」，与命中数无关（§6.4）。但**只有 ``hit`` 能进
-#:   ``written``** —— 唯一性才是"可用定位"的门槛。``unverified`` 不打分。
-SCORED_STATUSES = frozenset({"hit", "multi"})
+#: ★ 这里刻意**不含** ``multi``（M5 复核观察项 1）。曾经的取值是
+#:   ``{"hit", "multi"}``，理由是"命中了几个是确定验出来的，规则分描述的是
+#:   写法质量，与命中数无关（§6.4）"。但生产路径里 ``_score`` 的唯一调用点
+#:   在 :func:`_item_entry`，而它只处理 ``accepted``（= ``hit``）；
+#:   ``multi`` 一律走 :func:`_unverified_entry` 并硬编码 0 分（因为没验过
+#:   唯一性就不能当可用候选给出分数 —— §6.4「先验后分」的另一半）。
+#:
+#:   于是 ``"multi"`` 这个成员是**不可达的**：它让常量看起来允许一件事，
+#:   而实际代码从不做那件事。留着它，将来有人照着常量改
+#:   ``_unverified_entry`` 就会不知不觉给未验过的写法打 70 分。
+#:   M5 复核 F4 对 ``verdict_of`` 的判断标准同样适用于这里：**声明与实际
+#:   行为不符的路径要删掉，不要留着让人猜**。
+#:
+#:   ``_score`` 仍然按 ``status`` 参数判断（而不是写死 ``"hit"``），
+#:   这样将来真要放开 ``multi`` 时，改这一个常量就够，不用再改调用点。
+SCORED_STATUSES = frozenset({"hit"})
 
 #: 明确错、该进 ``rejected`` 的判定（不需要再试，模型给的就是错的）。
 REJECTED_STATUSES = frozenset({"invalid_syntax", "miss", "wrong_target"})
@@ -267,7 +278,22 @@ def run_tool_loop(
         feedback = {"results": rows, "shape_bad": shape_bad}
 
         # ---- 语义 4：give_up_keys 从 pending 移除 ----
-        give_up = [k for k in contract.give_up_keys_of(final) if k not in accepted]
+        #
+        # ★ 必须与**本批 pending** 求交集，不能只排除 accepted（M5 复核 F1）。
+        #   模型可以把任意字符串放进 give_up_keys（``SuggestResult.give_up_keys``
+        #   没有"必须属于本批"的结构约束），而多轮里给出已通过或压根不存在的
+        #   key 是常见行为。只排除 accepted 时，一个幻觉 key 会被当成"模型主动
+        #   放弃了某条"，于是 ``gave_up`` 里多出一条不在请求里的 key ——
+        #   T5-11 的等式 ``written + rejected + gave_up + unverified == requested``
+        #   当场破（左边比右边多 1）。前端拿这个等式自检，就会误报后端 bug。
+        #
+        #   同一条纪律 ``_read_final`` 对 ``results`` 已经执行（v3 §6.0.5：
+        #   「返回了请求里不存在的 key → 整条丢弃」），give_up_keys 漏了。
+        pending_keys = {str(el.get("key") or "") for el in pending}
+        give_up = [
+            k for k in contract.give_up_keys_of(final)
+            if k in pending_keys and k not in accepted
+        ]
         if give_up:
             gave_up.extend(k for k in give_up if k not in gave_up)
             trace.append({"turn": turn, "gave_up": sorted(give_up)})
@@ -453,6 +479,32 @@ def create_tool_provider(model: str = "") -> ToolProvider:
 # ---------------------------------------------------------------------------
 
 
+def _require_unique_keys(elements: list[dict[str, Any]]) -> None:
+    """``key`` 批内唯一，否则 ``bad_request``（400）。
+
+    ★ 是 400 而不是 422：请求**形状**合法（每个字段都对），错的是
+      "同一批里两条指向同一个元素"这个**用法**。422 会被前端当成格式错
+      去改字段，400 才指向"你传重了"。
+
+    ★ 空 key 也拒：它不会造成覆盖，但会让 ``identity`` 里出现一个空键，
+      与"模型抄错 key"的表现混在一起，看不出是谁的错。
+    """
+    seen: set[str] = set()
+    for index, element in enumerate(elements):
+        key = str(element.get("key") or "")
+        if not key:
+            raise AIError(
+                "bad_request", f"elements[{index}] 缺少 key", status=400
+            )
+        if key in seen:
+            raise AIError(
+                "bad_request",
+                f"elements 里 key 重复：{key}（批内必须唯一，否则响应等式无法成立）",
+                status=400,
+            )
+        seen.add(key)
+
+
 def suggest_region(
     page_key: str,
     archive_key: str,
@@ -474,7 +526,15 @@ def suggest_region(
     ★ 建树**只调用一次**（``tree_for_archive``），一路传下去。lxml 每次
       ``fromstring`` 都产生新节点对象，跨树比较身份永远失败 ——
       「命中目标」这个判定就永远为假（``dom_lxml`` 模块头实测）。
+
+    ★ ``key`` 必须批内唯一，否则**在入口就 400**（M5 复核 F2）。
+      HTTP 层的 ``SuggestRegionBody._keys_unique`` 已经挡了同一条，但本函数
+      是 ``__all__`` 导出的公共入口，而 T5-11 的等式是**服务层**的承诺：
+      重复 key 会让 ``identity`` 字典后写覆盖先写（只剩 1 个条目），
+      而 ``requested = len(elements)`` 仍算 2 —— 等式当场破，且**看不出**
+      是"用户传重了"还是"后端丢了"。
     """
+    _require_unique_keys(elements)
     ref, manifest = evidence_mod.resolve_archive_context(page_key, archive_key)
     region = evidence_mod.read_region(page_key, region_id)
     tree = evidence_mod.tree_for_archive(archive_key)
@@ -631,35 +691,15 @@ def _targets_of(tree: DomTree, elements: list[dict]) -> dict[str, Any]:
     return out
 
 
-def verdict_of(item: SuggestItem, target: Any, tree: DomTree) -> dict:
-    """一条候选的服务端判定（§6.5 的第 5–7 步）：``status`` / ``hits`` / ``same_target``。
-
-    ★ 顺序不能乱：语法分类 → 黑名单 → 语义。黑名单放在语义之前，因为
-      ``div[data-v-2e98c9ce]`` 可能唯一命中目标（那样语义会判 hit），
-      但它是构建产物，**必须判废**（§8.2）。
-    """
-    kind, hits = classify_selector(tree, item.selector)
-    if kind == "invalid" or hits is None:
-        return {"status": "invalid_syntax", "hits": 0, "same_target": False,
-                "rule": _invalid_rule(item.selector)}
-    if selector_uses_blacklist(item.selector):
-        return {"status": "invalid_syntax", "hits": len(hits), "same_target": False,
-                "rule": "用了构建哈希属性/类名（data-v-* / css-* / sc-* 等），不能作锚点"}
-    if not hits:
-        return {"status": "miss", "hits": 0, "same_target": False, "rule": ""}
-    if len(hits) > 1:
-        return {"status": "multi", "hits": len(hits), "same_target": False, "rule": ""}
-    same = hits[0] is target
-    return {"status": "hit" if same else "wrong_target", "hits": 1,
-            "same_target": same, "rule": ""}
-
-
-def _invalid_rule(selector: str) -> str:
-    """描述这条 selector 违反了哪条规则（复用 M1 的口径，不另写一套）。"""
-    from traceview.view.dom_lxml import feedback_for
-
-    feedback = feedback_for("", "invalid", None, None, selector=selector)
-    return str(feedback.get("rule") or "")
+#: 判定一条候选的**唯一生效路径**是 :func:`traceview.api.services_ai_tools.check_selectors`。
+#:
+#: ★ 这里曾经有过一个 ``verdict_of(item, target, tree)``，全仓零调用（M5 复核 F4）。
+#:   它和生效路径在**一处上不一致**：黑名单 selector 命中 0 个时，它判
+#:   ``invalid_syntax``（严格按 §6.5 第 6 步"黑名单先于语义"），而
+#:   ``check_selectors`` 判 ``miss`` 并把黑名单结论写进 ``rule`` 字段
+#:   （理由：0 命中时"这个 selector 不存在"是更直接的事实，黑名单是附加解释）。
+#:   两者都没有测试覆盖这段分歧 —— 留着它，某天有人改调就会静默改变分桶结果。
+#:   已删除。**要加判定逻辑请改 ``services_ai_tools``**，不要再在编排层复制一份。
 
 
 def _score(status: str, selector: str) -> tuple[int, str, str]:
@@ -724,7 +764,23 @@ def _assemble(
     items: list[dict] = []
     rejected: list[dict] = []
     unverified: list[dict] = []
-    gave_up_set = {k for k in gave_up if k and k not in accepted}
+    #: ``gave_up`` 只留**本批里、且没落盘**的 key（M5 复核 F1）。
+    #:
+    #: ★ 循环里已经与当轮 pending 求过交集，这里再按 ``identity``（= 请求里的
+    #:   key 全集）夹一道：多批场景下 ``gave_up`` 是各批并集，而某条在 A 批被
+    #:   放弃、B 批却成功了（同一 key 不会跨批，但这是廉价的双保险）。
+    #:   更重要的是：这里同时保证了 ``gave_up`` **不含请求外的 key**，
+    #:   而 T5-11 的等式正是按"请求里的 key 恰好落进一个桶"来算的。
+    gave_up_set = {
+        k for k in gave_up if k and k in identity and k not in accepted
+    }
+    #: 请求里的 key 全集（顺序即落盘顺序）。
+    requested_keys = set(identity)
+    # 排除"目标节点求不到"的：它们进 rejected，不是 unverified/gave_up。
+    excluded = excluded & requested_keys
+
+    #: 落盘成功的 key（仅 ``items``，即真正通过校验的那批）。
+    written_keys: set[str] = set()
 
     for key, identity_sel in identity.items():
         if key in excluded:
@@ -733,6 +789,7 @@ def _assemble(
         if key in accepted:
             item, turn_used = accepted[key]
             items.append(_item_entry(item, key, identity_sel, turn_used))
+            written_keys.add(key)
             continue
         if key in gave_up_set:
             continue
@@ -750,6 +807,36 @@ def _assemble(
             continue
         # 剩下的都是"没验完"：multi（命中多个，落盘标黄）与从未给出候选的
         unverified.append(_unverified_entry(key, identity_sel, last, verdict))
+
+    # ★ ``missing`` 的语义要说准（M5 复核 F3）：
+    #
+    #   v3 §6.0.5 的定义 ``missing = requested - seen`` 是**单轮**语义
+    #   （"这一轮模型没返回这个 key"）。循环层按轮累计，所以第 1 轮漏掉的
+    #   key 会一直留在集合里 —— 于是第 2 轮补上后，响应里同时出现
+    #   ``missing=['e2']`` 与 ``items`` 含 e2，前端会显示"模型漏了 e2"
+    #   而 e2 明明在里面。
+    #
+    #   终态口径 = "模型**从头到尾都没给过**这个 key"，即剔除所有曾经给过
+    #   候选的 key。怎么做：``missing`` 里出现的 key 都是"某轮没返回"的，
+    #   只要它后来被 ``results`` 覆盖过就会被 ``_read_final`` 认成 proposed
+    #   从而不再进 ``absent``；但那是**逐轮**判断，累计集合不会自动收缩。
+    #   所以这里按"最终是否拿到结果"过滤：
+    #
+    #   - 已 ``written``（唯一命中）→ 一定给过，剔除；
+    #   - 已进 ``rejected``（miss / invalid / wrong_target）→ 也给过，剔除；
+    #   - 既没 written 也没 rejected，且从未给过 → 留在 ``missing``。
+    #     这类 key 同时出现在 ``unverified`` 里，**这不是矛盾**：``unverified``
+    #     说"没验过"，``missing`` 说"模型一次都没试" —— 两条都是事实，
+    #     前端可以显示"模型未给出"（比笼统的"未校验"更有信息量）。
+    #
+    #   ★ 刻意**不**按"所有已落盘 key"过滤（那会把 never-seen 的也剔掉，
+    #     ``missing`` 就永远是空数组 —— 一个永远为空的字段等于没有）。
+    #   ★ 修复要求的硬约束仍然满足：已落盘的 key（``items``）绝不会留在
+    #     ``missing`` 里。
+    proposed_keys = written_keys | {str(row.get("key") or "") for row in rejected}
+    missing = {
+        k for k in missing if k in requested_keys and k not in proposed_keys
+    }
 
     response = {
         "written": len(items),
@@ -917,5 +1004,4 @@ __all__ = [
     "partition_key",
     "run_tool_loop",
     "suggest_region",
-    "verdict_of",
 ]

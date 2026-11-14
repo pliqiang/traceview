@@ -468,6 +468,21 @@ def test_error_from_service_is_flattened(ai_enabled, monkeypatch):
     assert resp.json() == {"error": "no_source_trace", "detail": "归档缺溯源信息"}
 
 
+def test_bad_request_from_service_is_400_flattened(ai_enabled, monkeypatch):
+    """M5 复核 F2：服务层的 ``bad_request``（400）必须原样透出，不被包成 500。"""
+    from traceview.api import routes_ai
+    from traceview.api.services_ai_contract import AIError
+
+    def _dup(*_a, **_kw):
+        raise AIError("bad_request", "elements 里 key 重复：e1", status=400)
+
+    monkeypatch.setattr(routes_ai.suggest, "suggest_region", _dup)
+
+    resp = ai_enabled.post("/api/ai/suggest/region", json=_body())
+    assert resp.status_code == 400
+    assert resp.json()["error"] == "bad_request"
+
+
 # ---------------------------------------------------------------------------
 # 只读辅助（M5 加在 M3 store 上的两个函数，不改既有行为）
 # ---------------------------------------------------------------------------
