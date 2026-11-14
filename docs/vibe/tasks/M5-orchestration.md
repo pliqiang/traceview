@@ -43,6 +43,77 @@ M3 的 store **不做** path 白名单校验（与既有 `services_locators` 一
 
 ---
 
+## M4 已交付的接口契约（照这个用，不要自己发明）
+
+M4 已完成并提交（`f691193`）。`services_ai_provider.py` 里新增了这些，**直接用**：
+
+```python
+from traceview.api.services_ai_provider import (
+    ToolSpec, ToolChatResult, ToolProvider,
+    STOP_ALL_HIT, STOP_MAX_TURNS, STOP_ERROR, STOP_REASONS,
+)
+
+@dataclass(frozen=True)
+class ToolSpec:
+    name: str
+    description: str
+    parameters: dict          # JSON Schema（中性形态，两协议各自包装）
+
+@dataclass
+class ToolChatResult:
+    final: dict | None = None      # 模型给出的最终结构化结果
+    turns: int = 0
+    trace: list[dict] = field(default_factory=list)
+    usage: ChatUsage = field(default_factory=ChatUsage)
+    error: str | None = None
+    error_kind: str | None = None  # auth/rate/upstream/schema/network/bad_request/truncated
+    stop_reason: str = ""          # all_hit / max_turns / error
+    raw: str = ""                  # 出错那轮的原始文本（已脱敏）
+
+    @property
+    def ok(self) -> bool:          # error is None 且 final 非空
+        ...
+
+def chat_with_tools(*, system, user, tools, run_tool, max_turns, timeout) -> ToolChatResult
+```
+
+### ★ 三个必须知道的语义
+
+**1. `max_turns` 时 `ok=False` 但 `error=None`**
+
+这是**对的**：轮数用尽不是错误。你必须按 `stop_reason` 分流：
+
+```python
+if result.stop_reason == STOP_MAX_TURNS:
+    # 不是失败！剩余条目标 unverified 落盘
+    ...
+elif result.stop_reason == STOP_ERROR:
+    # 才是失败
+    ...
+```
+
+**不要**只看 `ok` 就报错 —— 那会把 max_turns 的部分成果全丢掉。
+
+**2. `final` 是模型自己给的结果，`trace` 是每轮工具调用**
+
+服务端判定用的数据由**你自己调 `run_tool` 的返回值**决定，不用 `final`。
+provider 层不代替业务层判定。
+
+**3. `run_tool` 不得就地修改 `args`**
+
+M4 已用 `deepcopy` 隔离（`messages` 里的报文不会被污染），但**你的 `run_tool`
+实现也不应该依赖「改了 args 会影响谁」**——把它当纯函数写。
+
+### ★ `truncated` 的用法
+
+`error_kind == "truncated"` 表示输出被 max_tokens 截断，**可重试**：
+减半批次重试（30→15→8，最多 2 次）。这与 `schema` 错误不同——
+schema 错是模型没按格式给，重试也可能一样。
+
+`result.raw` 里有出错那轮的半截输出，用它判断「切在哪」。
+
+---
+
 ## 任务清单
 
 ### 第一层：契约模型

@@ -785,10 +785,23 @@ class Provider(Protocol):
 | | Claude `/v1/messages` | OpenAI `/v1/chat/completions` |
 |---|---|---|
 | 工具声明 | `tools[].input_schema` | `tools[].function.parameters` |
-| 强制首轮 | `tool_choice: {"type":"tool","name":...}` | 无（或 `"auto"`） |
+| 首轮策略 | **不发** `tool_choice`（缺省即 auto） | 发 `tool_choice: "auto"` |
 | 助手轮 | `content: [{type:"tool_use", id, name, input}]` | `tool_calls: [{id, function:{name, arguments}}]` |
 | 回灌 | `{role:"user", content:[{type:"tool_result", tool_use_id, content, is_error}]}` | `{role:"tool", tool_call_id, content}` |
 | 终止信号 | content 里没有 `tool_use` block | `finish_reason: "stop"` |
+
+**★ 为什么两侧都「不强制」而非强制首轮（M4 实现后补记）**
+
+强制 `tool_choice: {"type":"tool", "name":...}` 会让模型**在那一轮必须调用工具**。
+如果每轮都强制，模型就**永远无法主动停止** —— 它只能在每轮都回 `tool_use`，
+循环只能靠 `max_turns` 硬闸结束，每批**必然跑满 4 轮**，成本 4 倍。
+
+不强制时，模型可以在认为结果够好时直接给出最终结构化结果，循环提前结束。
+实测（M4 测试）：不强制时多数批次 1–2 轮就 `all_hit`。
+
+**结论：两侧都不强制。** Claude 不发该字段（缺省 auto），OpenAI 发 `"auto"`。
+这与 `chat()` 里的强制用法不冲突 —— `chat()` 那次是**一次性抠 JSON**，
+强制反而更稳；循环里是**要它自己判断何时停**，强制就成了反效果。
 
 **结论：要做真多轮，必须新增 `chat_with_tools()`，且必须为两条协议各写一份报文适配。**
 这不改变现有 `chat()` 的任何行为 —— 老调用方零影响。
