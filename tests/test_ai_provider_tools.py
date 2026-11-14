@@ -1051,3 +1051,165 @@ def test_tool_mutating_args_does_not_pollute_trace_across_turns(rec):
     assert out.trace[0]["tool_calls"][0]["input"] == {"checks": [{"key": "e1"}]}
     assert out.trace[1]["tool_calls"][0]["input"] == {"checks": [{"key": "e2"}]}
     assert len(r.bodies) == 3
+
+
+# ---------------------------------------------------------------------------
+# 复核二轮必修：嵌套解包的兄弟字段（function）不能再逃逸
+# ---------------------------------------------------------------------------
+#
+# ★ 回归（复核者 blocker）：上一轮的 try 只包到解包阶段（choices/message/
+#   tool_calls），而**调度循环里**的嵌套解包 ``call.get("function") or {}``
+#   在保护圈外。``or`` 只兜住假值 —— function 是真值但非 dict 时
+#   ``fn.get(...)`` 抛 AttributeError，穿透 M5 的 run_tool_loop（无 try/except）
+#   → FastAPI 500 → 整批 30 个元素结果全丢。
+#
+#   复核者实测：function × id 各 13 种共 169 组，GPT 侧 91 组 AttributeError；
+#   Claude 侧 0 组、function 的**子字段**（arguments/name）0 组。
+#   结论：只有 function 这个容器漏了。
+#
+# ★ 教训：加固时只想到主要路径，漏了同一结构的**兄弟字段**。
+#   修法用方案 B（整个调度循环纳入同一个 try），而不是给 function 打单点补丁
+#   —— 将来再加兄弟字段也不会重犯。
+
+TRUTHY_NON_DICT = ["x", 5, 1.5, True, [1]]
+
+
+def _gpt_payload_with_function(fn_value):
+    return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+        {"id": "c1", "function": fn_value}]}}], "usage": {}}
+
+
+@pytest.mark.parametrize("fv", TRUTHY_NON_DICT)
+def test_malformed_function_field_converges_to_schema(rec, fv):
+    """★ ``function`` 是真值但非 dict → ``schema``，且**不抛**（blocker 回归）。"""
+    rec([_Resp(200, _gpt_payload_with_function(fv))])
+    res = p.ChatGptProvider(_cfg("chatgpt")).chat_with_tools(
+        system="s", user="u", tools=[TOOL], run_tool=_run_tool_ok,
+        max_turns=2, timeout=1.0)
+    assert res.stop_reason == "error", f"function={fv!r} 没有收敛成错误"
+    assert res.error_kind == "schema", (
+        f"function={fv!r} 收敛成 {res.error_kind!r}，应 schema")
+    assert not res.ok
+    assert res.raw, "结构畸形的证据要留在 raw 里"
+
+
+@pytest.mark.parametrize("fv", [None, "", 0])
+def test_falsy_function_field_still_tolerated(rec, fv):
+    """``function`` 是假值时仍按 ``{}`` 处理（不因加固改变既有行为）。
+
+    ★ 钉住修复边界：只卡「真值非 dict」，假值路径保持原样 ——
+      否则 ``function: null`` 这种中转站常见形态也会被判成 schema。
+    """
+    rec([_Resp(200, _gpt_payload_with_function(fv))])
+    res = p.ChatGptProvider(_cfg("chatgpt")).chat_with_tools(
+        system="s", user="u", tools=[TOOL], run_tool=_run_tool_ok,
+        max_turns=1, timeout=1.0)
+    assert res.error_kind is None, f"function={fv!r} 被误判成 {res.error_kind!r}"
+    assert res.stop_reason == "max_turns"
+
+
+def test_legal_function_field_unaffected(rec):
+    """合法 ``function`` dict 必须照常工作（别把好报文也判空了）。"""
+    r = rec([
+        _Resp(200, {"choices": [{"finish_reason": "tool_calls", "message": {
+            "tool_calls": [{"id": "c1", "type": "function", "function": {
+                "name": "check_selectors",
+                "arguments": json.dumps({"checks": [{"key": "e1"}]})}}]}}],
+            "usage": {}}),
+        _Resp(200, {"choices": [{"finish_reason": "stop",
+                                 "message": {"content": '{"ok": 1}'}}], "usage": {}}),
+    ])
+    seen: list[tuple[str, dict]] = []
+
+    def run_tool(name, args):
+        seen.append((name, args))
+        return {"passed": 1}
+
+    res = p.ChatGptProvider(_cfg("chatgpt")).chat_with_tools(
+        system="s", user="u", tools=[TOOL], run_tool=run_tool,
+        max_turns=2, timeout=1.0)
+    assert res.ok and res.turns == 2
+    assert seen == [("check_selectors", {"checks": [{"key": "e1"}]})]
+    assert len(r.bodies) == 2
+
+
+@pytest.mark.parametrize("bad_id", ["x", 5, 1.5, True, [1], {"a": 1}, None, ""])
+def test_malformed_tool_call_id_never_raises(rec, bad_id):
+    """``id`` 畸形**不逃逸**（复核者实测确认），用断言钉住这个"干净"。
+
+    纯取值字段：畸形 id 不影响流程，关键是**不许抛**。
+    ``max_turns=1`` 让它只跑一轮（这一轮有 tool_calls 但轮数用完）→ max_turns。
+    """
+    rec([_Resp(200, {"choices": [{"finish_reason": "tool_calls", "message": {
+        "tool_calls": [{"id": bad_id, "function": {
+            "name": "check_selectors", "arguments": "{}"}}]}}], "usage": {}})])
+    res = p.ChatGptProvider(_cfg("chatgpt")).chat_with_tools(
+        system="s", user="u", tools=[TOOL], run_tool=_run_tool_ok,
+        max_turns=1, timeout=1.0)
+    assert res.error_kind is None, f"id={bad_id!r} 被误判成 {res.error_kind!r}"
+    assert res.stop_reason == "max_turns", f"id={bad_id!r} 意外中断"
+
+
+@pytest.mark.parametrize("field", ["id", "name", "text", "extra"])
+@pytest.mark.parametrize("bad", ["x", 5, [1], {"a": 1}, None])
+def test_claude_block_field_malformation_never_raises(rec, field, bad):
+    """Claude 侧 content block 的兄弟字段畸形同样不许抛（守护它的"干净"）。"""
+    block = {"type": "tool_use", "id": "t1", "name": "check_selectors",
+             "input": {"checks": []}}
+    block[field] = bad
+    rec([_Resp(200, {"stop_reason": "tool_use", "content": [block], "usage": {}})])
+    res = p.ClaudeProvider(_cfg("claude")).chat_with_tools(
+        system="s", user="u", tools=[TOOL], run_tool=_run_tool_ok,
+        max_turns=1, timeout=1.0)
+    assert res.error_kind is None, (
+        f"claude {field}={bad!r} 被误判成 {res.error_kind!r}")
+    assert res.stop_reason == "max_turns"
+
+
+@pytest.mark.parametrize("bad_input", ["x", 5, [1], {"a": 1}, None])
+def test_claude_malformed_input_never_raises(rec, bad_input):
+    """Claude 的 ``input`` 畸形时 ``_tool_args`` 收敛，不抛。"""
+    rec([_Resp(200, {"stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "t1", "name": "check_selectors",
+         "input": bad_input}], "usage": {}})])
+    res = p.ClaudeProvider(_cfg("claude")).chat_with_tools(
+        system="s", user="u", tools=[TOOL], run_tool=_run_tool_ok,
+        max_turns=1, timeout=1.0)
+    assert res.error_kind is None, f"input={bad_input!r} 被误判成 {res.error_kind!r}"
+
+
+def test_tool_calls_element_not_dict_is_filtered_not_fatal(rec):
+    """``tool_calls`` 里混入非 dict 元素 → 被过滤，不抛。
+
+    全被过滤后等于"没有工具调用"，于是按终止处理（内容是空的、不是 JSON）
+    → schema。关键是不抛。
+    """
+    rec([_Resp(200, {"choices": [{"finish_reason": "tool_calls", "message": {
+        "tool_calls": ["x", 5, None]}}], "usage": {}})])
+    res = p.ChatGptProvider(_cfg("chatgpt")).chat_with_tools(
+        system="s", user="u", tools=[TOOL], run_tool=_run_tool_ok,
+        max_turns=2, timeout=1.0)
+    assert res.error_kind == "schema"
+    assert res.stop_reason == "error"
+
+
+def test_malformed_function_on_second_turn_keeps_first_turn_trace(rec):
+    """第 2 轮才出现畸形 function：报 schema，且**第 1 轮的 trace 不丢**。
+
+    ★ 这条守的是"别因为新代码出错就把已拿到的成果全扔了"（§6A.3.1 超限处理
+      同一精神：剩余条目标 unverified 落盘，不丢弃部分成果）。
+    """
+    rec([
+        _Resp(200, {"choices": [{"finish_reason": "tool_calls", "message": {
+            "tool_calls": [{"id": "c1", "type": "function", "function": {
+                "name": "check_selectors", "arguments": "{}"}}]}}], "usage": {}}),
+        _Resp(200, _gpt_payload_with_function("not-a-dict")),
+    ])
+    res = p.ChatGptProvider(_cfg("chatgpt")).chat_with_tools(
+        system="s", user="u", tools=[TOOL], run_tool=_run_tool_ok,
+        max_turns=3, timeout=1.0)
+    assert res.error_kind == "schema"
+    assert res.turns == 2
+    assert len(res.trace) == 1, "第 1 轮的 trace 不该因为第 2 轮畸形而丢"
+    assert res.trace[0]["turn"] == 1
+    assert res.trace[0]["tool_calls"][0]["id"] == "c1"

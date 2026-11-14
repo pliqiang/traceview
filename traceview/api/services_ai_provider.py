@@ -581,30 +581,42 @@ class ClaudeProvider:
             results: list[dict] = []
             entry: dict = {"turn": turn + 1, "tool_calls": [],
                            "usage": _usage_dict(round_usage)}
-            for block in tool_uses:
-                name = str(block.get("name") or "")
-                # 同样 deepcopy：交给工具的 args 与 messages 里已发出的那份隔离，
-                # 并让 trace 记录的 input 是**调用时**的值（不被后续修改回写）。
-                args, args_err = _tool_args(deepcopy(block.get("input")))
-                # ★ 快照必须取在 run_tool **之前**：工具就地改 args 很常见，
-                #   事后再拷就录到改过的值了。
-                args_snapshot = deepcopy(args)
-                if args_err:
-                    payload: Any = {"error": args_err}
-                    failed = True
-                else:
-                    payload, failed = _safe_run_tool(run_tool, name, args, secrets)
-                entry["tool_calls"].append({
-                    "id": block.get("id"), "name": name,
-                    "input": args_snapshot, "is_error": failed,
-                })
-                results.append({
-                    "type": "tool_result",
-                    # ★ 必须与上一轮 tool_use.id **逐字对应**，否则 Anthropic 400
-                    "tool_use_id": block.get("id"),
-                    "content": _dump_tool_payload(payload),
-                    "is_error": failed,
-                })
+            # ★ 与 ChatGPT 侧同一条纪律（方案 B）：整个调度循环纳入保护区。
+            #   Claude 侧今天实测无逃逸（块级解包都有 isinstance 守卫，
+            #   _tool_args 对任意类型都收敛），但同一结构的兄弟字段随时会长出来，
+            #   两协议保持同一种加固形状，避免下次只补一边。
+            #   同样：循环体里唯一的用户代码 run_tool 已被 _safe_run_tool 全量包住，
+            #   这里 except 抓到的一定是结构解包错误，不会吞工具的真 bug。
+            try:
+                for block in tool_uses:
+                    name = str(block.get("name") or "")
+                    # 同样 deepcopy：交给工具的 args 与 messages 里已发出的那份隔离，
+                    # 并让 trace 记录的 input 是**调用时**的值（不被后续修改回写）。
+                    args, args_err = _tool_args(deepcopy(block.get("input")))
+                    # ★ 快照必须取在 run_tool **之前**：工具就地改 args 很常见，
+                    #   事后再拷就录到改过的值了。
+                    args_snapshot = deepcopy(args)
+                    if args_err:
+                        payload: Any = {"error": args_err}
+                        failed = True
+                    else:
+                        payload, failed = _safe_run_tool(run_tool, name, args, secrets)
+                    entry["tool_calls"].append({
+                        "id": block.get("id"), "name": name,
+                        "input": args_snapshot, "is_error": failed,
+                    })
+                    results.append({
+                        "type": "tool_result",
+                        # ★ 必须与上一轮 tool_use.id **逐字对应**，否则 Anthropic 400
+                        "tool_use_id": block.get("id"),
+                        "content": _dump_tool_payload(payload),
+                        "is_error": failed,
+                    })
+            except (AttributeError, TypeError, KeyError, IndexError) as exc:
+                return _tool_err("schema", f"响应结构异常：{type(exc).__name__}: {exc}",
+                                 raw=str(getattr(resp, "text", "") or "")[:2000],
+                                 secrets=secrets, usage=usage_total,
+                                 turns=turn + 1, trace=trace)
             trace.append(entry)
             messages.append({"role": "user", "content": results})
 
@@ -873,27 +885,54 @@ class ChatGptProvider:
             })
             entry: dict = {"turn": turn + 1, "tool_calls": [],
                            "usage": _usage_dict(round_usage)}
-            for call in tool_calls:
-                fn = call.get("function") or {}
-                name = str(fn.get("name") or "")
-                args, args_err = _tool_args(deepcopy(fn.get("arguments")))
-                # ★ 快照取在 run_tool 之前（理由同 Claude 侧）
-                args_snapshot = deepcopy(args)
-                if args_err:
-                    payload: Any = {"error": args_err}
-                    failed = True
-                else:
-                    payload, failed = _safe_run_tool(run_tool, name, args, secrets)
-                entry["tool_calls"].append({
-                    "id": call.get("id"), "name": name,
-                    "input": args_snapshot, "is_error": failed,
-                })
-                messages.append({
-                    "role": "tool",
-                    # ★ 必须与上一轮 tool_calls[i].id **逐字对应**，否则 400
-                    "tool_call_id": call.get("id"),
-                    "content": _dump_tool_payload(payload),
-                })
+            # ★ 整个调度循环都在同一个结构解包保护区里（方案 B）。
+            #   上一版只包到上面的 choices/message/tool_calls，于是**同一性质的**
+            #   嵌套解包（tool_calls[i].function）裸露在外：`call.get("function")
+            #   or {}` 只兜住假值，function 是真值但非 dict（"x" / 5 / [1] /
+            #   True / 1.5）时 `fn.get(...)` 抛 AttributeError，穿透 M5 的
+            #   run_tool_loop（无 try/except）→ 整批 30 个元素结果全丢。
+            #   把循环整体纳入保护区，才是"解包必须整体加固"这句话的真正兑现；
+            #   将来再加兄弟字段也不会重犯。
+            #
+            #   安全性说明：循环体内唯一的用户代码是 run_tool，它已被
+            #   `_safe_run_tool` 全量 try/except 包住（连 Exception 都收），
+            #   所以这里的 except 抓到的一定是**结构解包错误**，不会吞掉工具的真 bug。
+            try:
+                for call in tool_calls:
+                    fn = call.get("function") or {}
+                    # ★ `or {}` 只兜得住**假值**（None / '' / 缺失）。真值但非 dict
+                    #   （"x" / 5 / [1] / True / 1.5）会穿过去，随后 fn.get() 抛
+                    #   AttributeError —— 这正是上一版漏在外面那处。显式判类型，
+                    #   让它走 except 收敛成 schema，而不是穿透到 M5。
+                    #   注意：假值仍照旧当 {} 处理，不改动既有行为。
+                    if not isinstance(fn, dict):
+                        raise TypeError(
+                            f"tool_calls[i].function 是 {type(fn).__name__}")
+                    call_id = call.get("id")
+                    name = str(fn.get("name") or "")
+                    args, args_err = _tool_args(deepcopy(fn.get("arguments")))
+                    # ★ 快照取在 run_tool 之前（理由同 Claude 侧）
+                    args_snapshot = deepcopy(args)
+                    if args_err:
+                        payload: Any = {"error": args_err}
+                        failed = True
+                    else:
+                        payload, failed = _safe_run_tool(run_tool, name, args, secrets)
+                    entry["tool_calls"].append({
+                        "id": call_id, "name": name,
+                        "input": args_snapshot, "is_error": failed,
+                    })
+                    messages.append({
+                        "role": "tool",
+                        # ★ 必须与上一轮 tool_calls[i].id **逐字对应**，否则 400
+                        "tool_call_id": call_id,
+                        "content": _dump_tool_payload(payload),
+                    })
+            except (AttributeError, TypeError, KeyError, IndexError) as exc:
+                return _tool_err("schema", f"响应结构异常：{type(exc).__name__}: {exc}",
+                                 raw=str(getattr(resp, "text", "") or "")[:2000],
+                                 secrets=secrets, usage=usage_total,
+                                 turns=turn + 1, trace=trace)
             trace.append(entry)
 
         # 轮数用完：不是错误（M5 会把剩余条目标 unverified），别报 error_kind
