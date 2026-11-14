@@ -1,0 +1,308 @@
+# M5 AI 编排层
+
+> **依赖**：M1（建树/校验/陷阱）、M2（可信度）、M3（存储）、M4（chat_with_tools）
+> **被依赖**：M6（HTTP 契约）
+> **预估**：14 个执行任务 + 1 个复核门禁
+
+---
+
+## 目标
+
+把上游四个模块组装成完整流程，并暴露 HTTP 端点。
+
+**这是最大的模块**，拆成 4 个子层：契约 → 提示词 → evidence → 编排 → 路由。
+
+---
+
+## 任务清单
+
+### 第一层：契约模型
+
+#### T5-1 加 `SuggestItem` / `SuggestResult` 到 `services_ai_contract.py`
+
+- [ ] 复用**既有文件**（不新建），加两个模型
+- [ ] `SuggestItem`：
+  - `model_config = ConfigDict(extra="forbid")`
+  - `key: str`（min_length=1, max_length=64）
+  - `selector: str`（min_length=1, max_length=MAX_SELECTOR）
+  - `kind: Literal["css","xpath"]`
+  - `why: str`（默认 ""，max_length=MAX_WHY）
+- [ ] `SuggestResult`：
+  - `extra="forbid"`
+  - `results: list[SuggestItem]`（**min_length=1, max_length=64**）
+  - `give_up_keys: list[str]`（默认空，max_length=64）
+- [ ] 测试：
+  - `{"results": []}` → 校验失败（min_length）
+  - 多余字段 → 失败（extra=forbid）
+  - `kind="js"` → 失败
+
+**验收**：三条测试通过
+
+---
+
+#### T5-2 实现 `validate_batch()` 逐条容错
+
+```python
+def validate_batch(content: dict) -> tuple[list[SuggestItem], list[dict]]:
+    """返回 (合法条目, 被拒条目)。单条坏**不毁整批**。"""
+```
+
+- [ ] `results` 不是 list → 返回 `([], [{"reason":"shape"}])`
+- [ ] 逐条 `model_validate`，失败记 `{"reason":"shape","index":i,"detail":msg}`
+- [ ] 测试：30 条里 3 条坏 → 返回 27 好 + 3 坏
+
+**验收**：测试通过，且明确断言"没有整批丢弃"
+
+---
+
+### 第二层：提示词
+
+#### T5-3 创建 `services_ai_prompts.py`
+
+- [ ] 新建文件
+- [ ] `SYSTEM_COVERAGE`：系统提示词（含 §10.2 的全部 6 条硬约束 + trap 说明 +
+  同族元素提醒 + `give_up_keys` 用法）
+- [ ] `RETRY_TEMPLATE`：失败反馈模板（含 candidates 占位）
+- [ ] `result_schema() -> dict`：返回 `SuggestResult.model_json_schema()`
+- [ ] 测试：提示词里**必须包含**这些关键词：
+  - `>>`（禁止说明）
+  - `data-v-`
+  - `key`
+  - `give_up_keys`
+  - `唯一`
+- [ ] 测试：`result_schema()` 能被 `to_strict_schema` 处理
+
+**验收**：两条测试通过
+
+---
+
+#### T5-4 提示词的 trap 说明与轮次差异
+
+- [ ] `build_user_prompt(elements, *, turn: int, feedback: dict | None) -> str`：
+  - `turn == 0`：完整 evidence JSON
+  - `turn > 0`：**只含失败条目** + 上一轮 feedback
+- [ ] 测试：
+  - turn 0 的 prompt 含全部 30 个 key
+  - turn 1 的 prompt 只含失败的 3 个 key
+  - turn 1 的 prompt 含 `candidates`
+
+**验收**：三条测试通过
+
+---
+
+### 第三层：evidence
+
+#### T5-5 实现 `build_region_evidence()`
+
+- [ ] 新建 `services_ai_evidence.py`
+- [ ] 流程（**薄层，不重复投影**）：
+  1. `resolve_archive_context(page_key, archive_key)` → ref
+  2. `services.build_view(mode="interactive")` + `view_to_dict()`
+  3. 按 `region.sel` 在 DomTree 上求子树，用 `path` 前缀过滤块内元素
+  4. merge 前端传来的 `frontend_candidates` / `identity_sel`
+  5. 附 `trap`（来自 M1 `compute_traps`，只带 `hits>1` 的）
+- [ ] 返回 `Evidence` dataclass
+- [ ] 测试：mock `build_view`，断言**它被调用且未被重写**
+  （这是防"重写已有能力"的关键测试）
+
+**验收**：测试通过，断言 `build_view` 调用次数 == 1
+
+---
+
+#### T5-6 接截图（复用 `services_shot` + `services_ai_vision`）
+
+- [ ] 用 `services_shot.render(archive_key, region_id, box, manifest)` 拿 PNG
+- [ ] 传给 `services_ai_vision.attach(..., frame_source=static_source(shot))`
+- [ ] 渲染器不可用 → 不失败，`warnings` 里记一条
+- [ ] `no_image=True` 时跳过
+- [ ] 测试：mock 渲染器返回 None → 有 warning、流程继续
+
+**验收**：测试通过
+
+---
+
+### 第四层：工具与编排
+
+#### T5-7 实现 `check_selectors` 工具
+
+- [ ] 新建 `services_ai_tools.py`
+- [ ] `CHECK_SELECTORS: ToolSpec`（**只有这一个工具**）
+- [ ] `make_check_selectors(tree, targets) -> Callable[[dict], dict]`：
+  - 输入 `{"checks": [{"key","selector"}]}`
+  - 逐条 `classify_selector` → 黑名单检查 → 语义判定
+  - 返回 `{"results": [...], "passed": N}`
+- [ ] 复用 M1 的 `feedback_for()`
+- [ ] 测试：
+  - 3 条全 hit → `passed == 3`
+  - 含 multi → 返回 `candidates`
+  - 含 wrong_target → 返回 `you_matched` + `target_is`
+  - 含 `>>` → `invalid_syntax`
+
+**验收**：四条测试通过
+
+---
+
+#### T5-8 实现 `run_tool_loop()`
+
+```python
+def run_tool_loop(batch, tree, targets, *, provider, max_turns=4) -> dict:
+    """返回 {final, turns, trace, usage, unverified_keys, stop_reason}"""
+```
+
+- [ ] **四个必须点**：
+  1. 每轮只把 `failed` 推进下一轮（已 hit 的**锁定**）
+  2. 停止由**服务端**判（`passed == len(pending)`），不听模型自述
+  3. `max_turns` 是硬闸
+  4. `give_up_keys` 从 pending 移除
+- [ ] 测试：
+  - 2 轮全 hit → `turns==2`、`stop_reason=="all_hit"`
+  - 4 轮仍失败 → `turns==4`、`stop_reason=="max_turns"`、`unverified_keys` 正确
+  - 第 2 轮 prompt **不含**已通过的 key
+  - `give_up_keys` 生效
+  - 模型说"完成了"但校验不过 → **继续循环**（不采信）
+
+**验收**：五条测试通过
+
+---
+
+#### T5-9 实现 `suggest_region()` 主流程
+
+- [ ] 新建 `services_ai_suggest.py`
+- [ ] 流程：
+  1. `resolve_archive_context` → ref
+  2. 建 DomTree（**一次**）
+  3. 每元素 `identity_sel` → target 节点
+  4. `compute_traps` → traps
+  5. `build_region_evidence`
+  6. 分批（30/批）→ `run_tool_loop`
+  7. 逐条 `classify` → 黑名单 → 语义 → `confidence_of`
+  8. `write_partition`
+- [ ] 错误处理：
+  - `no_source_trace` → 409
+  - `region_not_found` / `region_ambiguous` → 409
+  - `no_elements` → 409
+- [ ] 测试：mock provider，跑通全流程
+- [ ] 测试：建树只调用**一次**（断言计数器）
+
+**验收**：两条测试通过
+
+---
+
+#### T5-10 分批与截断减半
+
+- [ ] 元素 >30 时分批，批间**串行**
+- [ ] 遇 `truncated` → 批量减半重试（最多 2 次：30→15→8）
+- [ ] 单批失败不中断其他批
+- [ ] 测试：
+  - 65 元素 → 3 批
+  - 第 1 批 truncated → 拆成 15+15 重试
+
+**验收**：两条测试通过
+
+---
+
+#### T5-11 响应组装与失败可见
+
+- [ ] 返回结构含：`written` / `requested` / `batches` / `turns` /
+  `stop_reason` / `usage` / `items` / `rejected` / `missing` /
+  `gave_up` / `unverified` / `warnings`
+- [ ] **`requested` 必须给**（否则看不出丢了多少）
+- [ ] `written + len(rejected) + len(gave_up) + len(unverified) == requested`
+- [ ] 测试：断言这个等式
+
+**验收**：测试通过
+
+---
+
+#### T5-12 实现 `routes_ai.py` 的 4 个端点
+
+- [ ] `POST /api/ai/suggest/region`
+- [ ] `GET /api/ai/suggestions`
+- [ ] `DELETE /api/ai/suggestions`
+- [ ] `GET /api/ai/config`
+- [ ] Pydantic 请求体校验（`elements` 1..300、`key` 批内唯一、`identity_sel` ≤500）
+- [ ] 错误形状：`{"error": "...", "detail": "..."}` 顶层展平
+- [ ] 测试：每个端点至少一正一反
+
+**验收**：四条端点各有正反测试
+
+---
+
+#### T5-13 统一 503 中间件
+
+- [ ] `TRACEVIEW_AI_PROVIDER=none` 时，除 `/config` 外全部 503
+- [ ] **用中间件**（早于 body 校验）→ 非法请求也是 503 而非 422
+- [ ] 路径判定：`path == "/api/ai" or path.startswith("/api/ai/")`
+  （避免 `/api/aifoo` 误判）
+- [ ] 测试：
+  - 关闭时 `suggest` → 503
+  - 关闭时 `config` → 200
+  - 关闭时**非法 body** 的 `suggest` → **503**（不是 422）
+
+**验收**：三条测试通过，第三条是关键
+
+---
+
+#### T5-14 在 `app.py` 挂路由
+
+- [ ] `app.include_router(routes_ai.router)`
+- [ ] 顺序：放在既有 router 之后、oauth 之前
+- [ ] 测试：`create_app()` 后路由表含 4 个 `/api/ai/*`
+- [ ] 回归测试：既有 15 条路由仍在
+
+**验收**：测试通过
+
+---
+
+#### T5-15 质量门禁
+
+- [ ] `mypy` 所有新增文件 → 0 error
+- [ ] `ruff check` → 0 error
+- [ ] `pytest tests/ -q` → 全绿
+- [ ] `pytest -q` → 560+ passed，无回归
+
+**验收**：四条全过
+
+---
+
+## 🔍 复核门禁（subagent）
+
+```
+你是独立复核者。复核 M5 的全部新增文件：
+- traceview/api/services_ai_contract.py（新增的两个模型）
+- traceview/api/services_ai_prompts.py
+- traceview/api/services_ai_evidence.py
+- traceview/api/services_ai_tools.py
+- traceview/api/services_ai_suggest.py
+- traceview/api/routes_ai.py
+
+必读：
+- rebuild/docs/vibe/proposal.md
+- rebuild/docs/vibe/high-level-design.md
+- rebuild/docs/ai-locator-v3-plan.md（§6A.3 循环、§6.0 结构校验、§11 接口）
+
+必须实际验证：
+1. 多轮循环是否真的生效？写一个 mock provider：
+   - 第 1 轮返回 27 好 + 3 个会 multi 的 selector
+   - 第 2 轮返回 3 个好 selector
+   断言 turns==2，且最终 30 条全 hit。
+2. 服务端判停：mock 模型返回"我完成了"但 selector 仍不过，
+   确认循环**继续**而不是停。
+3. give_up_keys 生效：mock 返回 give_up_keys，确认该 key 不再进下一轮。
+4. 轮数硬闸：mock 每轮都返回错误 selector，确认 4 轮后停，
+   且 unverified_keys 正确。
+5. 只推失败：检查第 2 轮的 prompt，确认**不包含**已通过的 key。
+6. requested 等式：written + rejected + gave_up + unverified == requested。
+   构造一个场景验证。
+7. 503 中间件：设置 TRACEVIEW_AI_PROVIDER=none，确认
+   - suggest 返回 503
+   - **非法 body 的 suggest 也返回 503**（不是 422）
+8. 是否重写了已有能力？grep 代码看有没有自己实现投影/切块，
+   而应该复用 build_view。
+9. mypy / ruff 自己跑。
+
+返回 PASS / NEEDS_FIX / BLOCKED。
+不要改代码。
+```
+
+**门禁规则**：PASS → 进 M6；NEEDS_FIX → 修复重审（最多 2 轮）。
