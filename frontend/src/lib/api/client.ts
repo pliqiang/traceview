@@ -525,44 +525,4 @@ export const api = {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ url, original_name: originalName }),
     }),
-
-  // -------------------------------------------------------------------------
-  // AI 定位辅助生成。四个层级共用同一套「提案 → 人审批 → 落库」流程，
-  // 差别只在分析入口与分析范围。★ 不重试：这些是写提案的操作，失败重开
-  // 一屏比静默重试更诚实（与 client.ts 文件头「不重试」的约定一致）。
-  // -------------------------------------------------------------------------
-
-  /** 提案列表（页面级）。四层级产出的提案都落在同一页的 proposals.json。 */
-  aiProposals: (pageKey: string, status = "", limit = 50) =>
-    request<import("./types").ProposalList>(
-      `/api/ai/proposals?page_key=${encodeURIComponent(pageKey)}` +
-        `&status=${encodeURIComponent(status)}&limit=${limit}`,
-    ),
-
-  aiProposal: (pageKey: string, id: string) =>
-    request<import("./types").ProposalItem>(
-      `/api/ai/proposals/${encodeURIComponent(id)}?page_key=${encodeURIComponent(pageKey)}`,
-    ),
-
-  aiApprove: (pageKey: string, id: string, decidedBy = "human") =>
-    request<import("./types").DecideResult>(
-      `/api/ai/proposals/${encodeURIComponent(id)}/approve?page_key=${encodeURIComponent(pageKey)}`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ decided_by: decidedBy }),
-      },
-    ),
-
-  aiReject: (pageKey: string, id: string, decidedBy = "human") =>
-    request<{ item: import("./types").ProposalItem }>(
-      `/api/ai/proposals/${encodeURIComponent(id)}/reject?page_key=${encodeURIComponent(pageKey)}`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ decided_by: decidedBy }),
-      },
-    ),
-
-  aiConfig: () => request<import("./types").AiConfig>("/api/ai/config"),
 };

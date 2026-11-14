@@ -164,17 +164,6 @@ def page_locators(page_key: str) -> Path:
     return page_dir(page_key) / "locators.json"
 
 
-def page_proposals(page_key: str) -> Path:
-    """URL 级 AI 定位提案（``proposals/1``）。
-
-    与 ``page_meta`` / ``page_regions`` / ``page_locators`` 并列：**不建表**，
-    文件 + ``os.replace`` 原子写。状态机住在这里，locator 上只留来源
-    （``actor="ai"`` / ``proposal_id`` / ``decided_by`` / ``decided_at``）——
-    给 locator 加 ``status`` 会让"AI 提过、人又改过"出现两套打架的状态。
-    """
-    return page_dir(page_key) / "proposals.json"
-
-
 def archive_resources_dir(archive_key: str) -> Path:
     return archive_dir(archive_key) / "resources"
 

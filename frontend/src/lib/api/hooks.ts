@@ -31,16 +31,6 @@ export const keys = {
     ["page-regions", pageKey, archiveKey] as const,
   pageElements: (pageKey: string) => ["page-elements", pageKey] as const,
   /**
-   * AI 提案是**页面级**的（proposals.json 每页一份），与"当前看哪一屏"无关。
-   *
-   * ★ key 里**不带 archiveKey**（照 pageElements 的惯例，§12 P3-2）：
-   *   带上会让切快照时误以为提案变了、白拉一次；而提案状态机根本不随
-   *   快照变化。批准/拒绝后要失效的是这个 key 与 pageElements —— 后者
-   *   因为 merge 会写进 locators/2，不失效列表就还显示旧的。
-   */
-  proposals: (pageKey: string, status = "") =>
-    status ? (["proposals", pageKey, status] as const) : (["proposals", pageKey] as const),
-  /**
    * 定位失效检测。
    *
    * ★ key 里带 `archiveKey`：检测结果是"在这些条 vs **这一份快照**"的关系，
@@ -480,59 +470,5 @@ export function useDeleteElement() {
       qc.setQueryData(keys.pageElements(v.pageKey), data);
       void qc.invalidateQueries({ queryKey: keys.pageTree() });
     },
-  });
-}
-
-// ---------------------------------------------------------------------------
-// AI 定位提案（§9 / §12 P3）
-// ---------------------------------------------------------------------------
-
-/**
- * 提案列表。staleTime 0：批准/拒绝/新分析后必须立刻看到状态变化。
- *
- * ★ 不按层级区分：四个层级（trace 包 / DOM 页面 / 切块 / 单元素）产出的
- *   提案都落在同一页的 `proposals.json`，所以在同一个列表里统一审批。
- */
-export function useProposals(pageKey: string, status = "", enabled = true) {
-  return useQuery({
-    queryKey: keys.proposals(pageKey, status),
-    queryFn: () => api.aiProposals(pageKey, status),
-    enabled: enabled && pageKey !== "",
-    staleTime: 0,
-  });
-}
-
-/**
- * 批准 / 拒绝后要失效的查询。
- *
- * - `keys.proposals`：状态机变了。
- * - `keys.pageElements`：`single`/`multi` 的批准会 merge 进 `locators/2`。
- * - `keys.pageRegions`：**`kind=region` 的批准写的是 `regions/2`**。
- *   漏掉这一条，批准后切块面板里看不到新块 —— 用户会以为"批了却没生效"，
- *   而实际上块已经落盘。region 查询的 key 带 `archiveKey`，所以按前缀
- *   批量失效该页的所有快照视角。
- * - `keys.pageTree`：计数投影在 `page.json` 的 manifest 镜像里。
- */
-function invalidateAfterDecision(qc: ReturnType<typeof useQueryClient>, pageKey: string) {
-  void qc.invalidateQueries({ queryKey: ["proposals", pageKey] });
-  void qc.invalidateQueries({ queryKey: keys.pageElements(pageKey) });
-  // 前缀匹配：pageRegions 的 key 是 ["page-regions", pageKey, archiveKey]
-  void qc.invalidateQueries({ queryKey: ["page-regions", pageKey] });
-  void qc.invalidateQueries({ queryKey: keys.pageTree() });
-}
-
-export function useApproveProposal() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (v: { pageKey: string; id: string }) => api.aiApprove(v.pageKey, v.id),
-    onSuccess: (_data, v) => invalidateAfterDecision(qc, v.pageKey),
-  });
-}
-
-export function useRejectProposal() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (v: { pageKey: string; id: string }) => api.aiReject(v.pageKey, v.id),
-    onSuccess: (_data, v) => invalidateAfterDecision(qc, v.pageKey),
   });
 }

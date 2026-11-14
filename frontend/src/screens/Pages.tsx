@@ -8,7 +8,6 @@ import {
   Eye,
   Globe,
   Link2,
-  Sparkles,
   PencilRuler,
   Plus,
   SquareDashed,
@@ -17,7 +16,6 @@ import {
 
 import { Shell } from "@/components/Shell";
 import { AddSnapshotDialog } from "@/components/pages/AddSnapshotDialog";
-import { AiProposalsPanel } from "@/components/pages/AiProposalsPanel";
 import { ArchiveCanvas } from "@/components/pages/ArchiveCanvas";
 import { LocatorDetailPanel } from "@/components/pages/LocatorDetailPanel";
 import { LocatorOutline } from "@/components/pages/LocatorOutline";
@@ -318,8 +316,6 @@ export function Pages() {
   const [showRegionList, setShowRegionList] = useState(true);
   const [showLocators, setShowLocators] = useState(true);
   const [showDetail, setShowDetail] = useState(false);
-  /** AI 提案是页面级的独立侧栏（§12 P3-1）：不塞进定位详情，也不占三列开关。 */
-  const [showAiProposals, setShowAiProposals] = useState(false);
   /**
    * 两个浮动面板的位置 —— **受控**，由这里持有。
    *
@@ -2068,20 +2064,6 @@ export function Pages() {
                       </button>
                     ))}
                   </div>
-                  {/* AI 提案：页面级的独立侧栏，不与「切块/定位/详情」三列混在一起 */}
-                  <button
-                    type="button"
-                    onClick={() => setShowAiProposals((v) => !v)}
-                    className={
-                      "flex items-center gap-1 rounded px-1.5 py-0.5 text-2xs transition-colors " +
-                      (showAiProposals
-                        ? "bg-accent text-foreground"
-                        : "text-faint-foreground hover:bg-accent hover:text-foreground")
-                    }
-                    title={showAiProposals ? "收起「AI 提案」" : "展开「AI 提案」，查看并审批 AI 结论"}
-                  >
-                    <Sparkles className="h-3 w-3" /> AI 提案
-                  </button>
                   {/*
                     ★ 区块指示器整块是一个**跳转入口**，不再是翻页器。
 
@@ -2733,20 +2715,6 @@ export function Pages() {
                   </MovablePanel>
                 ) : null}
 
-                {/*
-                  AI 提案：页面级独立侧栏（§12 P3-1）。
-                  ★ 不塞进 LocatorDetailPanel：那个已 1600+ 行、承担模板诊断，
-                    再放一个审批状态机会变成第二个巨石（§15 明确不做）。
-                  ★ 只在 pageKey 有值时渲染：没选中页面就没有"这一页的提案"。
-                */}
-                {showAiProposals && pageKey ? (
-                  <aside className="flex w-[260px] shrink-0 flex-col border-l border-border bg-card">
-                    <AiProposalsPanel
-                      pageKey={pageKey}
-                      onClose={() => setShowAiProposals(false)}
-                    />
-                  </aside>
-                ) : null}
               </div>
 
               {/* 状态栏高度固定：标注提示复用这一行而不是再插一行 ——
