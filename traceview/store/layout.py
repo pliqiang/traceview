@@ -164,6 +164,26 @@ def page_locators(page_key: str) -> Path:
     return page_dir(page_key) / "locators.json"
 
 
+def page_suggestions(page_key: str) -> Path:
+    """AI 定位候选的**非正式层**（``ai-suggestions/1``）。
+
+    与同目录另外两份文件的分工：
+
+    - ``page_locators``（``locators.json``）是**正式保存**的定位：人点保存才写，
+      是"这个元素怎么找"的权威答案；
+    - 本函数指向的 ``ai_suggestions.json`` 是 AI 的**待审候选**：模型跑完就落盘，
+      用户尚未认可，因此**必须独立成文件**。上一版把 AI 候选塞进正式数据里，
+      结果"未审"和"已存"两套状态互相污染，整层被推翻重做；
+    - 曾有过 ``page_proposals``（``proposals/1`` 审批状态机），已随提案层移除；
+      AI 候选现在只以本文件为准，不再有第二份状态。
+
+    ★ 这三个文件**并存**而不是合并：读 ``locators.json`` 的路径不该看见
+      未审候选，反之亦然。所以本函数返回的是一个**独立文件**，任何写入
+      都不得顺手改 ``locators.json``。
+    """
+    return page_dir(page_key) / "ai_suggestions.json"
+
+
 def archive_resources_dir(archive_key: str) -> Path:
     return archive_dir(archive_key) / "resources"
 
