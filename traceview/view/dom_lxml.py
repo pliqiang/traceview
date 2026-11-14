@@ -578,16 +578,21 @@ def compute_traps(
       ``[(key, element)]``，键原样回填。
 
     ★ 命中数走 :meth:`DomTree.counts` 的计数索引，不逐条 ``cssselect``。
-      真实交互元素（``build_view`` 的 58 个）逐条求值是 178 次 ``cssselect``
-      ≈ 84 ms；索引一次 11 ms + 每次 O(1)，整批降到 ≈ 2 ms。差别不是微优化：
+      索引一次约 11 ms + 每次 O(1) 查询；这与「逐条求值」相比不是微优化 ——
       ``build_view`` 本身只要 76 ms，陷阱探测不能比它还贵。
 
-    实测（归档 ``4c9bc87e153fee76``）：58 个真实交互元素判出 43 条陷阱
-    （74%），耗时 ≈ 2 ms；60 个文档顺序取样判出 21–31 条（样本以 SVG 为主，
-    多是 ``nth`` 撞车）。11 个带 title 的 ``div.file-name`` **全部**判出
-    ``tag.class`` 撞车（``div.file-name`` 命中 11 个）、可用属性都是
-    ``["title"]``；唯一的例外是表头 ``div.file-colum-title``（无 title），
-    它的撞车模式是 ``div.file-colum-title``（命中 3 个）。
+    实测（归档 ``4c9bc87e153fee76``，三种 60 元素取样，各 7 次取中位）：
+
+    - 文档前 60 个元素：**0.31 ms**（21/60 判出陷阱）
+    - 随机 60 个元素：  **0.50 ms**（29/60）
+    - 属性/token 最多的 60 个：**6.83 ms**（55/60）
+    - 冷路径（每次都新建树、索引在建树后首次构建）：**约 94 ms**
+
+    11 个带 title 的 ``div.file-name`` **全部**判出 ``tag.class`` 撞车
+    （``div.file-name`` 命中 11 个）、可用属性都是 ``["title"]``；唯一的例外是
+    表头 ``div.file-colum-title``（无 title），它的撞车模式是
+    ``div.file-colum-title``（命中 3 个），``use`` 回落到
+    ``div[class="file-colum-title file-name"]``（见 :func:`usable_anchors`）。
     """
     out: dict[str, dict[str, Any]] = {}
     for key, el in _keyed(elements):
@@ -616,19 +621,21 @@ def usable_anchors(tree: DomTree, el: Any) -> list[str]:
     ★ 为什么不能只返回 :func:`distinguishing_attrs`：
 
       ``distinguishing_attrs`` 只看 :data:`ATTR_PRIORITY` 里的 11 个属性。
-      但 ``patterns_of`` 算出的 ``tag.2class`` / ``class`` 模式**经常是唯一的**，
-      而 ``class`` 是复合值、天然不在 ``ATTR_PRIORITY`` 里。
+      但元素的 **class 完整值**经常唯一，而 ``class`` 是复合值、天然不在
+      ``ATTR_PRIORITY`` 里。
 
-      实测（归档 ``4c9bc87e153fee76``，2529 个元素）：``use`` 为空且有陷阱的
-      元素有 **979 个**，其中 **82 个**的 class 组合唯一命中且就是目标自己：
+      实测（归档 ``4c9bc87e153fee76``，2529 个元素全量）：``use`` 为空且有陷阱的
+      元素有 **897 个**（其中 589 个没有 class、308 个 class 不唯一），
+      有 **82 个**的 class 值唯一命中且就是目标自己：
 
-          <div class='body-right'>  撞车 div:nth-of-type(2) 命中 74
-                                    现成唯一锚点 div.body-right
-          <span class='go-back'>    撞车 span:nth-of-type(1) 命中 87
-                                    现成唯一锚点 span.go-back
+          <div class='body-right'>            撞车 div:nth-of-type(2) 命中 74
+                                              现成唯一锚点 div[class="body-right"]
+          <span class='go-back'>              撞车 span:nth-of-type(1) 命中 87
+                                              现成唯一锚点 span[class="go-back"]
           <div class='file-colum-title file-name'>
-                                    撞车 div.file-colum-title 命中 3
-                                    现成唯一锚点 div.file-colum-title.file-name
+                                              撞车 div.file-colum-title 命中 3
+                                              现成唯一锚点
+                                              div[class="file-colum-title file-name"]
 
       只返回 ``distinguishing_attrs`` 等于告诉模型「你撞了 74 个」却不告诉它
       「你手上的 ``body-right`` 是唯一的」。这正是任务书为 ``placeholder``
@@ -637,8 +644,20 @@ def usable_anchors(tree: DomTree, el: Any) -> list[str]:
     ★ 返回格式：纯属性名（``"title"``）与可直接照抄的模式串
       （``'div[class="a b"]'``）混排。调用方（M5 的提示词）两者都能直接展示。
 
-    ★ 顺序：先 ``distinguishing_attrs``（高优先级属性），再唯一 class 模式
-      （双 token 组合 → 单 token → 完整 class 值），去重保序。
+    ★ 只有两条路径，**不做** ``tag.a`` / ``tag.a.b`` 这类单 token 与双 token
+      组合。原因是它们与「完整 class 值」严格冗余：
+
+      ``tag[class="a b"]`` 是**最严格**的 class 匹配（要求 class 值完全相等）。
+      它若不唯一，则至少有两个元素带完全相同的 class 值 —— 那两个元素同样都
+      含 ``a``、也都含 ``a b``，所以 ``tag.a`` / ``tag.a.b`` **必然**也不唯一
+      （匹配条件更宽）。反向扫描全页 2529 个元素验证：单 token 唯一但完整值
+      不唯一的有 **0 个**，双 token 同一口径也是 **0 个**。
+
+      所以这两条分支永远产不出「完整 class 值」拿不到的东西，只会把 ``use``
+      撑长。实测冗余量（只统计**有陷阱**的元素，那才是 ``use`` 真正被算的
+      范围，共 451 个带 class）：单 token 分支产出 120 条、双 token 分支产出
+      123 条（其中 50 条的两个 token 各自已唯一 —— 连双 token 分支本身都是
+      多余的），合计 243 条锚点全部与保留的完整 class 值锚点重复。
     """
     out: list[str] = list(distinguishing_attrs(tree, el))
     seen = set(out)
@@ -647,40 +666,10 @@ def usable_anchors(tree: DomTree, el: Any) -> list[str]:
     if not tag:
         return out
 
-    counts = tree.counts()
-    tag_class = counts.get("tag_class") or {}
-    class_only = counts.get("class") or {}
-
-    toks = list(dict.fromkeys(str(el.get("class") or "").split()))
-
-    # 1) 双 token 组合（`tag.a.b`）：基础类 + 修饰类，通常最稳
-    for i, a in enumerate(toks):
-        for b in toks[i + 1 :]:
-            for pair in ((a, b), (b, a)):
-                if tag_class.get((tag, pair[0]), 0) == 1 and _pair_unique(
-                    tree, tag, pair
-                ):
-                    sel = f"{tag}.{pair[0]}.{pair[1]}"
-                    if sel not in seen:
-                        seen.add(sel)
-                        out.append(sel)
-
-    # 2) 单 token（`tag.tok`，其次是裸 `.tok`）
-    for tok in toks:
-        if tag_class.get((tag, tok), 0) == 1:
-            sel = f"{tag}.{tok}"
-            if sel not in seen:
-                seen.add(sel)
-                out.append(sel)
-        elif class_only.get(tok, 0) == 1:
-            sel = f".{tok}"
-            if sel not in seen:
-                seen.add(sel)
-                out.append(sel)
-
-    # 3) 完整 class 值（`tag[class="a b"]`）：最精确，能命中就一定能用
+    # 完整 class 值（`tag[class="a b"]`）：最精确，能命中就一定能用
     full = el.get("class")
     if full:
+        counts = tree.counts()
         key = (tag, "class", str(full))
         if (counts.get("tag_attr") or {}).get(key, 0) == 1:
             sel = _attr_selector(tag, "class", str(full))
@@ -689,15 +678,6 @@ def usable_anchors(tree: DomTree, el: Any) -> list[str]:
                 out.append(sel)
 
     return out
-
-
-def _pair_unique(tree: DomTree, tag: str, pair: tuple[str, str]) -> bool:
-    """``tag.a.b`` 是否唯一命中（回落到真实求值，组合计数索引里没有）。"""
-    try:
-        hits = tree.css(f"{tag}.{pair[0]}.{pair[1]}")
-    except Exception:  # noqa: BLE001 —— 见 _safe_css：单条失败只影响这条
-        return False
-    return hits is not None and len(hits) == 1
 
 
 def _safe_css(tree: DomTree, selector: str) -> list[Any] | None:

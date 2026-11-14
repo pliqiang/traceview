@@ -654,23 +654,27 @@ def test_traps_use_empty_only_when_no_unique_attr(real_tree: DomTree) -> None:
 
 
 def test_header_div_use_falls_back_to_unique_class(real_tree: DomTree) -> None:
-    """契约：``ATTR_PRIORITY`` 里没有唯一属性时，``use`` 必须回落到唯一 class。
+    """契约：``ATTR_PRIORITY`` 里没有唯一属性时，``use`` 必须回落到唯一 class 值。
 
     第一个 ``div.file-name`` 是表头（text=「文件名」），属性只有
     ``{data-v-932e8ecc: '', data-auto: 'click', class: 'file-colum-title file-name'}``
     —— ``data-auto="click"`` 在页面上命中 23 个，所以
     :func:`distinguishing_attrs` 返回 ``[]``。
 
-    ★ 但它并非「没有可用锚点」：``div.file-colum-title.file-name`` 唯一命中
-      且就是它自己（实测 ``len(css(...)) == 1``）。
+    ★ 但它并非「没有可用锚点」：``div[class="file-colum-title file-name"]``
+      唯一命中且就是它自己（实测 ``len(css(...)) == 1``）。
 
     ★ 这是**曾经的缺陷**：``use`` 只取 ``distinguishing_attrs``，于是这样的
-      元素被告知「你撞了 3 个」却不被告知「你的两个 class 组合是唯一的」。
-      全页实测 979 个 ``use`` 为空的元素里有 82 个属于这种情况。
+      元素被告知「你撞了 3 个」却不被告知「你的完整 class 值是唯一的」。
+      全页实测 897 个 ``use`` 为空的元素里有 82 个属于这种情况。
 
     ★ 本条测试同时钉住两件事：
       1. ``ATTR_PRIORITY`` 里确实没有唯一属性（否则回落逻辑就没被验证到）
       2. ``use`` 里确实出现了那条唯一 class 模式，且它真能唯一命中
+
+    ★ 注意回落的形态是 ``tag[class="..."]``，**不是** ``div.a.b``。
+      两者在本页对表头都唯一，但只有前者对「完整 class 值」成立 ——
+      ``tag.a.b`` 与它严格冗余，已从实现里删除（见 ``usable_anchors``）。
     """
     divs = real_tree.css("div.file-name") or []
     header = divs[0]
@@ -688,12 +692,97 @@ def test_header_div_use_falls_back_to_unique_class(real_tree: DomTree) -> None:
     # 契约：use 非空，且里面那条 class 模式真的唯一命中目标自己
     use = traps["e0"]["use"]
     assert use, "唯一 class 存在时 use 不能为空"
-    class_anchors = [u for u in use if "class=" in u or u.startswith(".")]
-    assert class_anchors, f"use 里应含 class 锚点，实际 {use!r}"
+    class_anchors = [u for u in use if "class=" in u]
+    assert class_anchors, f"use 里应含完整 class 值锚点，实际 {use!r}"
     for anchor in class_anchors:
         hits = real_tree.css(anchor) or []
         assert len(hits) == 1, f"{anchor} 应唯一命中，实际 {len(hits)} 个"
         assert hits[0] is header, f"{anchor} 命中的不是目标元素"
+
+
+def test_usable_anchors_has_no_redundant_class_forms(real_tree: DomTree) -> None:
+    """契约：``use`` 里**不出现** ``tag.a`` / ``tag.a.b`` 这类冗余 class 形态。
+
+    ★ 为什么它们是冗余的（这条测试钉的是这个数学事实）：
+
+      ``tag[class="a b"]`` 是**最严格**的 class 匹配（要求 class 值完全相等）。
+      它若不唯一，则至少有两个元素带完全相同的 class 值 —— 那两个元素同样都
+      含 ``a``、也都含 ``a b``，于是 ``tag.a`` / ``tag.a.b`` **必然**也不唯一
+      （匹配条件更宽）。所以单/双 token 分支永远产不出完整 class 值拿不到的
+      东西，只会把 ``use`` 撑长。
+
+    ★ 反向扫描全页验证这条推理（下面循环就是）：不存在「单 token 或双 token
+      唯一、但完整 class 值不唯一」的元素。实测 0 个反例。
+    """
+    from traceview.view.dom_lxml import usable_anchors
+
+    counters = {"single_unique_but_full_not": 0, "pair_unique_but_full_not": 0}
+    for el in real_tree.root.iter():
+        tag = el.tag
+        if not isinstance(tag, str):
+            continue
+        cls = str(el.get("class") or "")
+        toks = list(dict.fromkeys(cls.split()))
+        if not toks:
+            continue
+        full_unique = len(real_tree.css(f'{tag}[class="{cls}"]') or []) == 1
+        if full_unique:
+            continue
+        for tok in toks:
+            if len(real_tree.css(f"{tag}.{tok}") or []) == 1:
+                counters["single_unique_but_full_not"] += 1
+                break
+        found_pair = False
+        for i, a in enumerate(toks):
+            for b in toks[i + 1:]:
+                if len(real_tree.css(f"{tag}.{a}.{b}") or []) == 1:
+                    found_pair = True
+        if found_pair:
+            counters["pair_unique_but_full_not"] += 1
+
+    assert counters["single_unique_but_full_not"] == 0, counters
+    assert counters["pair_unique_but_full_not"] == 0, counters
+
+    # 且实现里确实不再产出 `tag.a` / `tag.a.b` 形态的锚点：
+    # 每条锚点要么是纯属性名（在 ATTR_PRIORITY 里），要么是 `tag[...]` 模式。
+    from traceview.view.dom_lxml import ATTR_PRIORITY
+
+    for el in (real_tree.css("div.file-name") or [])[:3]:
+        for anchor in usable_anchors(real_tree, el):
+            is_attr = anchor in ATTR_PRIORITY
+            is_pattern = "[" in anchor and anchor.endswith("]")
+            assert is_attr or is_pattern, f"不该出现这种锚点形态：{anchor!r}"
+
+
+def test_usable_anchors_every_anchor_really_unique(real_tree: DomTree) -> None:
+    """契约：``use`` 里的每一条锚点都**真的唯一命中该元素**。
+
+    锚点有两类，分别校验：
+    - 纯属性名（``"title"``）：用计数索引查 ``(tag, attr, value)`` 命中数 == 1
+    - 模式串（``'div[class="a b"]'``）：真的跑一遍 ``css`` 并比身份
+
+    ★ 这是「零泄漏」的反向：正方向（``use`` 为空则确实没有唯一锚点）由
+      ``test_use_is_empty_only_when_truly_no_unique_anchor`` 覆盖；这里锁
+      **不编造** —— 给出一个不唯一的锚点比不给更糟，模型会照着它再错一轮。
+    """
+    from traceview.view.dom_lxml import usable_anchors
+
+    counts = real_tree.counts()
+    skip = {"html", "head", "meta", "script", "style", "link", "title", "body"}
+    sample = [el for el in real_tree.root.iter() if el.tag not in skip][:400]
+    checked = 0
+    for el in sample:
+        for anchor in usable_anchors(real_tree, el):
+            checked += 1
+            if "class=" in anchor:
+                hits = real_tree.css(anchor) or []
+                assert len(hits) == 1 and hits[0] is el, anchor
+            else:
+                value = el.get(anchor)
+                assert value is not None, (anchor, el.tag)
+                n = counts["tag_attr"].get((el.tag, anchor, str(value)), 0)
+                assert n == 1, (anchor, value, n)
+    assert checked > 0
 
 
 def test_did_you_mean_withheld_by_own_uniqueness_gate(real_tree: DomTree) -> None:
@@ -845,6 +934,9 @@ def test_use_is_empty_only_when_truly_no_unique_anchor(real_tree: DomTree) -> No
             )
         if checked >= 300:
             break
+
+
+def test_traps_are_found_for_ambiguous_class(real_tree: DomTree) -> None:
     """契约（T1-7 验收，真实数据）：11 个 ``div[title]`` 里 ≥10 个判出陷阱。
 
     ``div.file-name`` 命中 11 个就是最典型的撞车；撞了必须被事前告知模型。
