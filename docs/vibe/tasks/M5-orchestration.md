@@ -114,6 +114,69 @@ schema 错是模型没按格式给，重试也可能一样。
 
 ---
 
+## 上游四模块已交付的接口（盘点于 M4 完成后，直接用）
+
+### M1 `traceview/view/dom_lxml.py`
+
+```python
+DomTree                                  # 类，from_node_array(list) 建树
+classify_selector(tree, selector) -> (kind, hits|None)   # kind: css/xpath/invalid
+compute_traps(tree, elements) -> {key: {kind, naive, hits, use}}
+describe(nodes) -> [{text, attrs}]
+diagnose_miss(tree, target, selector) -> {kind, message, target_values, ...}
+distinguishing_attrs(tree, el) -> [attr_name]
+feedback_for(key, status, hits, target, *, selector="", tree=None) -> dict
+patterns_of(el) -> [(kind, pattern)]
+```
+
+### M2
+
+```python
+from traceview.view.confidence import confidence_of          # -> (score, basis, why)
+from traceview.view.selector_blacklist import selector_uses_blacklist  # -> bool
+```
+
+**必须的调用顺序：先校验、再打分。** 规则分不看命中数（`div.file-name` 得 70 分却命中 11 个）。
+所以流程是 `classify_selector` → 语义判定 → 只有通过的才调 `confidence_of`。
+
+### M3 `traceview/api/services_ai_suggest_store.py`
+
+```python
+read_suggestions(page_key) -> dict
+write_partition(page_key, archive_key, part) -> dict      # revision 自增
+read_partition(page_key, archive_key) -> dict | None
+merged_partition(page_key, archive_key) -> dict | None
+drop_item(page_key, archive_key, key) -> bool
+clear_partition(page_key, archive_key) -> bool
+empty_suggestions(page_key) -> dict
+page_lock(page_key) -> RLock
+```
+
+**★ 两个已知坑（M3 复核遗留）：**
+
+1. **分区细分键口径**：`merged_partition` 按 `archive_key:region_id` 聚合，但 v3 §5.4
+   示例把 `region_id` 放在 `by_archive[archive_key]` 内部。**必须先定死**（见文首「开工前必做的两件事」）。
+   若照 §5.4 把两个 region 写进同一键，第二次写会**整份覆盖**第一次。
+
+2. **`page_key` 不做白名单校验**。实测 `write_partition("../../escape", ...)` 会写到
+   数据根目录之外。**`routes_ai.py` 必须自建 `_safe(page_key)`**。
+
+### M4 `traceview/api/services_ai_provider.py`
+
+（见上文「M4 已交付的接口契约」一节）
+
+### 归档 → node-array（现成，别自己写）
+
+```python
+from traceview.api import services_fingerprint as sf
+node_array = sf.load_html_for_archive(archive_key)     # 直接给 M1 建树用
+```
+
+实测：`load_html_for_archive("4c9bc87e153fee76")` 返回 node-array，
+`DomTree.from_node_array(...)` 建树 **0.08s**。
+
+---
+
 ## 任务清单
 
 ### 第一层：契约模型
