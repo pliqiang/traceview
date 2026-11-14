@@ -165,6 +165,21 @@ def drop_item(page_key: str, archive_key: str, key: str) -> bool: ...
 def clear_partition(page_key: str, archive_key: str) -> bool: ...
 ```
 
+**★ 分区细分键口径（M5 开工时裁决，2026-11-15）**
+
+`by_archive` 的键是**复合键** `f"{archive_key}:{region_id}"`（`PARTITION_SEP = ":"`）。
+`region_id` **不**放进分区值内部，即**不**采用 v3 §5.4 示例的写法。
+
+理由：`write_partition` 是「读整份 → 赋一个键 → 整份覆盖」，
+「同归档二次覆盖」是 `tests/test_ai_suggest_store.py` 钉死的既有行为。
+照 §5.4 把两个 region 写进同一个 `archive_key` 键，第二次写会**整份覆盖**
+第一次，r1 的候选**静默丢失**（无报错、无响应字段反映）。
+同时 M3 的 `merged_partition` / `drop_item` / `clear_partition` 全按
+`archive_key:` 前缀聚合，用纯 `archive_key` 会让多区聚合退化成单键。
+
+因此：写用 `write_partition(page_key, f"{archive_key}:{region_id}", part)`，
+读用 `merged_partition(page_key, archive_key)`（它按 `==` 与 `:` 前缀两路聚合）。
+
 ### 4.4 M4 模型协议层（改既有）
 
 ```python

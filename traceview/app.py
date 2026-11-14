@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 
 from traceview import __version__
 from traceview.api import (
+    routes_ai,
     routes_archives,
     routes_extension,
     routes_import,
@@ -25,6 +26,7 @@ from traceview.api import (
     routes_read,
 )
 from traceview.api.mcp import oauth as mcp_oauth
+from traceview.api.services_ai_contract import AIError
 from traceview.api.services_import import ImportRejected, TooLarge
 from traceview.model import AlreadyImporting, NotFound, ParseError
 from traceview.settings import get_settings
@@ -104,9 +106,22 @@ def create_app() -> FastAPI:
     #   "archives 先、pages 后"能让前者作为兜底存在。
     app.include_router(routes_pages.router)
     app.include_router(routes_extension.router)
+    # ★ /api/ai/* 放在既有 router 之后、oauth 之前：四件事的注册顺序无关
+    #   匹配（路径各不相同），但把它放在「业务 router 全部就位之后」能保证
+    #   `/api/ai/config` 不会被别的 prefix 抢走；oauth 的 consent 路由是
+    #   最后一块「人的界面」，AI 属于业务面，排在它前面。
+    app.include_router(routes_ai.router)
     app.include_router(routes_mcp.router)
     app.include_router(routes_mcp_config.router)
     app.include_router(mcp_oauth.consent_router(get_settings()))
+
+    # ------------------------------------------------------------------
+    # AI 总开关（§11.3 / T5-13）
+    # ------------------------------------------------------------------
+    # ★ 用中间件而不是端点内判断：中间件跑在路由与 body 校验**之前**，所以
+    #   AI 关闭时**非法 body 也拿到 503**。放在端点里做时 FastAPI 会先校验
+    #   body，非法请求变成 422 —— 前端会去改参数，而真相是"这台机器没有 AI"。
+    app.middleware("http")(routes_ai.ai_disabled_middleware)
 
     # ------------------------------------------------------------------
     # 异常映射
@@ -132,6 +147,15 @@ def create_app() -> FastAPI:
     @app.exception_handler(ParseError)
     async def _bad_zip(_req: Request, exc: ParseError):
         return JSONResponse(status_code=422, content={"error": "parse_error", "detail": str(exc)})
+
+    #: AI 的业务错误统一**展平**成 ``{"error", "detail"}``（§11.3 末句）。
+    #: 不走 ``HTTPException``：那会被 FastAPI 包成 ``{"detail": ...}``，
+    #: 前端拿不到机器码，只能按文本猜分支。
+    #: ★ ``add_exception_handler`` 的签名要求 ``Callable[[Request, Exception], ...]``，
+    #:   而 handler 收窄成 ``AIError`` —— 这是 Starlette 类型的经典窄化问题。
+    #:   ``type: ignore`` 比把 handler 签名放宽成 ``Exception`` 更好：放宽之后
+    #:   函数体里就得自己判类型，等于把类型安全换成注解好看。
+    app.add_exception_handler(AIError, routes_ai.ai_error_handler)  # type: ignore[arg-type]
 
     @app.get("/api/health")
     def health():

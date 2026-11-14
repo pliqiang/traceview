@@ -16,7 +16,30 @@
 
 ## ⚠️ 开工前必做的两件事（M3 复核遗留，会影响你的实现）
 
-### 1. 先定死 `archive_key` 细分键口径
+### 1. 已定死：分区键 = `f"{archive_key}:{region_id}"`（✅ 已裁决 2026-11-15）
+
+> **决定**：M5 一律用 `write_partition(page_key, f"{archive_key}:{region_id}", part)`。
+> `by_archive` 的键是**复合键**，`region_id` **不**放进分区值内部。
+>
+> **理由（决定性的一条）**：`write_partition` 是「读整份 → 赋值 `by_archive[key] = part`
+> → 整份覆盖」，而「同归档二次覆盖」是被 `tests/test_ai_suggest_store.py` 钉死的
+> 既有行为。若照 v3 §5.4 把 `region_id` 放进 `by_archive[archive_key]` **内部**，
+> 同一归档上分析第二个 region 时那次写会**整份覆盖**第一个 region 的分区，
+> r1 的候选**静默丢失** —— 没有任何报错、没有任何响应字段能反映。
+>
+> 另外两条支撑：
+> - M3 的 `merged_partition` / `drop_item` / `clear_partition` 全部按
+>   `PARTITION_SEP = ":"` 前缀聚合，用纯 `archive_key` 会让「该归档的所有分区」
+>   退化成单键，`merged_partition` 的多区聚合能力变成死代码；
+> - v3 §5.4 示例里的 `by_archive` 只有**一个**键，它没有展示同一归档第二个
+>   region 的写法 —— 示例本身没有覆盖这个场景，不构成口径依据。
+>
+> **代价**：`GET /api/ai/suggestions?archive_key=X` 必须走 `merged_partition`
+> （它按 `X` 与 `X:` 前缀聚合），不能直接 `read_partition`。已在
+> `routes_ai.py` 实现并在响应里回 `partition_keys`，让「这次写了哪个
+> region」可见。
+
+### 1. 原始问题记录（历史）
 
 M3 的 `merged_partition` 按 `archive_key:region_id` 聚合（`PARTITION_SEP = ":"`），
 但 `docs/ai-locator-v3-plan.md` §5.4 的示例把 `region_id` 放在

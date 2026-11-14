@@ -316,6 +316,61 @@ def clear_partition(page_key: str, archive_key: str) -> bool:
         return True
 
 
+# ---------------------------------------------------------------------------
+# 只读视图（M5 路由层用；**不改变任何既有行为**）
+# ---------------------------------------------------------------------------
+
+
+def partition_keys(by_archive: dict, archive_key: str) -> list[str]:
+    """该归档占用的分区键（含 ``archive_key`` 本身与 ``:region_id`` 细分）。
+
+    ★ 这是 :func:`_partition_keys` 的**公开**别名，存在理由是**可见性**：
+      M5 的分区键口径是 ``archive_key:region_id``（见
+      ``docs/vibe/tasks/M5-orchestration.md`` 文首），调用方必须能看见
+      "这次写了哪些 region"，否则"同一个归档被覆盖"这件事在响应里看不出来。
+      实现仍只有一份（直接委托），不引入第二套判据。
+    """
+    if not isinstance(by_archive, dict):
+        return []
+    return _partition_keys(by_archive, archive_key)
+
+
+def partition_index(by_archive: dict) -> list[dict]:
+    """``GET /api/ai/suggestions``（不给 archive）的分区索引：每个分区一行摘要。
+
+    ★ **不含 items 全文**：索引是给"这一页分析过哪些归档/块"用的，
+      把 300 条候选的全部字段塞进索引会让响应膨胀一个数量级，而调用方
+      拿到索引后必然还要按需拉某一份。``items`` 只给**条数**。
+    """
+    if not isinstance(by_archive, dict):
+        return []
+    rows: list[dict] = []
+    for key in sorted(by_archive):
+        part = by_archive.get(key)
+        if not isinstance(part, dict):
+            continue
+        archive_key, _, region_id = key.partition(PARTITION_SEP)
+        items = part.get("items")
+        unverified = part.get("unverified_items")
+        rows.append(
+            {
+                "partition_key": key,
+                "archive_key": archive_key,
+                "region_id": region_id or str(part.get("region_id") or ""),
+                "item_count": len(items) if isinstance(items, list) else 0,
+                "unverified_count": len(unverified) if isinstance(unverified, list) else 0,
+                "requested": part.get("requested"),
+                "written": part.get("written"),
+                "turns": part.get("turns"),
+                "stop_reason": part.get("stop_reason"),
+                "model": part.get("model"),
+                "analyzed_at": part.get("analyzed_at"),
+                "usage": part.get("usage"),
+            }
+        )
+    return rows
+
+
 __all__ = [
     "PARTITION_SEP",
     "SUGGESTIONS_VERSION",
@@ -323,6 +378,8 @@ __all__ = [
     "drop_item",
     "empty_suggestions",
     "merged_partition",
+    "partition_index",
+    "partition_keys",
     "read_partition",
     "read_suggestions",
     "write_partition",

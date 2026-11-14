@@ -1,0 +1,921 @@
+"""切块层（层级①）的**编排层**（``api/services_ai_suggest.py``，M5 / T5-8..T5-11）。
+
+一条请求从头到尾都在这里串起来::
+
+    归档 → 快照 ref → 建树（一次）→ 目标节点 → evidence
+      → 分批（30/批）→ run_tool_loop（≤4 轮）→ 逐条校验 → 算分 → 分区落盘 → 响应
+
+★ 五个必须遵守的语义（违反就是做错了）
+=====================================
+
+1. **``max_turns`` 时 ``ok=False`` 但 ``error=None``** —— 不是错误。
+   provider 的 ``ToolChatResult.ok`` 是「``error is None`` **且** ``final`` 非空」，
+   而轮数用尽时 ``final=None``，于是 ``ok=False``、``error=None``。
+   只按 ``ok`` 分流会把 max_turns 的部分成果全丢掉。本模块一律按
+   ``stop_reason`` 分流（见 :func:`_classify_result`）。
+
+2. **停止由服务端判定**（``passed == len(pending)``），不听模型自述。
+   模型说"我完成了"但校验不过 → 继续循环。
+
+3. **每轮只把失败推进下一轮**：已 ``hit`` 的立刻锁定，不会被模型改坏。
+
+4. **先校验、再打分**：``classify_selector`` → 黑名单 → 语义判定 → 只有通过的
+   才调 ``confidence_of``。规则分不看命中数（``div.file-name`` 得 70 分却命中 11 个）。
+
+5. **``give_up_keys`` 从 pending 移除**：允许模型主动退出，不在无解元素上死循环。
+
+★ 分区键口径（已裁决，见 ``docs/vibe/tasks/M5-orchestration.md`` 文首）
+=====================================================================
+分区键 = ``f"{archive_key}:{region_id}"``（``PARTITION_SEP``）。
+``region_id`` **不**放进分区值内部 —— ``write_partition`` 的「同归档二次覆盖」
+是被测试钉死的既有行为，照 v3 §5.4 示例写会让同一归档第二个 region 的写
+**整份覆盖**第一个，r1 的候选静默丢失。
+
+读侧一律用 ``merged_partition(page_key, archive_key)``（它按 ``==`` 与 ``:``
+前缀两路聚合）。
+
+★ 四个桶与 `requested` 等式（T5-11 的硬要求）
+============================================
+任务书要求 ``written + len(rejected) + len(gave_up) + len(unverified)
+== requested``，所以每个请求里的 key 必须**恰好落进一个桶**：
+
+| 桶 | 内容 |
+|---|---|
+| ``items``（written） | 唯一命中且命中目标的（``hit``） |
+| ``rejected`` | 明确错：``invalid_syntax`` / 黑名单 / ``miss`` / ``wrong_target`` / 目标节点求不到 |
+| ``gave_up`` | 模型主动放弃（``give_up_keys``） |
+| ``unverified`` | **轮数用尽仍未通过**：``multi``（命中多个）与从未给出候选的 |
+
+★ ``multi`` 为什么进 ``unverified`` 而不是 ``written``：v3 §5.3 说 ``multi``
+  「落盘标黄」，而任务书 T5-8 明文规定 ``unverified_keys`` = 轮数用尽时仍在
+  ``pending``（即 ``status != hit``）的 key。两者只有一种同时成立的方式：
+  把它**落盘**（``unverified_items`` 里保留真实的 ``status="multi"`` 与
+  ``hits``），但**计入 ``unverified`` 桶**。这样「落盘不丢部分成果」与
+  「``requested`` 等式」都成立，且前端拿到的是**事实**（命中 11 个），
+  不是"未校验"这种含糊话。
+  v3 §5.2 的示例本身算不平（27+2+1+1=31≠30），所以以任务书的等式为准。
+"""
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any, cast
+
+from traceview.api import services_ai_contract as contract
+from traceview.api import services_ai_evidence as evidence_mod
+from traceview.api import services_ai_prompts as prompts
+from traceview.api import services_ai_provider as provider_mod
+from traceview.api import services_ai_suggest_store as store
+from traceview.api import services_ai_tools as tools
+from traceview.api.services_ai_contract import AIError, SuggestItem
+from traceview.api.services_ai_provider import (
+    STOP_ALL_HIT,
+    STOP_ERROR,
+    STOP_MAX_TURNS,
+    ChatUsage,
+    ToolProvider,
+    ToolSpec,
+)
+from traceview.view.confidence import confidence_of
+from traceview.view.dom_lxml import DomTree, classify_selector
+from traceview.view.selector_blacklist import selector_uses_blacklist
+
+#: 单批元素数（§9）。30 × ~350B ≈ 10KB evidence；再大模型开始漏条。
+BATCH_SIZE = 30
+
+#: 单次请求最多批数（10 × 30 = 300，与 ``routes_ai`` 的 ``elements`` 上限一致）。
+MAX_BATCHES = 10
+
+#: 轮数硬闸（§6A.3.1）。4 轮 = 最多 4 次调用/批；超过收益递减、成本线性涨。
+MAX_TURNS = 4
+
+#: 一次 provider 调用内部允许走几次工具往返。
+#:
+#: ★ 与 :data:`MAX_TURNS` 不是同一个概念：``MAX_TURNS`` 是**外层**轮数
+#:   （每轮换一份 user prompt，服务端判停发生在轮与轮之间），这个是 provider
+#:   内部的**工具往返**。给 2 是刻意的：模型要先调 ``check_selectors`` 看结果、
+#:   再给最终答案，正好两步；给多了等于允许它在一轮里盲改多次，
+#:   而服务端判停用的是外层轮次，内部多烧的调用看不见。
+TOOL_TURNS = 2
+
+#: 截断减半的最大次数（§9.1：30 → 15 → 8，最多 2 次）。
+MAX_SPLITS = 2
+
+#: 单批超时（§9，与 provider 默认一致）。
+TIMEOUT_S = 120.0
+
+#: 落盘 ``level`` 字段。层级①就是 region。
+LEVEL_REGION = "region"
+
+#: 算通过（可写 ``confidence``）的两态：``hit`` 与 ``multi``。
+#:
+#: ★ ``multi`` 也算「有事实结论」：命中了几个是确定验出来的，规则分描述的是
+#:   「这个写法有多稳」，与命中数无关（§6.4）。但**只有 ``hit`` 能进
+#:   ``written``** —— 唯一性才是"可用定位"的门槛。``unverified`` 不打分。
+SCORED_STATUSES = frozenset({"hit", "multi"})
+
+#: 明确错、该进 ``rejected`` 的判定（不需要再试，模型给的就是错的）。
+REJECTED_STATUSES = frozenset({"invalid_syntax", "miss", "wrong_target"})
+
+
+def _now() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ---------------------------------------------------------------------------
+# T5-8：多轮 tool 循环
+# ---------------------------------------------------------------------------
+
+
+def run_tool_loop(
+    batch: list[dict],
+    tree: DomTree,
+    targets: dict[str, Any],
+    *,
+    provider: ToolProvider,
+    max_turns: int = MAX_TURNS,
+    block: dict | None = None,
+    tool_turns: int = TOOL_TURNS,
+    timeout: float = TIMEOUT_S,
+    tools_spec: list[ToolSpec] | None = None,
+) -> dict:
+    """对一批元素跑多轮 tool 循环。返回::
+
+        {final, turns, trace, usage, stop_reason,
+         unverified_keys, gave_up, accepted, attempts, verdicts,
+         missing, error, error_kind}
+
+    - ``accepted``：``{key: (SuggestItem, 第几轮命中)}`` —— 已 ``hit`` 的条目
+      **锁定**在这里，后续轮次再也不会改动它（语义 3）。
+    - ``verdicts``：``{key: 服务端最后一次判定}``（``status`` / ``hits`` /
+      ``same_target`` / ``rule``）。用**真树**在本轮判定时记下，供
+      :func:`_assemble` 直接分桶 —— 拼响应时不再需要 DOM，也就不可能
+      编出一个 DOM 结论来。
+    - ``attempts``：``{key: 最后一次候选}``（诊断用）。
+
+    四个控制点都在这个函数里，每一点都有独立测试
+    （``tests/test_ai_suggest_loop.py``）。
+    """
+    pending: list[dict] = list(batch)
+    trace: list[dict] = []
+    total = ChatUsage()
+    accepted: dict[str, tuple[SuggestItem, int]] = {}
+    verdicts: dict[str, dict] = {}
+    attempts: dict[str, SuggestItem] = {}
+    gave_up: list[str] = []
+    missing: set[str] = set()
+    feedback: dict | None = None
+    last_final: dict | None = None
+    turns = 0
+
+    if not pending:
+        return _loop_result(
+            final=None, turns=0, trace=[], usage=total, stop_reason=STOP_ALL_HIT,
+            unverified_keys=[], gave_up=[], accepted=accepted, verdicts=verdicts,
+            attempts=attempts, missing=missing,
+        )
+
+    spec_list = list(tools_spec or [tools.CHECK_SELECTORS])
+    run_tool = tools.make_run_tool(tree, targets)
+
+    for turn in range(max(1, int(max_turns))):
+        turns = turn + 1
+        user = prompts.build_user_prompt(pending, turn=turn, feedback=feedback, block=block)
+        result = provider.chat_with_tools(
+            system=prompts.SYSTEM_COVERAGE,
+            user=user,
+            tools=spec_list,
+            run_tool=run_tool,
+            max_turns=tool_turns,
+            timeout=timeout,
+        )
+        total = _add_usage(total, result.usage)
+
+        # ---- 语义 1：按 stop_reason 分流，不看 ok ----
+        kind = _classify_result(result)
+        if kind == STOP_ERROR:
+            # 真失败：上游/配置/截断。剩余 pending 全部 unverified（不丢）。
+            return _loop_result(
+                final=last_final, turns=turns, trace=trace, usage=total,
+                stop_reason=STOP_ERROR,
+                unverified_keys=[str(el.get("key") or "") for el in pending],
+                gave_up=gave_up, accepted=accepted, verdicts=verdicts,
+                attempts=attempts, missing=missing,
+                error=str(result.error or ""), error_kind=str(result.error_kind or ""),
+            )
+        if kind == STOP_MAX_TURNS:
+            # ★ 轮数用尽**不是错误**（``final`` 空、``error`` 也为空）。
+            #   本轮没有可比对的最终结果 → pending 不推进，外层继续下一轮。
+            trace.append({"turn": turn, "proposed": 0, "passed": 0,
+                          "note": "provider_tool_turns_exhausted"})
+            continue
+
+        final = result.final or {}
+        last_final = final
+        items, shape_bad, extras = _read_final(final, pending)
+
+        checks = [{"key": it.key, "selector": it.selector} for it in items]
+        check = tools.check_selectors({"checks": checks}, tree, targets)
+        rows = [r for r in check.get("results") or [] if isinstance(r, dict)]
+        passed = int(check.get("passed") or 0)
+
+        # ---- 语义 3：锁定本轮新通过的；已锁定的绝不覆盖 ----
+        proposed = {it.key for it in items}
+        newly = 0
+        for item in items:
+            row = _row_of(rows, item.key)
+            status = str(row.get("status") or "")
+            verdicts[item.key] = _verdict_of_row(row, status)
+            if status == tools.STATUS_HIT:
+                if item.key not in accepted:
+                    accepted[item.key] = (item, turns)
+                    newly += 1
+            else:
+                # 失败条的"最后一次尝试"用于诊断（已 hit 的不覆盖）
+                attempts[item.key] = item
+
+        # 模型漏条的 key：既没给候选，也不能假装它过了
+        absent = {str(el.get("key") or "") for el in pending} - proposed
+        missing |= absent
+
+        trace.append({
+            "turn": turn,
+            "proposed": len(items),
+            "passed": passed,
+            "newly_hit": newly,
+            "shape_bad": len(shape_bad),
+            "unknown_key": len(extras),
+            "absent": len(absent),
+            "usage": {"input_tokens": result.usage.input_tokens,
+                      "output_tokens": result.usage.output_tokens},
+        })
+
+        # ---- 语义 2：服务端判停（passed == len(pending)，不听模型自述）----
+        if passed == len(pending):
+            return _loop_result(
+                final=final, turns=turns, trace=trace, usage=total,
+                stop_reason=STOP_ALL_HIT, unverified_keys=[], gave_up=gave_up,
+                accepted=accepted, verdicts=verdicts, attempts=attempts,
+                missing=missing,
+            )
+
+        # ---- 语义 3（续）：只把失败推进下一轮 ----
+        failed = {str(r.get("key") or "") for r in rows
+                  if r.get("status") != tools.STATUS_HIT}
+        # 结构坏条 / 模型漏条也要留在 pending（否则它们静默消失）
+        failed |= {str(row.get("key") or "") for row in shape_bad if row.get("key")}
+        failed |= absent
+        feedback = {"results": rows, "shape_bad": shape_bad}
+
+        # ---- 语义 4：give_up_keys 从 pending 移除 ----
+        give_up = [k for k in contract.give_up_keys_of(final) if k not in accepted]
+        if give_up:
+            gave_up.extend(k for k in give_up if k not in gave_up)
+            trace.append({"turn": turn, "gave_up": sorted(give_up)})
+        give_up_set = set(gave_up)
+
+        pending = [
+            el for el in pending
+            if str(el.get("key") or "") in failed
+            and str(el.get("key") or "") not in give_up_set
+        ]
+        if not pending:
+            # 全部有结论（hit 或主动放弃）→ 停
+            return _loop_result(
+                final=final, turns=turns, trace=trace, usage=total,
+                stop_reason=STOP_ALL_HIT, unverified_keys=[], gave_up=gave_up,
+                accepted=accepted, verdicts=verdicts, attempts=attempts,
+                missing=missing,
+            )
+
+    # 语义 1 的另一半：轮数用尽 → 剩余标 unverified（**落盘**，不是丢弃）
+    return _loop_result(
+        final=last_final, turns=turns, trace=trace, usage=total,
+        stop_reason=STOP_MAX_TURNS,
+        unverified_keys=[str(el.get("key") or "") for el in pending],
+        gave_up=gave_up, accepted=accepted, verdicts=verdicts, attempts=attempts,
+        missing=missing,
+    )
+
+
+def _row_of(rows: list[dict], key: str) -> dict:
+    """按 key 找这一轮的判定行（找不到给空 dict，调用方按 unknown 处理）。"""
+    for row in rows:
+        if str(row.get("key") or "") == key:
+            return row
+    return {}
+
+
+def _verdict_of_row(row: dict, status: str) -> dict:
+    """工具返回的一行 → 供分桶的判定（只留与分桶有关的字段）。"""
+    return {
+        "status": status or "unverified",
+        "hits": int(row.get("hits") or 0),
+        "same_target": bool(row.get("same_target")),
+        "rule": str(row.get("rule") or ""),
+    }
+
+
+def _classify_result(result: Any) -> str:
+    """``ToolChatResult`` → 三态之一（**按 stop_reason 而不是 ok**）。
+
+    ★ 这是语义 1 的落点：``ok`` 把「轮数用尽」和「上游挂了」混成同一个 False，
+      而两者处理完全相反 —— 前者保留部分成果并标 unverified，后者如实报 502。
+      所以先看 ``stop_reason``，只有它缺失/不认识时才回落到 ``error``。
+    """
+    reason = str(getattr(result, "stop_reason", "") or "")
+    if reason == STOP_ERROR:
+        return STOP_ERROR
+    if reason == STOP_ALL_HIT:
+        # 模型给出了最终结果；``final`` 为空 dict 也照样推进（那等价"一条都没给"，
+        # 下一轮 pending 不变、unverified 会如实标出来）。
+        return STOP_ALL_HIT if getattr(result, "final", None) is not None else STOP_MAX_TURNS
+    if reason == STOP_MAX_TURNS:
+        return STOP_MAX_TURNS
+    # 未知/空 stop_reason：按有没有 error 兜底（向后兼容）
+    return STOP_ERROR if str(getattr(result, "error", "") or "") else STOP_MAX_TURNS
+
+
+def _read_final(
+    final: Any, pending: list[dict]
+) -> tuple[list[SuggestItem], list[dict], list[dict]]:
+    """从模型产出里读出 ``(合法条目, 结构坏条, 未知/重复 key)``。
+
+    ★ 用 ``contract.validate_batch`` 而不是自己判断字段：结构校验只有一份真源
+      （§6.0.4），否则"循环里算 hit 的条目"与"落盘时的校验"会用两套规则，
+      出现「run_tool_loop 说通过、落盘时被判废」这种自相矛盾。
+    """
+    items, shape_bad = contract.validate_batch(final)
+    pending_keys = {str(el.get("key") or "") for el in pending}
+    ok: list[SuggestItem] = []
+    extras: list[dict] = []
+    seen: set[str] = set()
+    for item in items:
+        if item.key not in pending_keys:
+            # 模型回了个不在本批里的 key：不能猜它想指哪个（§6.0.5）
+            extras.append({"key": item.key, "reason": "unknown_key"})
+            continue
+        if item.key in seen:
+            # 同一 key 回多次：保留第一条，其余丢弃（后写的可能是错的）
+            extras.append({"key": item.key, "reason": "duplicate_key"})
+            continue
+        seen.add(item.key)
+        ok.append(item)
+    return ok, shape_bad, extras
+
+
+def _add_usage(total: ChatUsage, extra: ChatUsage) -> ChatUsage:
+    """累计 token 用量（成本必须落盘可查，§6A.3.5）。"""
+    return ChatUsage(
+        input_tokens=total.input_tokens + int(getattr(extra, "input_tokens", 0) or 0),
+        output_tokens=total.output_tokens + int(getattr(extra, "output_tokens", 0) or 0),
+        model=str(getattr(extra, "model", "") or total.model or ""),
+    )
+
+
+def _loop_result(
+    *,
+    final: dict | None,
+    turns: int,
+    trace: list[dict],
+    usage: ChatUsage,
+    unverified_keys: list[str],
+    stop_reason: str,
+    gave_up: list[str],
+    accepted: dict[str, tuple[SuggestItem, int]],
+    verdicts: dict[str, dict],
+    attempts: dict[str, SuggestItem],
+    missing: set[str],
+    error: str = "",
+    error_kind: str = "",
+) -> dict:
+    """统一的循环返回值形状（少一个字段就会让调用方 ``KeyError``）。"""
+    return {
+        "final": final,
+        "turns": turns,
+        "trace": trace,
+        "usage": usage,
+        "unverified_keys": [k for k in unverified_keys if k],
+        "stop_reason": stop_reason,
+        "gave_up": list(gave_up),
+        "accepted": accepted,
+        "verdicts": verdicts,
+        "attempts": attempts,
+        "missing": sorted(k for k in missing if k),
+        "error": error,
+        "error_kind": error_kind,
+    }
+
+
+# ---------------------------------------------------------------------------
+# provider 工厂
+# ---------------------------------------------------------------------------
+
+
+def create_tool_provider(model: str = "") -> ToolProvider:
+    """按 DB 里启用的配置造一个 provider（§8.4）。
+
+    - ``TRACEVIEW_AI_PROVIDER=none`` → ``ai_disabled``（503）
+    - DB 里没有 ``enabled=1`` 的行 → ``ai_disabled``（503）
+    - 协议非法 → ``ai_config_error``（422，去改配置）
+
+    ★ 只从 ``ai_registry.active_config()`` 取配置、**不读环境变量里的 key**：
+      key 在 DB（改库即生效），env 只留一个总开关逃生舱（见 ``ai_registry`` 模块头）。
+    """
+    from traceview.settings import get_settings
+    from traceview.store import ai_registry
+
+    if str(get_settings().ai_provider or "").strip().lower() == "none":
+        raise contract.ai_disabled(
+            "AI 能力已被环境变量 TRACEVIEW_AI_PROVIDER=none 关闭（这台机器不启用 AI）"
+        )
+    config = ai_registry.active_config()
+    if not config:
+        raise contract.ai_disabled(
+            "还没有启用任何 AI provider 配置"
+            "（在 ai_providers 表里给默认行填 key 并置 enabled=1）"
+        )
+    merged = dict(config)
+    merged["base_url"] = ai_registry.base_url_for(config)
+    if model:
+        merged["model"] = model
+    try:
+        created = provider_mod.create_provider(merged)
+    except ValueError as exc:
+        raise contract.config_error(str(exc)) from exc
+    # 两个实现类都实现了 chat_with_tools，但 create_provider 的返回注解是
+    # ``Provider``（只有 chat）。断言而不是默默忽略：类型层面由 M4 的 Protocol
+    # 测试（test_both_providers_satisfy_tool_provider）兜着。
+    return cast(ToolProvider, created)
+
+
+# ---------------------------------------------------------------------------
+# T5-9 / T5-10 / T5-11：主流程
+# ---------------------------------------------------------------------------
+
+
+def suggest_region(
+    page_key: str,
+    archive_key: str,
+    region_id: str,
+    elements: list[dict[str, Any]],
+    *,
+    model: str = "",
+    no_image: bool = False,
+    provider: ToolProvider | None = None,
+    max_turns: int = MAX_TURNS,
+    batch_size: int = BATCH_SIZE,
+) -> dict:
+    """层级① 的完整流程（T5-9）。
+
+    返回 §5.2 的响应体（含 ``written`` / ``requested`` / ``batches`` /
+    ``turns`` / ``stop_reason`` / ``usage`` / ``items`` / ``rejected`` /
+    ``missing`` / ``gave_up`` / ``unverified`` / ``warnings``）。
+
+    ★ 建树**只调用一次**（``tree_for_archive``），一路传下去。lxml 每次
+      ``fromstring`` 都产生新节点对象，跨树比较身份永远失败 ——
+      「命中目标」这个判定就永远为假（``dom_lxml`` 模块头实测）。
+    """
+    ref, manifest = evidence_mod.resolve_archive_context(page_key, archive_key)
+    region = evidence_mod.read_region(page_key, region_id)
+    tree = evidence_mod.tree_for_archive(archive_key)
+
+    evidence = evidence_mod.build_region_evidence(
+        page_key, archive_key, region_id, elements,
+        tree=tree, targets={}, region=region, ref=ref, manifest=manifest,
+        no_image=no_image,
+    )
+    if not evidence.elements:
+        raise AIError(
+            "no_elements",
+            f"块 {region_id} 里没有可分析的元素：请求 {len(elements)} 个，"
+            "全部在当前 DOM 上求不到目标节点（身份 selector 命中 0 个/多个，或不在块内）",
+            status=409,
+        )
+
+    targets = _targets_of(tree, evidence.elements)
+    if provider is None:
+        provider = create_tool_provider(model)
+
+    chunks = list(_chunks(evidence.elements, max(1, int(batch_size))))
+    warnings: list[str] = list(evidence.warnings)
+    if len(chunks) > MAX_BATCHES:
+        warnings.append(
+            f"元素过多（{len(evidence.elements)} 个），只分析了前 {MAX_BATCHES} 批"
+            f"（{MAX_BATCHES * max(1, int(batch_size))} 个）；其余请拆块后再生成"
+        )
+        chunks = chunks[:MAX_BATCHES]
+
+    results: list[dict] = []
+    for index, chunk in enumerate(chunks):
+        one = _run_one_batch(
+            chunk, tree, targets, provider=provider, block=evidence.block,
+            max_turns=max_turns, depth=0,
+        )
+        results.append(one)
+        if one["stop_reason"] == STOP_ERROR:
+            warnings.append(
+                f"第 {index + 1} 批调用失败（{one['error_kind']}）：{one['error']}"
+            )
+
+    response = _assemble(
+        results, evidence=evidence, page_key=page_key, archive_key=archive_key,
+        region_id=region_id, elements=elements, warnings=warnings, model=model,
+    )
+    _persist(response, page_key=page_key, archive_key=archive_key,
+             region_id=region_id, model=model)
+    return response
+
+
+def _run_one_batch(
+    chunk: list[dict],
+    tree: DomTree,
+    targets: dict[str, Any],
+    *,
+    provider: ToolProvider,
+    block: dict | None,
+    max_turns: int,
+    depth: int,
+) -> dict:
+    """跑一批；遇 ``truncated`` 就**减半重试**（T5-10）。
+
+    - ``truncated``：拆成两半各跑一次（最多 :data:`MAX_SPLITS` 层，30→15→8）；
+      两半的 unverified 合并返回 —— 不丢。
+    - 其他失败（``error``）：**不重试**（重试不会成功，见 §6.0.7 的错误分流），
+      直接返回，由上层如实上报。
+    - 拆分只在 ``truncated`` 时发生：对 schema 错减半没有帮助（§6.0.2）。
+
+    ★ 返回的 dict 除循环结果外还带 ``requested`` / ``splits``，让响应能说清
+      "这批是怎么跑完的"。
+    """
+    out = run_tool_loop(
+        chunk, tree, targets, provider=provider, max_turns=max_turns, block=block
+    )
+    out["requested"] = len(chunk)
+    out["splits"] = depth
+
+    truncated = out["stop_reason"] == STOP_ERROR and out["error_kind"] == "truncated"
+    if not truncated or len(chunk) <= 1 or depth >= MAX_SPLITS:
+        return out
+
+    half = max(1, len(chunk) // 2)
+    pieces = [
+        _run_one_batch(chunk[:half], tree, targets, provider=provider, block=block,
+                       max_turns=max_turns, depth=depth + 1)
+    ]
+    if chunk[half:]:
+        pieces.append(
+            _run_one_batch(chunk[half:], tree, targets, provider=provider, block=block,
+                           max_turns=max_turns, depth=depth + 1)
+        )
+    return _merge_split(pieces, chunk)
+
+
+def _merge_split(pieces: list[dict], chunk: list[dict]) -> dict:
+    """把减半重试的两半结果合并成一份（与 :func:`_loop_result` 同形状）。"""
+    merged = _loop_result(
+        final=None, turns=0, trace=[], usage=ChatUsage(), stop_reason=STOP_ALL_HIT,
+        unverified_keys=[], gave_up=[], accepted={}, verdicts={}, attempts={},
+        missing=set(),
+    )
+    merged["requested"] = len(chunk)
+    merged["splits"] = max(int(p.get("splits") or 0) for p in pieces)
+    for part in pieces:
+        merged["turns"] += int(part.get("turns") or 0)
+        merged["trace"].extend(part.get("trace") or [])
+        merged["usage"] = _add_usage(merged["usage"], part.get("usage") or ChatUsage())
+        merged["accepted"].update(part.get("accepted") or {})
+        merged["verdicts"].update(part.get("verdicts") or {})
+        merged["attempts"].update(part.get("attempts") or {})
+        merged["unverified_keys"].extend(part.get("unverified_keys") or [])
+        for key in part.get("gave_up") or []:
+            if key not in merged["gave_up"]:
+                merged["gave_up"].append(key)
+        for key in part.get("missing") or []:
+            if key not in merged["missing"]:
+                merged["missing"].append(key)
+        if part.get("stop_reason") == STOP_ERROR:
+            merged["stop_reason"] = STOP_ERROR
+            merged["error"] = part.get("error") or ""
+            merged["error_kind"] = part.get("error_kind") or ""
+        elif part.get("stop_reason") == STOP_MAX_TURNS and merged["stop_reason"] != STOP_ERROR:
+            merged["stop_reason"] = STOP_MAX_TURNS
+    if merged["stop_reason"] == STOP_ALL_HIT:
+        # 两半都跑成了 → 这批实际上没有失败，别把拆分过程中的 truncated 报上去
+        merged["error"] = ""
+        merged["error_kind"] = ""
+    return merged
+
+
+# ---------------------------------------------------------------------------
+# 逐条校验 / 打分 / 组装
+# ---------------------------------------------------------------------------
+
+
+def _targets_of(tree: DomTree, elements: list[dict]) -> dict[str, Any]:
+    """``{key: lxml 元素}``：按 evidence 里每条元素的 ``identity_sel`` 重解一次。
+
+    ★ 为什么不让 evidence 直接把 targets 传出来：``Evidence`` 是**给模型看的
+      数据**（可 JSON 序列化），塞 lxml 节点进去会让它变成不可序列化、
+      也不可断言的混合体。这里重解一次很便宜（每条约 0.16 ms），
+      而 evidence 里已有 ``identity_sel`` 这个唯一依据。
+    """
+    out: dict[str, Any] = {}
+    for el in elements:
+        key = str(el.get("key") or "")
+        sel = str(el.get("identity_sel") or "")
+        if not key or not sel:
+            continue
+        _kind, hits = classify_selector(tree, sel)
+        if hits and len(hits) == 1:
+            out[key] = hits[0]
+    return out
+
+
+def verdict_of(item: SuggestItem, target: Any, tree: DomTree) -> dict:
+    """一条候选的服务端判定（§6.5 的第 5–7 步）：``status`` / ``hits`` / ``same_target``。
+
+    ★ 顺序不能乱：语法分类 → 黑名单 → 语义。黑名单放在语义之前，因为
+      ``div[data-v-2e98c9ce]`` 可能唯一命中目标（那样语义会判 hit），
+      但它是构建产物，**必须判废**（§8.2）。
+    """
+    kind, hits = classify_selector(tree, item.selector)
+    if kind == "invalid" or hits is None:
+        return {"status": "invalid_syntax", "hits": 0, "same_target": False,
+                "rule": _invalid_rule(item.selector)}
+    if selector_uses_blacklist(item.selector):
+        return {"status": "invalid_syntax", "hits": len(hits), "same_target": False,
+                "rule": "用了构建哈希属性/类名（data-v-* / css-* / sc-* 等），不能作锚点"}
+    if not hits:
+        return {"status": "miss", "hits": 0, "same_target": False, "rule": ""}
+    if len(hits) > 1:
+        return {"status": "multi", "hits": len(hits), "same_target": False, "rule": ""}
+    same = hits[0] is target
+    return {"status": "hit" if same else "wrong_target", "hits": 1,
+            "same_target": same, "rule": ""}
+
+
+def _invalid_rule(selector: str) -> str:
+    """描述这条 selector 违反了哪条规则（复用 M1 的口径，不另写一套）。"""
+    from traceview.view.dom_lxml import feedback_for
+
+    feedback = feedback_for("", "invalid", None, None, selector=selector)
+    return str(feedback.get("rule") or "")
+
+
+def _score(status: str, selector: str) -> tuple[int, str, str]:
+    """仅在**通过校验**时算分（语义 4：先校验、再打分）。
+
+    ``unverified`` / ``rejected`` 一律 0 分 —— 给一条没验过唯一性的 selector
+    打 70 分，用户会把"AI 说它挺好"当成"它真的能命中"，那正是 §6.4 要挡的事。
+    """
+    if status not in SCORED_STATUSES or not selector:
+        return 0, "", ""
+    return confidence_of(selector)
+
+
+def _assemble(
+    results: list[dict],
+    *,
+    evidence: Any,
+    page_key: str,
+    archive_key: str,
+    region_id: str,
+    elements: list[dict],
+    warnings: list[str],
+    model: str,
+) -> dict:
+    """把各批结果组装成 §5.2 的响应体（T5-11）。
+
+    ★ **等式**：``written + len(rejected) + len(gave_up) + len(unverified)
+      == requested``。为此每个请求里的 key 必须**恰好落进一个桶**，
+      分桶依据是循环里用**真树**记下的 ``verdicts``（见 :func:`run_tool_loop`）。
+    """
+    identity = {
+        str(el.get("key") or ""): str(el.get("identity_sel") or "") for el in elements
+    }
+    requested = len(elements)
+    # 目标节点求不到的元素：evidence 已如实剔除，这里记进 rejected，
+    # 否则等式左边会少一块。
+    excluded = {str(row.get("key") or "") for row in evidence.excluded}
+
+    accepted: dict[str, tuple[SuggestItem, int]] = {}
+    attempts: dict[str, SuggestItem] = {}
+    verdicts: dict[str, dict] = {}
+    unverified_keys: list[str] = []
+    gave_up: list[str] = []
+    missing: set[str] = set()
+    turns = 0
+    traces: list[dict] = []
+    usage = ChatUsage()
+    reasons: list[str] = []
+    for result in results:
+        accepted.update(result.get("accepted") or {})
+        attempts.update(result.get("attempts") or {})
+        verdicts.update(result.get("verdicts") or {})
+        unverified_keys.extend(result.get("unverified_keys") or [])
+        gave_up.extend(result.get("gave_up") or [])
+        missing |= set(result.get("missing") or [])
+        turns = max(turns, int(result.get("turns") or 0))
+        traces.extend(result.get("trace") or [])
+        usage = _add_usage(usage, result.get("usage") or ChatUsage())
+        if result.get("stop_reason"):
+            reasons.append(str(result.get("stop_reason")))
+
+    items: list[dict] = []
+    rejected: list[dict] = []
+    unverified: list[dict] = []
+    gave_up_set = {k for k in gave_up if k and k not in accepted}
+
+    for key, identity_sel in identity.items():
+        if key in excluded:
+            rejected.append({"key": key, "reason": "target_not_found"})
+            continue
+        if key in accepted:
+            item, turn_used = accepted[key]
+            items.append(_item_entry(item, key, identity_sel, turn_used))
+            continue
+        if key in gave_up_set:
+            continue
+        verdict = verdicts.get(key) or {}
+        status = str(verdict.get("status") or "")
+        last = attempts.get(key)
+        if status in REJECTED_STATUSES:
+            rejected.append({
+                "key": key,
+                "reason": status,
+                "selector": (last.selector if last is not None else ""),
+                "hits": int(verdict.get("hits") or 0),
+                **({"rule": verdict["rule"]} if verdict.get("rule") else {}),
+            })
+            continue
+        # 剩下的都是"没验完"：multi（命中多个，落盘标黄）与从未给出候选的
+        unverified.append(_unverified_entry(key, identity_sel, last, verdict))
+
+    response = {
+        "written": len(items),
+        "requested": requested,
+        "batches": len(results),
+        "turns": turns,
+        "stop_reason": _aggregate_reason(reasons),
+        "usage": {
+            "input_tokens": usage.input_tokens,
+            "output_tokens": usage.output_tokens,
+            "model": usage.model or model,
+        },
+        "items": items,
+        "rejected": rejected,
+        "missing": sorted(missing),
+        "gave_up": sorted(gave_up_set),
+        "unverified": [row["key"] for row in unverified],
+        "warnings": warnings,
+        # ---- 以下不在 §5.2 的最小集里，但缺了会让"丢了多少"不可解释 ----
+        "unverified_items": unverified,
+        "model": model or usage.model,
+        "page_key": page_key,
+        "archive_key": archive_key,
+        "region_id": region_id,
+        "partition_key": partition_key(archive_key, region_id),
+        "budget": evidence.budget,
+        "trace": traces,
+        "screenshot": evidence.screenshot,
+    }
+    return response
+
+
+def _aggregate_reason(reasons: list[str]) -> str:
+    """多批的 ``stop_reason`` 合成一个：有 error 报 error，否则有 max_turns 报它。
+
+    ★ 不报"最乐观的那个"：3 批里 2 批 all_hit、1 批 max_turns 时说 all_hit，
+      会让"还有 unverified"这件事看起来矛盾。
+    """
+    if not reasons:
+        return STOP_ALL_HIT
+    if STOP_ERROR in reasons:
+        return STOP_ERROR
+    if STOP_MAX_TURNS in reasons:
+        return STOP_MAX_TURNS
+    return STOP_ALL_HIT
+
+
+def _item_entry(item: SuggestItem, key: str, identity_sel: str, turn_used: int) -> dict:
+    """一条**通过校验**（唯一命中且命中目标）的候选 → 落盘/响应条目（§5.4）。"""
+    score, basis, why = _score("hit", item.selector)
+    return {
+        "key": key,
+        "identity_sel": identity_sel,
+        "selector": item.selector,
+        "kind": item.kind,
+        "confidence": score,
+        "confidence_basis": basis,
+        "ai_why": item.why,
+        "score_why": why,
+        "verified": {"evaluated": True, "status": "hit", "hits": 1, "same_target": True},
+        "level": LEVEL_REGION,
+        "turns_used": turn_used,
+        "created_at": _now(),
+    }
+
+
+def _unverified_entry(
+    key: str, identity_sel: str, last: SuggestItem | None, verdict: dict
+) -> dict:
+    """轮数用尽仍未通过的条目（**落盘**，不是丢弃）。
+
+    ★ ``selector`` 留空、最后一次尝试放 ``last_selector``：一条没验过唯一性的
+      selector 不能让前端当成可用候选（§5.3 的 ``unverified`` 是"标灰并说明
+      未校验"，不是"备用的那条"）。留空是最诚实的表达。
+
+    ★ ``verified.status`` 保留**真实判定**（``multi`` 时带 hits）：命中多个
+      这件事已经验出来了，把它写成笼统的 "unverified" 会让前端无法显示
+      「命中 N 个」这条最重要的信息（NFR-1：``hits > 1`` 必须显示）。
+    """
+    status = str(verdict.get("status") or "unverified")
+    hits = int(verdict.get("hits") or 0)
+    return {
+        "key": key,
+        "identity_sel": identity_sel,
+        "selector": "",
+        "kind": "",
+        "confidence": 0,
+        "confidence_basis": "",
+        "ai_why": (last.why if last is not None else ""),
+        "score_why": "",
+        "verified": {
+            "evaluated": bool(verdict),
+            "status": status if verdict else "unverified",
+            "hits": hits,
+            "same_target": False,
+        },
+        "last_selector": (last.selector if last is not None else ""),
+        "level": LEVEL_REGION,
+        "created_at": _now(),
+    }
+
+
+def _persist(
+    response: dict,
+    *,
+    page_key: str,
+    archive_key: str,
+    region_id: str,
+    model: str,
+) -> None:
+    """落盘该 region 的分区（T5-9 第 8 步 / 口径见模块头）。
+
+    ★ 分区键用 ``f"{archive_key}:{region_id}"``：同一归档第二个 region 的写
+      不能整份覆盖第一个（``write_partition`` 的"同归档二次覆盖"是既有行为）。
+    """
+    usage = response.get("usage") or {}
+    part = {
+        "analyzed_at": _now(),
+        "model": str(response.get("model") or model or ""),
+        "region_id": region_id,
+        "turns": int(response.get("turns") or 0),
+        "stop_reason": str(response.get("stop_reason") or ""),
+        "usage": {
+            "input_tokens": int(usage.get("input_tokens") or 0),
+            "output_tokens": int(usage.get("output_tokens") or 0),
+        },
+        "trace": response.get("trace") or [],
+        "requested": int(response.get("requested") or 0),
+        "written": int(response.get("written") or 0),
+        "items": list(response.get("items") or []),
+        "unverified_items": list(response.get("unverified_items") or []),
+        "rejected": list(response.get("rejected") or []),
+        "gave_up": list(response.get("gave_up") or []),
+        "warnings": list(response.get("warnings") or []),
+    }
+    store.write_partition(page_key, partition_key(archive_key, region_id), part)
+
+
+def partition_key(archive_key: str, region_id: str) -> str:
+    """分区键：``archive_key:region_id``（口径见模块头）。
+
+    ★ 单独一个函数而不是各处 ``f"{a}:{b}"``：口径一旦变化（比如改成
+      ``archive_key`` 纯键），改一处就够；也让测试能直接断言这个形状。
+    """
+    return f"{archive_key}{store.PARTITION_SEP}{region_id}"
+
+
+def _chunks(items: list[dict], size: int) -> Any:
+    """按 ``size`` 切批（**串行**执行，见 §9「批间并发=串行」）。"""
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
+
+
+__all__ = [
+    "BATCH_SIZE",
+    "LEVEL_REGION",
+    "MAX_BATCHES",
+    "MAX_SPLITS",
+    "MAX_TURNS",
+    "REJECTED_STATUSES",
+    "SCORED_STATUSES",
+    "TIMEOUT_S",
+    "TOOL_TURNS",
+    "create_tool_provider",
+    "partition_key",
+    "run_tool_loop",
+    "suggest_region",
+    "verdict_of",
+]
