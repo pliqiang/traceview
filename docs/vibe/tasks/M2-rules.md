@@ -17,13 +17,13 @@
 
 ### T2-1 创建 `view/selector_blacklist.py` 骨架
 
-- [ ] 新建文件，模块 docstring 说明「为什么需要」：实测 `data-v-*` 有 37 种、
+- [x] 新建文件，模块 docstring 说明「为什么需要」：实测 `data-v-*` 有 37 种、
   覆盖 18% 元素，`div[data-v-2e98c9ce]` 命中 110 个
-- [ ] 定义 `DEFAULT_ATTR_PATTERNS`（6 条：`data-v-*`、`data-s-*`、`data-reactid`、
+- [x] 定义 `DEFAULT_ATTR_PATTERNS`（6 条：`data-v-*`、`data-s-*`、`data-reactid`、
   `data-reactroot`、`__playwright`、`data-tv-`）
-- [ ] 定义 `DEFAULT_CLASS_PATTERNS`（3 条：`css-*`、`sc-*`、含长哈希）
-- [ ] 预编译成 `re.Pattern`（性能 + 避免每次编译）
-- [ ] `__all__` 按字母序
+- [x] 定义 `DEFAULT_CLASS_PATTERNS`（3 条：`css-*`、`sc-*`、含长哈希）
+- [x] 预编译成 `re.Pattern`（性能 + 避免每次编译）
+- [x] `__all__` 按字母序
 
 **验收**：`python -c "from traceview.view.selector_blacklist import DEFAULT_ATTR_PATTERNS"` 不报错
 
@@ -31,10 +31,10 @@
 
 ### T2-2 实现 `is_blacklisted_attr()` / `is_blacklisted_class()`
 
-- [ ] 两个函数签名 `(name: str) -> bool`
-- [ ] 空串返回 `False`（不是 `True`）
-- [ ] 用预编译正则 `fullmatch`，不是 `search`
-- [ ] 写测试 `tests/test_selector_blacklist.py`：
+- [x] 两个函数签名 `(name: str) -> bool`
+- [x] 空串返回 `False`（不是 `True`）
+- [x] 用预编译正则 `fullmatch`，不是 `search`
+- [x] 写测试 `tests/test_selector_blacklist.py`：
   - `data-v-2e98c9ce` → True
   - `data-v` → False（太短，不算哈希）
   - `data-auto` → False（这是**好**属性，不能误杀）
@@ -47,9 +47,9 @@
 
 ### T2-3 实现 `selector_uses_blacklist()`
 
-- [ ] 从 selector 字符串里抽出所有 `[attr...]` 与 `.class`
-- [ ] 任一命中黑名单 → 返回 `True`
-- [ ] 测试：
+- [x] 从 selector 字符串里抽出所有 `[attr...]` 与 `.class`
+- [x] 任一命中黑名单 → 返回 `True`
+- [x] 测试：
   - `div[data-v-abc123]` → True
   - `div[data-auto="x"]` → False
   - `.css-1a2b3c` → True
@@ -62,11 +62,11 @@
 
 ### T2-4 创建 `view/confidence.py` 并实现 `basis_of()`
 
-- [ ] 新建文件，docstring 注明「与前端 `frontend/src/lib/locator.ts:161 basisOf` 逐条对齐」
-- [ ] 实现 7 种 basis 判定，**顺序必须与前端一致**：
+- [x] 新建文件，docstring 注明「与前端 `frontend/src/lib/locator.ts:161 basisOf` 逐条对齐」
+- [x] 实现 7 种 basis 判定，**顺序必须与前端一致**：
   `testHook` → `id` → `positional` → `attribute` → `scoped` → `class`
-- [ ] 正则从 JS 版逐字翻译（`/\[\s*data-(testid|test|...)\s*[~|^$*]?=/`）
-- [ ] 测试：每种 basis 至少一正一反
+- [x] 正则从 JS 版逐字翻译（`/\[\s*data-(testid|test|...)\s*[~|^$*]?=/`）
+- [x] 测试：每种 basis 至少一正一反
 
 **验收**：`pytest tests/test_confidence.py -q` 全绿
 
@@ -74,13 +74,13 @@
 
 ### T2-5 实现 `confidence_of()`
 
-- [ ] `BASE_SCORE` 表与前端完全一致：testHook 95 / id 90 / attribute 80 /
+- [x] `BASE_SCORE` 表与前端完全一致：testHook 95 / id 90 / attribute 80 /
   class 70 / scoped 60 / positional 25 / template 90
-- [ ] 三条修正规则：长度 >60 扣 10；只有 tag 扣 25；深度 >2 每层扣 5
-- [ ] 结果夹到 `[0, 100]`
-- [ ] `why` 文案与前端一致（"测试钩子" / "唯一 id" / "受控属性" / "唯一 class" /
+- [x] 三条修正规则：长度 >60 扣 10；只有 tag 扣 25；深度 >2 每层扣 5
+- [x] 结果夹到 `[0, 100]`
+- [x] `why` 文案与前端一致（"测试钩子" / "唯一 id" / "受控属性" / "唯一 class" /
   "祖先作用域" / "只能靠位置" / "变量模板"）
-- [ ] 测试：至少 8 条用例，覆盖 7 种 basis + 修正规则
+- [x] 测试：至少 8 条用例，覆盖 7 种 basis + 修正规则
 
 **验收**：同上
 
@@ -88,10 +88,10 @@
 
 ### T2-6 前后端一致性对拍测试
 
-- [ ] 在 `tests/test_confidence.py` 里加一个**参数化**用例
-- [ ] 表格固定 12 条真实 selector 及期望分数（从真实归档取）
-- [ ] 每条断言 `score` / `basis` / `why` 三者全等
-- [ ] docstring 说明：这张表是**契约**，前端改规则时两边必须同步改
+- [x] 在 `tests/test_confidence.py` 里加一个**参数化**用例
+- [x] 表格固定 12 条真实 selector 及期望分数（从真实归档取）
+- [x] 每条断言 `score` / `basis` / `why` 三者全等
+- [x] docstring 说明：这张表是**契约**，前端改规则时两边必须同步改
 
 **示例用例**：
 
@@ -114,12 +114,12 @@
 
 ### T2-7 接入 `settings.py` 可配置黑名单
 
-- [ ] 在 `settings.py` 加两个字段：
+- [x] 在 `settings.py` 加两个字段：
   `ai_selector_attr_blacklist` / `ai_selector_class_blacklist`（JSON 数组字符串）
-- [ ] `selector_blacklist.py` 提供 `load_patterns(settings) -> tuple[list, list]`：
+- [x] `selector_blacklist.py` 提供 `load_patterns(settings) -> tuple[list, list]`：
   默认 + 配置**追加**（不是替换）
-- [ ] 配置非法 JSON 时不崩，降级为只用默认 + 记 warning
-- [ ] 测试：配置追加生效；非法 JSON 不崩
+- [x] 配置非法 JSON 时不崩，降级为只用默认 + 记 warning
+- [x] 测试：配置追加生效；非法 JSON 不崩
 
 **验收**：测试全绿
 
@@ -127,10 +127,10 @@
 
 ### T2-8 质量门禁
 
-- [ ] `python -m mypy traceview/view/selector_blacklist.py traceview/view/confidence.py --ignore-missing-imports` → **0 error**
-- [ ] `uv run --with ruff ruff check traceview/view/selector_blacklist.py traceview/view/confidence.py` → **0 error**
-- [ ] `pytest tests/test_selector_blacklist.py tests/test_confidence.py -q` → 全绿
-- [ ] `pytest -q`（全仓）→ **仍 560 passed 或更多**，无回归
+- [x] `python -m mypy traceview/view/selector_blacklist.py traceview/view/confidence.py --ignore-missing-imports` → **0 error**
+- [x] `uv run --with ruff ruff check traceview/view/selector_blacklist.py traceview/view/confidence.py` → **0 error**
+- [x] `pytest tests/test_selector_blacklist.py tests/test_confidence.py -q` → 全绿
+- [x] `pytest -q`（全仓）→ **仍 560 passed 或更多**，无回归
 
 **验收**：四条全过
 

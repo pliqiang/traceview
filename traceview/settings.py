@@ -1,11 +1,14 @@
 """traceview 配置。
 
 每一项都必须是**代码里真的会读的东西**——不预置用不上的开关，
-因为每个配置项都是一处必须维护的分支。当前 11 项：
+因为每个配置项都是一处必须维护的分支。当前 13 项：
 
-- 前 5 项是解析/存储的容量参数；
+- 前 5 项是解析/存储的容量参数（含 ``data_root``）；
 - 中间 3 项只服务 MCP 端点（``mcp_public_url`` / ``mcp_oauth_enabled`` / ``mcp_default_token``）；
-- 后 3 项是上传路径的资源边界（``max_trace_bytes`` / ``import_root``）。
+- 接着 3 项是上传路径的资源边界与 AI 总开关（``max_trace_bytes`` / ``import_root`` /
+  ``ai_provider``）；
+- 最后 2 项是 AI 定位的黑名单追加项（``ai_selector_*_blacklist``，§8.3，
+  由 ``view/selector_blacklist.load_patterns`` 读取）。
 
 ★ ``mcp_public_url`` 不是"可选优化"：OAuth 的 ``issuer`` 必须是**客户端能访问到
 的绝对 URL**，而服务自己不知道别人用什么地址连它。SDK 只接受 https 或回环地址，
@@ -87,6 +90,13 @@ class Settings:
     #: 其余配置（协议 / base_url / model / key）在 DB 的 ``ai_providers`` 表，
     #: 改库即生效，不进这里。空串 = 用 DB 配置。
     ai_provider: str = ""
+    #: 追加到默认黑名单的**构建哈希属性名**正则（JSON 数组字符串，§8.3）。
+    #: ★ 是**追加**不是替换：替换等于让一次配置失误把黑名单整个关掉，而
+    #: "黑名单失效"是静默的 —— AI 会开开心心地产出 ``data-v-*`` 定位。
+    #: 非法 JSON 不崩，退回只用默认（见 ``view/selector_blacklist.load_patterns``）。
+    ai_selector_attr_blacklist: str = ""
+    #: 同上，针对构建哈希**类名**正则（``css-*`` / ``sc-*`` / 含长哈希）。
+    ai_selector_class_blacklist: str = ""
 
     @property
     def mcp_endpoint(self) -> str:
@@ -114,6 +124,9 @@ def get_settings() -> Settings:
             max_trace_bytes=_env_int("TRACEVIEW_MAX_TRACE_MB", 512) * 1024 * 1024,
             import_root=_env("TRACEVIEW_IMPORT_ROOT", ""),
             ai_provider=_env("TRACEVIEW_AI_PROVIDER", ""),
+            # 空串 = 只用默认黑名单（不设就不追加任何东西）
+            ai_selector_attr_blacklist=_env("TRACEVIEW_AI_SELECTOR_ATTR_BLACKLIST", ""),
+            ai_selector_class_blacklist=_env("TRACEVIEW_AI_SELECTOR_CLASS_BLACKLIST", ""),
         )
     return _SETTINGS
 
