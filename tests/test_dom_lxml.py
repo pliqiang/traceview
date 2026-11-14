@@ -29,6 +29,7 @@ from typing import Any, ClassVar
 import pytest
 
 from traceview.view.dom_lxml import (
+    ATTR_PRIORITY,
     MAX_CANDIDATES,
     DomTree,
     _attr_selector,
@@ -638,37 +639,60 @@ def test_input_placeholder_is_a_trap_anchor(real_tree: DomTree) -> None:
     assert "id" in traps["s1"]["use"]
 
 
-def _independent_has_anchor(tree: DomTree, el: Any) -> bool:
-    """**独立判据**：该元素是否真的存在唯一锚点（不调用 ``usable_anchors``）。
+def _independent_anchors(tree: DomTree, el: Any) -> list[str]:
+    """**独立判据**：独立算出该元素**应该**有哪些锚点（不调用 ``usable_anchors``）。
 
     ★ 为什么不复用 ``usable_anchors``：``compute_traps`` 的 ``use`` 就是
       ``usable_anchors(tree, el)`` 的返回值（``dom_lxml.py:620``）。拿它当断言
       右侧，等于**同一个函数比它自己** —— 恒等式，只锁住「委托关系」这一
-      结构事实，不锁任何语义。
+      结构事实，不锁任何语义。实测：让 span 丢掉全部属性锚点，同源判据
+      **98 passed、NOT CAUGHT**。
 
-      实测后果：把 ``usable_anchors`` 改成「span 丢掉全部属性锚点」，
-      用同源判据的测试 **98 passed、NOT CAUGHT**；换成下面这份独立判据后
-      同一条变异立刻变红（多出 15 条违规，全是本有唯一 ``title`` 的
-      ``span.menu-name``）。
+    ★ 为什么不能只返回 ``bool``：这是上一版留下的第二个空洞。只比「有/无」，
+      覆盖的是**存在性**，不是**完备性**。当元素同时有唯一属性和唯一 class 时，
+      丢掉全部属性锚点后 ``bool(use)`` 仍为 ``True``，测试照样绿。
 
-    判据（两条独立的唯一性事实，任一条成立即有锚点）：
+      实测后果：本页有 **29 个**元素同时具备两类锚点（其中 25 个 2 条、4 个
+      3 条）。对它们「class 唯一时丢掉全部属性锚点」，bool 判据 **NOT CAUGHT**，
+      而实际丢掉的 **46 条**里 **21 条**是 ``id`` / ``title`` / ``data-auto``
+      这类强锚点 —— 正是项目点名的「模型盲改」方向：看到 class 就以为够了，
+      其实 ``id`` 更稳。
 
-    - ``distinguishing_attrs`` 非空（``ATTR_PRIORITY`` 里有唯一属性）
-    - 完整 class 值 ``tag[class="..."]`` 唯一命中该元素本身
+    ★ 所以这里返回**完整集合**，断言两侧相等，顺序无关（实现里顺序是
+      ``ATTR_PRIORITY`` 顺序 + class 兜底在最后，但顺序不是契约的一部分）。
+
+    判据（两条独立的唯一性事实，与 :func:`usable_anchors` 的两条路径一一对应）：
+
+    1. ``ATTR_PRIORITY`` 里**每个**取值唯一的属性名（不是只取第一个）
+    2. 完整 class 值 ``tag[class="..."]`` 唯一命中该元素本身时的模式串
+
+    ★ 注意第 1 条要遍历**全部**优先级属性：只取第一个又会漏掉「第二个也唯一」
+      的情况，等于把本函数的空洞搬到这里。
     """
-    if distinguishing_attrs(tree, el):
-        return True
+    out: list[str] = []
+    tag = str(getattr(el, "tag", "") or "")
+    if not tag:
+        return out
+
+    counts = tree.counts()
+    tag_attr = counts.get("tag_attr") or {}
+
+    for attr in ATTR_PRIORITY:
+        value = el.get(attr)
+        if value and tag_attr.get((tag, attr, str(value)), 0) == 1:
+            out.append(attr)
+
     cls = el.get("class")
-    if not cls:
-        return False
-    hits = tree.css(f'{el.tag}[class="{cls}"]') or []
-    return len(hits) == 1 and hits[0] is el
+    if cls and tag_attr.get((tag, "class", str(cls)), 0) == 1:
+        out.append(_attr_selector(tag, "class", str(cls)))
+
+    return out
 
 
 def test_traps_use_empty_only_when_no_anchor_exists(real_tree: DomTree) -> None:
-    """契约：``use`` 为空 ⟺ 该元素**既没有唯一属性，也没有唯一完整 class 值**。
+    """契约：``use`` **恰好等于**独立算出的全部锚点（不只是「有/无」）。
 
-    ★ 这条契约改过两次，两次的原因都值得记住：
+    ★ 这条契约改过三次，每次的原因都值得记住：
 
       **第一次**：它原本写「``use`` 为空 ⟺ ``distinguishing_attrs`` 为空」。
       而 :func:`usable_anchors` 加入 class 兜底**正是为了**让这两者在 82 个元素
@@ -678,14 +702,19 @@ def test_traps_use_empty_only_when_no_anchor_exists(real_tree: DomTree) -> None:
 
       **第二次**：改成扫全页了，但右侧写的是 ``usable_anchors(real_tree, el)``
       —— 而 ``use`` 在实现里就是该函数的返回值，于是**同一个函数比它自己**，
-      恒等式。它只锁住「``compute_traps`` 委托给了 ``usable_anchors``」，语义
-      零覆盖。实测：让 span 丢掉全部属性锚点，它照样 98 passed。
+      恒等式。实测：让 span 丢掉全部属性锚点，它照样 98 passed。
 
-    ★ 所以右侧必须是**独立判据** :func:`_independent_has_anchor`（自己算唯一
-      属性与唯一 class 值，不经过 ``usable_anchors``），并扫全页 2529 个元素。
+      **第三次**（本次）：判据独立了，但只比 ``bool`` —— 覆盖**存在性**、
+      不覆盖**完备性**。「class 唯一时丢掉全部属性锚点」在 29 个双锚点元素上
+      NOT CAUGHT。测试要能抓住「少给了东西」，不只是「没给」。
 
-    实测口径：全页 2529 个元素中，``use`` 为空 **1787** 个（1479 无 class +
-    308 class 不唯一）；``attrs`` 空但 ``use`` 靠 class 兜底非空的 **124** 个。
+    ★ 所以现在右侧是**完整集合** :func:`_independent_anchors`，左侧取
+      ``set(trap["use"])``，两侧相等才过。扫全页 2529 个元素。
+
+    实测口径（两种必须分清，混用会差一倍多）：**全量 2529 个元素**里 ``use``
+    为空 1787 个（1479 无 class + 308 class 不唯一）、class 兜底 124 个；
+    **陷阱域 1176 个元素**里 ``use`` 为空 897 个（589 无 class + 308 class
+    不唯一）、class 兜底 82 个。下面断言用的是陷阱域口径。
     """
     all_els = [el for el in real_tree.root.iter() if isinstance(el.tag, str)]
     traps = compute_traps(real_tree, {f"e{i}": el for i, el in enumerate(all_els)})
@@ -693,14 +722,16 @@ def test_traps_use_empty_only_when_no_anchor_exists(real_tree: DomTree) -> None:
 
     for key, trap in traps.items():
         el = all_els[int(key[1:])]
-        expected = _independent_has_anchor(real_tree, el)
-        assert bool(trap["use"]) == expected, (
+        expected = _independent_anchors(real_tree, el)
+        # 比集合而非列表：锚点顺序不是契约（实现里是 ATTR_PRIORITY + class 兜底）
+        assert set(trap["use"]) == set(expected), (
             key,
             f"<{el.tag} class={el.get('class')!r}>",
-            trap["naive"],
-            trap["use"],
+            f"实际 use={trap['use']}",
             f"独立判据={expected}",
         )
+        # 顺带锁「不重复」：重复锚点会白烧 token
+        assert len(trap["use"]) == len(set(trap["use"])), (key, trap["use"])
 
     # 且旧契约确实**已被推翻**：存在 attrs 空但 use 非空的元素。
     # 没有这一句，上面那条等价关系也可能被「两者恰好一直相等」蒙对。
@@ -718,6 +749,43 @@ def test_traps_use_empty_only_when_no_anchor_exists(real_tree: DomTree) -> None:
     )
     assert body is not None, "本页应有 <div class='body-right'>"
     assert traps[body]["use"] == ['div[class="body-right"]']
+
+
+def test_dual_anchor_elements_keep_every_anchor(real_tree: DomTree) -> None:
+    """契约：**同时**有唯一属性和唯一 class 的元素，两类锚点一条都不能少。
+
+    ★ 这条是本轮的针对性回归。``bool`` 判据对它们完全无感：丢光属性锚点后
+      ``bool(use)`` 仍为 True。本页实测 **29 个**这类元素（25 个 2 条锚点、
+      4 个 3 条），被丢掉的是 ``id`` / ``title`` / ``data-auto`` 这类**比 class
+      更稳**的锚点 —— 模型照着残缺的锚点列表改，会挑到较弱的那条。
+
+    ★ 单独成一条测试（而不是只靠上面的大循环）是为了让失败信息直指问题：
+      一旦有人「优化」掉属性锚点，这条会立刻红并打印是哪 29 个元素。
+    """
+    all_els = [el for el in real_tree.root.iter() if isinstance(el.tag, str)]
+    traps = compute_traps(real_tree, {f"e{i}": el for i, el in enumerate(all_els)})
+
+    dual = []
+    for key, trap in traps.items():
+        el = all_els[int(key[1:])]
+        expected = _independent_anchors(real_tree, el)
+        has_attr = any(a in ATTR_PRIORITY for a in expected)
+        has_class = any("class=" in a for a in expected)
+        if has_attr and has_class:
+            dual.append((key, el, expected, trap["use"]))
+
+    assert len(dual) == 29, f"本页实测 29 个双类锚点元素，实际 {len(dual)}"
+    for key, el, expected, use in dual:
+        assert set(use) == set(expected), (
+            key,
+            f"<{el.tag} class={el.get('class')!r}>",
+            f"丢了 {sorted(set(expected) - set(use))}",
+            f"实际 use={use}",
+        )
+        # 强锚点必须都在（id / title / data-* 比 class 稳）
+        assert any(a in ("id", "title") or a.startswith("data-") for a in use), (
+            key, use
+        )
 
 
 def test_header_div_use_falls_back_to_unique_class(real_tree: DomTree) -> None:
