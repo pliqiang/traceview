@@ -14,6 +14,35 @@
 
 ---
 
+## ⚠️ 开工前必做的两件事（M3 复核遗留，会影响你的实现）
+
+### 1. 先定死 `archive_key` 细分键口径
+
+M3 的 `merged_partition` 按 `archive_key:region_id` 聚合（`PARTITION_SEP = ":"`），
+但 `docs/ai-locator-v3-plan.md` §5.4 的示例把 `region_id` 放在
+`by_archive[archive_key]` **内部**（即键 = 纯 `archive_key`）。
+
+**两种口径不能混用**：若你照 §5.4 把两个 region 都写进同一个 `archive_key` 键，
+第二次写会**整份覆盖**第一次（`write_partition` 的「同归档二次覆盖」是被测试钉死的
+既有行为），r1 的候选会**静默丢失**。
+
+- [ ] 决定口径，并写进本文件与 `high-level-design.md` §4.3
+- [ ] 若采用 `archive_key:region_id`：`write_partition(page_key, f"{archive_key}:{region_id}", part)`
+- [ ] 若采用纯 `archive_key`：一个归档只能存一个 region 的结果，
+      **必须**在响应里明确「本次覆盖了哪个 region」，且前端要能感知
+
+### 2. `routes_ai.py` 必须自建 `page_key` 校验
+
+M3 的 store **不做** path 白名单校验（与既有 `services_locators` 一致，
+校验统一放在路由层）。实测 `write_partition("../../escape", ...)` 会把文件写到
+数据根目录**之外**。
+
+- [ ] 4 个 `/api/ai/*` 端点全部走 `_safe(page_key)`
+- [ ] 参照 `routes_pages._safe` / `_SAFE_NAME` 的既有实现，不要自己发明
+- [ ] 测试：`page_key="../../x"` 必须被拒（4xx），且**不产生任何文件**
+
+---
+
 ## 任务清单
 
 ### 第一层：契约模型
