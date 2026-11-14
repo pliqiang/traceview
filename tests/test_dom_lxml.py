@@ -638,32 +638,68 @@ def test_input_placeholder_is_a_trap_anchor(real_tree: DomTree) -> None:
     assert "id" in traps["s1"]["use"]
 
 
+def _independent_has_anchor(tree: DomTree, el: Any) -> bool:
+    """**独立判据**：该元素是否真的存在唯一锚点（不调用 ``usable_anchors``）。
+
+    ★ 为什么不复用 ``usable_anchors``：``compute_traps`` 的 ``use`` 就是
+      ``usable_anchors(tree, el)`` 的返回值（``dom_lxml.py:620``）。拿它当断言
+      右侧，等于**同一个函数比它自己** —— 恒等式，只锁住「委托关系」这一
+      结构事实，不锁任何语义。
+
+      实测后果：把 ``usable_anchors`` 改成「span 丢掉全部属性锚点」，
+      用同源判据的测试 **98 passed、NOT CAUGHT**；换成下面这份独立判据后
+      同一条变异立刻变红（多出 15 条违规，全是本有唯一 ``title`` 的
+      ``span.menu-name``）。
+
+    判据（两条独立的唯一性事实，任一条成立即有锚点）：
+
+    - ``distinguishing_attrs`` 非空（``ATTR_PRIORITY`` 里有唯一属性）
+    - 完整 class 值 ``tag[class="..."]`` 唯一命中该元素本身
+    """
+    if distinguishing_attrs(tree, el):
+        return True
+    cls = el.get("class")
+    if not cls:
+        return False
+    hits = tree.css(f'{el.tag}[class="{cls}"]') or []
+    return len(hits) == 1 and hits[0] is el
+
+
 def test_traps_use_empty_only_when_no_anchor_exists(real_tree: DomTree) -> None:
     """契约：``use`` 为空 ⟺ 该元素**既没有唯一属性，也没有唯一完整 class 值**。
 
-    ★ 这条契约改过一次，改的原因值得记住：它原本写的是「``use`` 为空 ⟺
-      ``distinguishing_attrs`` 为空」。而 :func:`usable_anchors` 加入 class 兜底
-      **正是为了**让这两者在 82 个元素上不再相等（``attrs`` 为空但 ``use``
-      非空）。旧契约等于断言「新功能没生效」。
+    ★ 这条契约改过两次，两次的原因都值得记住：
 
-      更糟的是旧版用 ``[:400]`` 取样，而那 82 个失配元素全在文档序 1688 之后
-      —— 测试靠取样巧合活着，断言的是一个已被推翻的等价关系。任何维护者把
-      取样放宽（最自然的改动）都会在**正确行为**上看到红。
+      **第一次**：它原本写「``use`` 为空 ⟺ ``distinguishing_attrs`` 为空」。
+      而 :func:`usable_anchors` 加入 class 兜底**正是为了**让这两者在 82 个元素
+      上不再相等（``attrs`` 为空但 ``use`` 非空）—— 旧契约等于断言「新功能
+      没生效」。而且旧版用 ``[:400]`` 取样，那 82 个全在文档序 1688 之后，
+      测试靠取样巧合活着；任何维护者放宽取样都会在**正确行为**上看到红。
 
-    ★ 所以这里**扫全页**：2529 个元素，82 个 class 兜底元素全部在覆盖范围内。
+      **第二次**：改成扫全页了，但右侧写的是 ``usable_anchors(real_tree, el)``
+      —— 而 ``use`` 在实现里就是该函数的返回值，于是**同一个函数比它自己**，
+      恒等式。它只锁住「``compute_traps`` 委托给了 ``usable_anchors``」，语义
+      零覆盖。实测：让 span 丢掉全部属性锚点，它照样 98 passed。
+
+    ★ 所以右侧必须是**独立判据** :func:`_independent_has_anchor`（自己算唯一
+      属性与唯一 class 值，不经过 ``usable_anchors``），并扫全页 2529 个元素。
+
+    实测口径：全页 2529 个元素中，``use`` 为空 **1787** 个（1479 无 class +
+    308 class 不唯一）；``attrs`` 空但 ``use`` 靠 class 兜底非空的 **124** 个。
     """
-    from traceview.view.dom_lxml import usable_anchors
-
     all_els = [el for el in real_tree.root.iter() if isinstance(el.tag, str)]
     traps = compute_traps(real_tree, {f"e{i}": el for i, el in enumerate(all_els)})
     assert traps
 
-    # 新契约：use 为空 ⟺ 无任何唯一锚点（属性名或完整 class 值）
     for key, trap in traps.items():
         el = all_els[int(key[1:])]
-        anchors = usable_anchors(real_tree, el)
-        assert bool(trap["use"]) == bool(anchors), (
-            key, trap["naive"], trap["use"], anchors
+        expected = _independent_has_anchor(real_tree, el)
+        assert bool(trap["use"]) == expected, (
+            key,
+            f"<{el.tag} class={el.get('class')!r}>",
+            trap["naive"],
+            trap["use"],
+            f"独立判据={expected}",
         )
 
     # 且旧契约确实**已被推翻**：存在 attrs 空但 use 非空的元素。
@@ -675,8 +711,8 @@ def test_traps_use_empty_only_when_no_anchor_exists(real_tree: DomTree) -> None:
         and not distinguishing_attrs(real_tree, all_els[int(key[1:])])
     ]
     assert rescued, "class 兜底一个都没生效，说明回落分支坏了"
-    assert len(rescued) == 82, f"实测应为 82 个，实际 {len(rescued)}"
-    # 抽查一个：body-right 是这 82 个里最典型的
+    assert len(rescued) == 82, f"陷阱域实测应为 82 个，实际 {len(rescued)}"
+    # 抽查一个：body-right 是这 82 个里最典型的（实测全文唯一）
     body = next(
         (k for k in rescued if all_els[int(k[1:])].get("class") == "body-right"), None
     )
@@ -697,9 +733,10 @@ def test_header_div_use_falls_back_to_unique_class(real_tree: DomTree) -> None:
 
     ★ 这是**曾经的缺陷**：``use`` 只取 ``distinguishing_attrs``，于是这样的
       元素被告知「你撞了 3 个」却不被告知「你的完整 class 值是唯一的」。
-      全页实测有 82 个元素属于这种情况（``attrs`` 为空、``use`` 靠 class 兜底
-      非空）；另有 897 个元素 ``use`` 为空，那是**确实**没有任何唯一锚点
-      （589 个无 class + 308 个 class 不唯一），空是诚实的。
+      实测口径（两种必须分清，混用会差一倍多）：**全量 2529 个元素**里 ``use``
+      为空 1787 个（1479 无 class + 308 class 不唯一）、class 兜底 124 个；
+      **陷阱域 1176 个元素**里 ``use`` 为空 897 个（589 无 class + 308 class
+      不唯一）、class 兜底 82 个。下面断言用的是陷阱域口径。
 
     ★ 本条测试同时钉住两件事：
       1. ``ATTR_PRIORITY`` 里确实没有唯一属性（否则回落逻辑就没被验证到）
@@ -971,13 +1008,18 @@ def test_target_values_includes_unique_non_priority_attribute(real_tree: DomTree
 
 
 def test_use_is_empty_only_when_truly_no_unique_anchor(real_tree: DomTree) -> None:
-    """契约：``use`` 为空必须等价于「确实没有任何唯一锚点」。
+    """契约（零泄漏）：``use`` 为空时，该元素的完整 class 值**也**必须不唯一。
 
-    反过来扫描全页：凡是 ``use == []`` 的元素，它的**完整 class 值**选择器
-    也不能唯一命中 —— 否则就是丢掉了现成的锚点。
+    这是 :func:`_independent_has_anchor` 的**反方向**表述，专门盯「丢锚点」：
+    凡是 ``use == []`` 且带 class 的元素，``tag[class="..."]`` 都不能唯一命中它
+    自己 —— 否则就是明明有现成锚点却没给出来。
+
+    ★ 扫全页、不设上限。旧版有 ``if checked >= 300: break``，而本页这类元素
+      实测有 **308 个**，正好漏掉最后 8 个（那 8 个在文档序末尾，恰是最容易
+      藏 bug 的位置）。
     """
-    _, all_els = real_tree.select("*")
-    assert all_els is not None
+    all_els = [el for el in real_tree.root.iter() if isinstance(el.tag, str)]
+    assert all_els
 
     checked = 0
     for el in all_els:
@@ -988,15 +1030,13 @@ def test_use_is_empty_only_when_truly_no_unique_anchor(real_tree: DomTree) -> No
         if not cls:
             continue
         checked += 1
-        # 若完整 class 值唯一命中自己，use 不该为空
         hits = real_tree.css(f'{el.tag}[class="{cls}"]') or []
         if len(hits) == 1 and hits[0] is el:
             raise AssertionError(
                 f"<{el.tag} class={cls!r}> 的 use 为空但 class 选择器唯一，"
                 f"锚点被丢弃了"
             )
-        if checked >= 300:
-            break
+    assert checked == 308, f"本页这类元素实测 308 个，实际扫到 {checked}"
 
 
 def test_traps_are_found_for_ambiguous_class(real_tree: DomTree) -> None:

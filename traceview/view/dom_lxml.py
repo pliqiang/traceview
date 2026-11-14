@@ -632,13 +632,20 @@ def usable_anchors(tree: DomTree, el: Any) -> list[str]:
       但元素的 **class 完整值**经常唯一，而 ``class`` 是复合值、天然不在
       ``ATTR_PRIORITY`` 里。
 
-      实测（归档 ``4c9bc87e153fee76``，2529 个元素全量）：``use`` 为空的元素有
-      **897 个** —— 589 个没有 class、308 个 class 不唯一，它们**确实没有任何
-      唯一锚点**，``use`` 为空是诚实的。
+      实测（归档 ``4c9bc87e153fee76``）★ 两个口径必须分开读，混用会差一倍多：
 
-      另有 **82 个**元素 ``distinguishing_attrs`` 为 ``[]``（那 11 个属性都没有
-      唯一值），但它们的**完整 class 值唯一** —— 这 82 个靠本函数的 class 兜底
-      才拿到 ``use``，没有它就会被误报成「无锚点」：
+      **全量 2529 个元素**（:func:`usable_anchors` 逐个调用，含无陷阱的元素）:
+      ``use`` 为空 **1787** 个 = 1479 无 class + 308 class 不唯一；
+      另有 **124** 个元素 ``distinguishing_attrs`` 为 ``[]`` 但完整 class 值唯一，
+      靠本函数兜底才拿到锚点。
+
+      **陷阱域 1176 个元素**（:func:`compute_traps` 真正产出 ``use`` 的范围，
+      其余 1353 个元素没有陷阱、根本不算 ``use``）:
+      ``use`` 为空 **897** 个 = 589 无 class + 308 class 不唯一；
+      class 兜底 **82** 个。两个口径的 ``class 不唯一`` 都是 308（那 308 个都有
+      陷阱），差在「无 class 且无陷阱」的元素。
+
+      下面举的三个例子属于这 82 个（陷阱域口径）:
 
           <div class='body-right'>            撞车 div:nth-of-type(2) 命中 74
                                               现成唯一锚点 div[class="body-right"]
