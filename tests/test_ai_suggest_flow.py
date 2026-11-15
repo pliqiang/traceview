@@ -107,6 +107,17 @@ def _good(i: int) -> dict:
             "kind": "css", "why": "title 唯一"}
 
 
+def _multi(i: int) -> dict:
+    """会给成 ``multi`` 的候选：``div.file-name`` 命中所有同族元素（>1）。
+
+    用途：让服务端判定出「命中 N 个」这个**已评估**的结论
+    （``evaluated=True`` / ``status="multi"``），从而验证它被算作
+    「模型给过候选」而不是「漏条」。
+    """
+    return {"key": f"e{i + 1}", "selector": "div.file-name",
+            "kind": "css", "why": "撞车"}
+
+
 class _Scripted:
     """按脚本逐轮返回；脚本耗尽后一直返回同样的"全错"。"""
 
@@ -547,15 +558,19 @@ def _fake_evidence(excluded: list[dict] | None = None):
     )
 
 
-def _fake_loop_result(*, gave_up: list[str], accepted: dict | None = None,
-                      verdicts: dict | None = None) -> dict:
+def _fake_loop_result(*, gave_up: list[str] | None = None,
+                      accepted: dict | None = None,
+                      verdicts: dict | None = None, attempts: dict | None = None,
+                      missing: list[str] | None = None) -> dict:
+    """伪造一份 ``run_tool_loop`` 的返回值（只填 ``_assemble`` 会读的字段）。"""
     from traceview.api.services_ai_provider import ChatUsage as _U
 
     return {
         "final": None, "turns": 1, "trace": [], "usage": _U(1, 1, "m"),
-        "stop_reason": "all_hit", "unverified_keys": [], "gave_up": list(gave_up),
+        "stop_reason": "all_hit", "unverified_keys": [], "gave_up": list(gave_up or []),
         "accepted": dict(accepted or {}), "verdicts": dict(verdicts or {}),
-        "attempts": {}, "missing": [], "error": "", "error_kind": "",
+        "attempts": dict(attempts or {}), "missing": list(missing or []),
+        "error": "", "error_kind": "",
     }
 
 
@@ -689,6 +704,162 @@ def test_missing_excludes_keys_recovered_in_later_round(wired):
     assert out["written"] == 3
     assert out["missing"] == [], f"补回来的 key 不该留在 missing：{out['missing']}"
     _assert_balance(out)
+
+
+def test_missing_excludes_keys_that_only_ever_got_multi(wired):
+    """★★ 二次复核必修 1 残留 A：模型给过 ``multi`` 的 key 不算"漏条"。
+
+    场景：4 元素；第 1 轮 e1 正确 + e2/e3/e4 都给 ``div.file-name``（multi）；
+    第 2-4 轮只补 e3/e4，把 e2 漏掉。
+
+    e2 明明**给过候选**（命中多个、``evaluated=True``、已落进
+    ``unverified_items``），只是后续轮次没再提它。若它留在 ``missing`` 里，
+    前端会把「命中 N 个待人工确认」误显示成「模型漏了这条」。
+    """
+    # 本 fixture 的 _HTML 有 len(_TITLES) 个同族 file-name → div.file-name 全命中
+    family = len(_TITLES)
+    provider = _Scripted([
+        {"results": [_good(0),
+                     _multi(1), _multi(2), _multi(3)]},   # e2-e4 都是 multi
+        {"results": [_good(2), _good(3)]},                 # 只补 e3/e4，漏 e2
+        {"results": [_good(2), _good(3)]},
+        {"results": [_good(2), _good(3)]},
+    ])
+
+    out = suggest.suggest_region(_PAGE, _ARCHIVE, _REGION, _elements(4),
+                                 provider=provider, max_turns=4)
+
+    assert out["missing"] == [], f"给过 multi 的 key 不算漏条：{out['missing']}"
+    # e2 仍然在 unverified 里（它确实没通过唯一性校验），但**不在** missing
+    assert "e2" in out["unverified"]
+    row = next(r for r in out["unverified_items"] if r["key"] == "e2")
+    assert row["verified"]["status"] == "multi"
+    assert row["verified"]["hits"] == family
+    assert row["verified"]["evaluated"] is True
+    _assert_balance(out)
+
+
+def test_missing_excludes_gave_up_keys(wired):
+    """★★ 二次复核必修 1 残留 B：模型主动放弃的 key 不能同时出现在 ``missing``。
+
+    场景：第 1 轮 e1 正确 + ``give_up_keys=["e2"]``，e3 从未给出。
+
+    期望 ``gave_up=['e2']`` 且 ``missing=['e3']`` —— e2 是"放弃"，不是"漏条"，
+    两条同时出现会让前端显示矛盾的状态。
+    """
+    provider = _Scripted([
+        {"results": [_good(0)], "give_up_keys": ["e2"]},
+        {"results": []},
+        {"results": []},
+    ])
+
+    out = suggest.suggest_region(_PAGE, _ARCHIVE, _REGION, _elements(3),
+                                 provider=provider, max_turns=2)
+
+    assert out["gave_up"] == ["e2"]
+    assert "e2" not in out["missing"], "放弃的 key 不能也算漏条"
+    assert sorted(out["missing"]) == ["e3"]
+    _assert_balance(out)
+
+
+def test_missing_excludes_candidate_that_was_rejected(wired):
+    """给过候选但被判 miss 的 key 也不算"漏条"（它进 ``rejected``）。"""
+    provider = _Scripted([
+        {"results": [_good(0),
+                     {"key": "e2", "selector": 'div[title="没有这个"]',
+                      "kind": "css", "why": ""}]},
+    ])
+
+    out = suggest.suggest_region(_PAGE, _ARCHIVE, _REGION, _elements(2),
+                                 provider=provider, max_turns=1)
+
+    assert [r["key"] for r in out["rejected"]] == ["e2"]
+    assert out["missing"] == []
+    _assert_balance(out)
+
+
+def test_missing_reports_key_never_proposed_at_all(wired):
+    """⭐ 边界：**从头到尾一次都没给过**的 key 必须仍在 ``missing`` 里。
+
+    这是 F3 两次修正都在守的边界 —— 别把字段搞成恒空。只给 e1，
+    e2/e3 一次都没出现在任何一轮的 ``results`` 里。
+    """
+    provider = _Scripted([
+        {"results": [_good(0)]},
+        {"results": [_good(0)]},
+    ])
+
+    out = suggest.suggest_region(_PAGE, _ARCHIVE, _REGION, _elements(3),
+                                 provider=provider, max_turns=2)
+
+    assert sorted(out["missing"]) == ["e2", "e3"], "never-seen 的 key 必须报出来"
+    # 它们同时也在 unverified 里 —— 不矛盾（一个说没验过、一个说没试过）
+    assert sorted(out["unverified"]) == ["e2", "e3"]
+    _assert_balance(out)
+
+
+# ---------------------------------------------------------------------------
+# F3 终态口径的**单元级**双保险（直接喂 _assemble）
+#
+# ★ 为什么要单独测 `_assemble`：`missing` 在循环层是**累计**的中间态
+#   （"某轮没返回过"），终态过滤只发生在 `_assemble`。路径测试能覆盖它，
+#   但一旦 `_assemble` 的过滤规则被改错，路径测试要跑完 4 轮才发现；
+#   直接喂它伪造的 results 能把口径钉在最小单元上。
+# ---------------------------------------------------------------------------
+
+
+def test_assemble_missing_drops_multi_only_keys():
+    """残留 A 的单元级：``verdicts`` 里有的 key（被判定过，含 multi）不算漏条。"""
+    item = suggest.SuggestItem(key="e1", selector='div[title="A"]', kind="css")
+    els = [{"key": f"e{i}", "identity_sel": "div"} for i in (1, 2, 3)]
+    results = [_fake_loop_result(
+        accepted={"e1": (item, 1)},
+        verdicts={"e2": {"status": "multi", "hits": 8, "same_target": False,
+                         "rule": ""}},
+        missing=["e2"],
+    )]
+
+    out = suggest._assemble(
+        results, evidence=_fake_evidence(), page_key="p", archive_key="a" * 16,
+        region_id="r", elements=els, warnings=[], model="m",
+    )
+
+    assert out["missing"] == []
+    assert "e2" in out["unverified"], "它仍在 unverified（确实没通过唯一性）"
+
+
+def test_assemble_missing_drops_gave_up_keys():
+    """残留 B 的单元级：放弃的 key 不算漏条，但其他 never-seen 的仍在。"""
+    item = suggest.SuggestItem(key="e1", selector='div[title="A"]', kind="css")
+    els = [{"key": f"e{i}", "identity_sel": "div"} for i in (1, 2, 3)]
+    results = [_fake_loop_result(
+        accepted={"e1": (item, 1)}, gave_up=["e2"], missing=["e2", "e3"],
+    )]
+
+    out = suggest._assemble(
+        results, evidence=_fake_evidence(), page_key="p", archive_key="a" * 16,
+        region_id="r", elements=els, warnings=[], model="m",
+    )
+
+    assert out["gave_up"] == ["e2"]
+    assert out["missing"] == ["e3"]
+
+
+def test_assemble_missing_drops_keys_with_attempts():
+    """``attempts`` 里有的 key 也算"给过"（防 ``verdicts`` 缺项的兜底）。"""
+    item = suggest.SuggestItem(key="e1", selector='div[title="A"]', kind="css")
+    att = suggest.SuggestItem(key="e2", selector="div.bad", kind="css")
+    els = [{"key": f"e{i}", "identity_sel": "div"} for i in (1, 2)]
+    results = [_fake_loop_result(
+        accepted={"e1": (item, 1)}, attempts={"e2": att}, missing=["e2"],
+    )]
+
+    out = suggest._assemble(
+        results, evidence=_fake_evidence(), page_key="p", archive_key="a" * 16,
+        region_id="r", elements=els, warnings=[], model="m",
+    )
+
+    assert out["missing"] == []
 
 
 def test_missing_still_reports_keys_never_recovered(wired):

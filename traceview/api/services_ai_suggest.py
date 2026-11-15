@@ -808,32 +808,54 @@ def _assemble(
         # 剩下的都是"没验完"：multi（命中多个，落盘标黄）与从未给出候选的
         unverified.append(_unverified_entry(key, identity_sel, last, verdict))
 
-    # ★ ``missing`` 的语义要说准（M5 复核 F3）：
+    # ★ ``missing`` 的语义（M5 复核 F3，二次修正）：
     #
     #   v3 §6.0.5 的定义 ``missing = requested - seen`` 是**单轮**语义
     #   （"这一轮模型没返回这个 key"）。循环层按轮累计，所以第 1 轮漏掉的
     #   key 会一直留在集合里 —— 于是第 2 轮补上后，响应里同时出现
-    #   ``missing=['e2']`` 与 ``items`` 含 e2，前端会显示"模型漏了 e2"
-    #   而 e2 明明在里面。
+    #   ``missing=['e2']`` 与 ``items`` 含 e2。
     #
-    #   终态口径 = "模型**从头到尾都没给过**这个 key"，即剔除所有曾经给过
-    #   候选的 key。怎么做：``missing`` 里出现的 key 都是"某轮没返回"的，
-    #   只要它后来被 ``results`` 覆盖过就会被 ``_read_final`` 认成 proposed
-    #   从而不再进 ``absent``；但那是**逐轮**判断，累计集合不会自动收缩。
-    #   所以这里按"最终是否拿到结果"过滤：
+    #   终态口径 = **"模型从头到尾都没给过这个 key"**。
     #
-    #   - 已 ``written``（唯一命中）→ 一定给过，剔除；
-    #   - 已进 ``rejected``（miss / invalid / wrong_target）→ 也给过，剔除；
-    #   - 既没 written 也没 rejected，且从未给过 → 留在 ``missing``。
-    #     这类 key 同时出现在 ``unverified`` 里，**这不是矛盾**：``unverified``
-    #     说"没验过"，``missing`` 说"模型一次都没试" —— 两条都是事实，
-    #     前端可以显示"模型未给出"（比笼统的"未校验"更有信息量）。
+    #   ★ 第一版只剔了 ``written`` 与 ``rejected``（二次复核必修 1）——
+    #     矫正过度，漏了两类"其实给过"的 key：
     #
-    #   ★ 刻意**不**按"所有已落盘 key"过滤（那会把 never-seen 的也剔掉，
-    #     ``missing`` 就永远是空数组 —— 一个永远为空的字段等于没有）。
-    #   ★ 修复要求的硬约束仍然满足：已落盘的 key（``items``）绝不会留在
-    #     ``missing`` 里。
-    proposed_keys = written_keys | {str(row.get("key") or "") for row in rejected}
+    #     残留 A：模型给过 ``multi``（命中 8 个、``evaluated=True``、已落进
+    #       ``unverified_items``），只因后续轮次没再提它就被算成"漏条"。
+    #       前端会把「命中 8 个待人工确认」显示成「模型漏了这条」。
+    #     残留 B：模型**主动放弃**（``give_up_keys``）的 key 同时出现在
+    #       ``gave_up`` 与 ``missing`` 里，自相矛盾。
+    #
+    #   所以"给过"= 下列任一条成立：
+    #
+    #   - ``written``：唯一命中并通过，落进 ``items``；
+    #   - ``rejected``：给过候选且被判定为 miss / invalid_syntax / wrong_target；
+    #   - ``verdicts``：给过候选且被服务端判定过（**含 multi**）；
+    #   - ``attempts``：给过候选但没通过（判定行的补充，防 verdicts 缺项）；
+    #   - ``gave_up``：模型主动放弃（``give_up_keys``）。
+    #
+    #   ★ 剩下的才是真"从未给过"：这类 key 同时出现在 ``unverified`` 里，
+    #     **不矛盾** —— ``unverified`` 说"没验过"，``missing`` 说"模型一次
+    #     都没试"。两条都是事实，前端可显示"模型未给出"。
+    #   ★ 刻意**不**按"所有已落盘 key"过滤：那会把 never-seen 的也剔掉，
+    #     ``missing`` 变成恒空字段（等于没有）—— 上一轮正是因此拒绝了那个
+    #     建议。现在的写法两个边界都守住：给过的不留、没给过的仍在。
+    #   ★ 关于 ``verdicts`` 这一项：实测它对 ``missing`` 过滤**没有独立载荷**
+    #     —— 只在 ``verdicts`` 不在 ``attempts`` 的 key 恰恰是已 ``hit`` 的
+    #     （已由 ``written_keys`` 覆盖）；而"给过但没通过"的 key 一定同时写进
+    #     ``attempts``。所以 ``verdicts`` / ``written_keys`` / ``attempts`` 三者
+    #     是**冗余**的，删掉 ``verdicts`` 也不会让残留 A 复现。
+    #     保留它的理由：① 它是"服务端判定过这个 key"这一事实的**直接**表达，
+    #     可读性最强；② 与 ``attempts`` 的写入时机解耦（未来若调整
+    #     ``run_tool_loop`` 不再给多命中条写 ``attempts``，这里仍然成立）。
+    #     这与 F1 的两层防御是同一思路：宁可冗余，不要单点。
+    proposed_keys = (
+        written_keys
+        | {str(row.get("key") or "") for row in rejected}
+        | set(verdicts)        # 被判过 → 一定给过候选（含 multi）
+        | set(attempts)        # 给过但没通过
+        | gave_up_set          # 模型主动放弃
+    )
     missing = {
         k for k in missing if k in requested_keys and k not in proposed_keys
     }
