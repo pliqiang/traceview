@@ -132,6 +132,84 @@ def _now() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+#: 第二阶段（不给 tools）的要求，拼在 ``SYSTEM_COVERAGE`` 之后。
+#:
+#: ★ 单独成句而不是改 ``SYSTEM_COVERAGE``：那份系统提示是**两阶段共用**的，
+#:   把"不要调工具"写进去会让第一阶段也无工具可用。
+#:   措辞里点明"你已经查过了"，是因为模型在第 1 阶段之后确实拿到了工具结果，
+#:   不点明它会以为自己还没查、继续要工具。
+FORCE_FINAL_SUFFIX = """
+
+## ★ 本轮要求（覆盖上面的工具说明）
+
+你在上一轮**已经调用过**校验工具并拿到了真实结果（见下方「上一轮校验反馈」）。
+本轮**不要再调用任何工具**，直接按要求输出最终 JSON。
+"""
+
+
+def _force_final(
+    provider: Any,
+    *,
+    pending: list[dict],
+    turn: int,
+    feedback: dict | None,
+    block: dict | None,
+    timeout: float,
+    total: ChatUsage,
+) -> dict:
+    """第二阶段：不带 tools 走 ``chat()``，把最终答案逼出来。
+
+    返回可直接交给 :func:`_read_final` 的 ``final`` dict。三种出口：
+
+    - 成功 → ``{"results": [...]}``（可能还带 ``give_up_keys``）
+    - 失败 → ``{"_error": ..., "_error_kind": ...}``（调用方转 ``STOP_ERROR``）
+    - 拿不到 → ``{}``（调用方本轮空转，交给外层重试）
+
+    ``_usage`` 由调用方取出累加，故这里把它塞回返回的 dict 里 —— 保持
+    函数签名简单（不额外返回元组），代价是一个下划线前缀的键。
+
+    ★ 为什么走 ``chat()`` 而不是再调一次 ``chat_with_tools`` 但把 ``tools=[]``：
+      ``chat()`` 已经带着 **schema 校验 + 截断识别 + 脱敏**，是「抠一个 JSON」
+      这件事的现成实现；``chat_with_tools`` 的职责是「调度工具」，不该兼差。
+
+    ★ provider 没实现 ``chat()`` 时（测试里的极简假 provider）退回 ``{}`` ——
+      调用方本轮空转，行为与改造前**完全一致**。这样两阶段是**增量**能力，
+      不会让既有假 provider 的测试集体失效；真实 provider 都实现了 ``chat()``
+      （``ChatGptProvider`` / ``ClaudeProvider`` 都继承 ``Provider``）。
+    """
+    if not callable(getattr(provider, "chat", None)):
+        return {"_usage": total}
+
+    user = prompts.build_user_prompt(pending, turn=turn, feedback=feedback, block=block)
+    try:
+        res = provider.chat(
+            system=prompts.SYSTEM_COVERAGE + FORCE_FINAL_SUFFIX,
+            user=user,
+            schema=prompts.result_schema(),
+            timeout=timeout,
+        )
+    except Exception as exc:  # noqa: BLE001 —— provider 契约是"不抛"，但别让意外炸整批
+        return {
+            "_error": f"{type(exc).__name__}: {exc}",
+            "_error_kind": "upstream",
+            "_usage": total,
+        }
+
+    total = _add_usage(total, getattr(res, "usage", None) or ChatUsage())
+    if getattr(res, "error", None):
+        return {
+            "_error": str(res.error),
+            "_error_kind": str(getattr(res, "error_kind", "") or "upstream"),
+            "_usage": total,
+        }
+    content = getattr(res, "content", None)
+    if not isinstance(content, dict):
+        return {"_usage": total}
+    out = dict(content)
+    out["_usage"] = total
+    return out
+
+
 # ---------------------------------------------------------------------------
 # T5-8：多轮 tool 循环
 # ---------------------------------------------------------------------------
@@ -215,12 +293,44 @@ def run_tool_loop(
             )
         if kind == STOP_MAX_TURNS:
             # ★ 轮数用尽**不是错误**（``final`` 空、``error`` 也为空）。
-            #   本轮没有可比对的最终结果 → pending 不推进，外层继续下一轮。
-            trace.append({"turn": turn, "proposed": 0, "passed": 0,
-                          "note": "provider_tool_turns_exhausted"})
-            continue
+            #
+            # ★★ 两阶段（M6 之后接真实模型暴露的缺陷）：只调工具**不会**让模型
+            #    自动收敛。实测 deepseek-v4-flash 有 tools 可用时会一直调 ——
+            #    ``max_turns`` 提到 4 仍然是 4 轮全 ``tool_calls``、``final`` 恒空，
+            #    26 个元素全落 unverified。v3 §6A.1「不强制 tool_choice 让模型
+            #    能提前给答案」的前提对这个模型不成立。
+            #
+            #    所以：本轮的工具往返**已经执行过**（``run_tool`` 在
+            #    ``chat_with_tools`` 内部跑完，``trace`` 里有 tool_calls），
+            #    这里再补一次**不带 tools** 的 ``chat()`` 把最终答案逼出来。
+            #    它带 schema 校验，比 tool loop 的 ``final`` 更可靠。
+            final = _force_final(
+                provider, pending=pending, turn=turn, feedback=feedback,
+                block=block, timeout=timeout, total=total,
+            )
+            total = final.pop("_usage", total)
+            if final.get("_error"):
+                return _loop_result(
+                    final=last_final, turns=turns, trace=trace, usage=total,
+                    stop_reason=STOP_ERROR,
+                    unverified_keys=[str(el.get("key") or "") for el in pending],
+                    gave_up=gave_up, accepted=accepted, verdicts=verdicts,
+                    attempts=attempts, missing=missing,
+                    error=str(final.get("_error") or ""),
+                    error_kind=str(final.get("_error_kind") or ""),
+                )
+            if not final:
+                # 第二阶段也拿不到答案（例如模型仍不回 JSON）→ 本轮空转，
+                # 交给外层下一轮重试，最终由 max_turns 收口成 unverified。
+                trace.append({"turn": turn, "proposed": 0, "passed": 0,
+                              "note": "provider_tool_turns_exhausted"})
+                continue
+            trace.append({"turn": turn, "note": "forced_final_after_tool_turns"})
+            result_final = final
+        else:
+            result_final = result.final or {}
 
-        final = result.final or {}
+        final = result_final
         last_final = final
         items, shape_bad, extras = _read_final(final, pending)
 
