@@ -273,7 +273,10 @@ def run_tool_loop(
         failed = {str(r.get("key") or "") for r in rows
                   if r.get("status") != tools.STATUS_HIT}
         # 结构坏条 / 模型漏条也要留在 pending（否则它们静默消失）
-        failed |= {str(row.get("key") or "") for row in shape_bad if row.get("key")}
+        #
+        # ★ 不在这里补 ``shape_bad`` 的 key：``validate_batch`` 产出的坏行只有
+        #   ``reason`` / ``index`` / ``detail``，**从不带 ``key``** —— 拿不到 key
+        #   就无从补进 pending，能补的只是 ``absent``（模型压根没回这条）。
         failed |= absent
         feedback = {"results": rows, "shape_bad": shape_bad}
 
@@ -831,7 +834,11 @@ def _assemble(
     #   - ``written``：唯一命中并通过，落进 ``items``；
     #   - ``rejected``：给过候选且被判定为 miss / invalid_syntax / wrong_target；
     #   - ``verdicts``：给过候选且被服务端判定过（**含 multi**）；
-    #   - ``attempts``：给过候选但没通过（判定行的补充，防 verdicts 缺项）；
+    #   - ``attempts``：给过候选但没通过（是 ``verdicts`` 里失败子集的直接表达）；
+    #
+    #   ★ 实测 ``attempts ⊆ verdicts`` 恒成立：两者的写入在 ``run_tool_loop``
+    #     的同一个循环体里（写 ``attempts`` 之前必然已写 ``verdicts``）。
+    #     所以这两项互为冗余，保留双份只为表达清晰，不是缺一不可。
     #   - ``gave_up``：模型主动放弃（``give_up_keys``）。
     #
     #   ★ 剩下的才是真"从未给过"：这类 key 同时出现在 ``unverified`` 里，

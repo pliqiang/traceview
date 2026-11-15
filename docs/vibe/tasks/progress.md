@@ -36,8 +36,8 @@ M4 模型协议层 ───────────────────┘
 | **M1** DOM 基础层 | `docs/vibe/tasks/M1-dom.md` | 12 + 1 门禁 | M2 | `4efe4d0` | - [x] |
 | **M3** 存储层 | `docs/vibe/tasks/M3-store.md` | 9 + 1 门禁 | 无 | `9b87d95` | - [x] |
 | **M4** 模型协议层 | `docs/vibe/tasks/M4-provider.md` | 10 + 1 门禁 | 无 | `39df6f2` | - [x] |
-| **M5** AI 编排层 | `docs/vibe/tasks/M5-orchestration.md` | 16 + 1 门禁 | M1,M2,M3,M4 | — | - [ ] |
-| **M6** 前端层 | `docs/vibe/tasks/M6-frontend.md` | 10 + 1 门禁 | M5 | — | - [ ] |
+| **M5** AI 编排层 | `docs/vibe/tasks/M5-orchestration.md` | 16 + 1 门禁 | M1,M2,M3,M4 | `df1d132` | - [x] |
+| **M6** 前端层 | `docs/vibe/tasks/M6-frontend.md` | 10 + 1 门禁 | M5 | `ee488a7` | - [ ] |
 
 **总计**：65 个执行任务 + 6 个复核门禁
 
@@ -46,6 +46,8 @@ M4 模型协议层 ───────────────────┘
 > **M2 已完成**（两轮）。**M3 已完成**（一轮，12 个变异 9 CAUGHT）。
 > **M4 已完成**（四轮：`chat()` 判空 → `function` 逃逸 → 顶层非 dict 无测试
 > → PASS）。
+> **M5 已完成**（三轮：`give_up` 破等式 → `missing` 漏两桶 → PASS）。
+> **M6 代码已提交，复核进行中**。
 >
 > M4 遗留一个低 severity 项：元测试的正则匹配是「有交集即选中」，
 > 会给 HTTP `except` 加 `AttributeError` 的构建误报（失败方向安全，多报不漏报）。
@@ -86,6 +88,9 @@ M4 模型协议层 ───────────────────┘
 | M4 | 2 | NEEDS_FIX | 1 | `try` 只包解包阶段，调度循环里的 `function` 字段逃逸 |
 | M4 | 3 | NEEDS_FIX | 1 | 顶层 JSON 非 dict 行为正确但无测试（收窄 except 后 149 全绿却真逃逸） |
 | M4 | 4 | **PASS** | 0 | 8 值 ×2 协议 0 逃逸；2 变异 CAUGHT；宽 except 必要性经隔离实验证明 |
+| M5 | 1 | NEEDS_FIX | 4 | `give_up_keys` 未过滤破等式（High）、服务层不防重复 key、`missing` 含已补回、`verdict_of` 死代码 |
+| M5 | 2 | NEEDS_FIX | 1 | F3 修过头：`proposed_keys` 漏 `unverified` 与 `gave_up` 两桶 |
+| M5 | 3 | **PASS** | 0 | 两处残留经独立复现确认已修；`missing` 保有真实语义；10 场景 4 不变量 0 违规 |
 | M5 | | | | |
 | M6 | | | | |
 
