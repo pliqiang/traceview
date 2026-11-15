@@ -427,10 +427,37 @@ def put_page_regions(page_key: str, body: RegionsSaveBody):
 
 
 class ElementItemBody(BaseModel):
+    """一条采集进来的元素。
+
+    ★ 后三个字段是**来源标记**：这条标注是从 AI 候选采纳的（M6 / T6-8）。
+
+      · 三个字段**全部有默认值**，所以老客户端（不带它们）完全不受影响 ——
+        既不用改请求，也不会因为缺字段拿到 422。
+      · 这个模型刻意**不**设 ``extra="forbid"``（与全文件一致）：前端将来多传
+        一个字段不该让一次采集整体失败。
+      · 只有 ``from_ai`` 为真时，后两个字段才会被写进 ``locators.json``
+        （见 ``services_locators._clean_item``）—— 普通采集项的落盘数据里
+        **不会**多出三个空字段，既有数据的形状一点不变。
+    """
+
     selector: str = Field(min_length=1, max_length=500)
     tag: str = Field(default="", max_length=32)
     text: str = Field(default="", max_length=200)
     local_box: LocatorLocalBoxBody | None = None
+
+    #: 这条是从 AI 候选采纳的。`False`（默认）= 人采集的。
+    from_ai: bool = False
+    #: 采纳的是哪一条 AI 候选（`ai_suggestions.json` 里那条的 `key`）。
+    #:
+    #: ★ 这里**故意不设 `max_length=64`**，虽然 M5 的 ``MAX_KEY = 64`` 是同一个
+    #:   概念。理由是这个字段的收口方式应当与同文件里 `text`（`<=200` 在
+    #:   ``_clean_item`` 里**截断**而不是拒收）保持一致：它是一条**溯源注记**，
+    #:   不是请求语义的一部分 —— 为一个超长的辅助字段让整次采集 422，
+    #:   等于让人因为"AI 的 key 长了点"而丢掉一个他明确要的定位。
+    #:   截断到 64 的动作在 ``services_locators._clean_item`` 里做，判据只有一份。
+    ai_suggestion_key: str = Field(default="", max_length=512)
+    #: 采纳时间（ISO 时间戳）。同上：宽松收、按 40 截断。
+    ai_generated_at: str = Field(default="", max_length=512)
 
 
 class LocatorLocalBoxBody(BaseModel):

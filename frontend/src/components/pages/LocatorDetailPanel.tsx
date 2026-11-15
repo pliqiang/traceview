@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, Eye, EyeOff, Loader2, Pencil, Trash2, X } from "lucide-react";
 
 import type {
+  AiSuggestionItem,
   PageElement,
   RegionKind,
   ScopedRegion,
@@ -14,6 +15,7 @@ import type { ProbeResult } from "@/lib/preview/target-outline";
 import { GrowTextarea } from "@/components/ui/grow-textarea";
 import { PanelShell } from "@/components/ui/panel";
 import { REGION_COLOR, REGION_LABEL } from "@/lib/regions";
+import { aiStatusBadge, mergeCandidates, type MergedCandidate } from "@/lib/ai-candidates";
 import {
   composeTemplate,
   diagnoseBase,
@@ -91,13 +93,30 @@ function LocatorCandidates({
   templateEditorOpen = true,
   onToggleTemplateEditor,
   onClearTemplate,
+  adoptedFromAi,
 }: {
   cands: LocatorCandidate[];
   picked: string;
   probeResults?: ProbeResult[] | null;
-  onPickCandidate?: (locator: string) => void;
+  /**
+   * 点一条候选。
+   *
+   * ★ 传的是 `LocatorCandidate` 而不是字符串：AI 行需要它带回
+   *   `ai` 载荷（来源 + `ai_suggestion_key`），否则"从 AI 候选采纳"这条路径
+   *   就没有来源信息可写（T6-8）。
+   */
+  onPickCandidate?: (c: LocatorCandidate) => void;
   identitySelector: string;
   emptyNote: string;
+  /**
+   * 这条定位**落盘时**带着 `from_ai`（= 人采纳过 AI 候选的选择已经保存）。
+   *
+   * ★ 与候选行上的 `AI` 徽章是**两件事**：徽章说"这一条是 AI 提的候选"，
+   *   这个说"这条资产当初是从 AI 候选采纳来的"。前者会随 AI 候选被丢弃而消失
+   *   （它来自 `ai_suggestions.json`），后者是 `locators.json` 里的事实、永远在。
+   *   压成同一个标记，会让人在候选被清掉之后以为"这条从来没经过 AI"。
+   */
+  adoptedFromAi?: boolean;
   /**
    * 模板编辑器的**展开态**（由调用方持有，跨"切换候选"保持不变）。
    *
@@ -163,7 +182,15 @@ function LocatorCandidates({
      *   用户的原话是「这样就不需要显示两遍了？」。
      */
     showExpression = true,
-  ) => (
+  ) => {
+    /*
+      ★ AI 行：在**同一行**里多一个 `AI` 徽章 + 一个状态徽章。
+        不新开一块 UI、不改普通候选的渲染 —— 混排的意义就是"它们长得一样，
+        只有来源和结论不同"。徽章里 `title` 挂 `ai_why`（模型原话）。
+    */
+    const ai = (c as MergedCandidate).ai;
+    const aiBadge = ai ? aiStatusBadge(ai) : null;
+    return (
     <>
       <span className="flex items-center gap-1">
         {/*
@@ -184,6 +211,45 @@ function LocatorCandidates({
         >
           {c.confidence}
         </span>
+        {/*
+          ★ AI 徽章必须在 `why` **前面**：它是最短的身份标记，
+            挤在后面会被 `truncate` 的 why 顶掉。
+          ★ 只给形状、不写"AI 生成"四个字：面板窄，且下面还有状态徽章。
+            `title` 里给完整的 `ai_why`（模型原话），那才是要读的内容。
+        */}
+        {ai ? (
+          <span
+            data-tv-ai-badge="1"
+            data-tv-ai-status={ai.verified.status}
+            className="shrink-0 rounded bg-primary/15 px-1 text-[10px] font-semibold text-primary"
+            title={
+              (ai.ai_why || "AI 生成的定位候选") +
+              (ai.verified.status === "multi"
+                ? `\n命中 ${ai.verified.hits} 个元素（黄色 = 指不准，需人工确认）`
+                : ai.verified.status === "unverified"
+                  ? "\n未校验：模型没给出可用候选"
+                  : "\n服务端已验：唯一命中目标元素")
+            }
+          >
+            AI
+          </span>
+        ) : null}
+        {ai && aiBadge ? (
+          <span
+            data-tv-ai-state={ai.verified.status}
+            /*
+              ★ 把 `hits` 单独暴露成属性：验收要断言"`multi` 那条显示黄 + 命中数"。
+                只靠读文本是脆的（文案会改），读属性是稳的。
+                `hit` 恒为 1、`unverified` 恒为 0，两个都照实写 ——
+                让"这里是 0 因为没验过"和"这里是 0 因为没写钩子"能分开。
+            */
+            data-tv-ai-hits={ai.verified.hits}
+            className={"shrink-0 rounded px-1 text-[10px] font-medium " + aiBadge.cls}
+            title={aiBadge.hint}
+          >
+            {aiBadge.text}
+          </span>
+        ) : null}
         <span className="min-w-0 flex-1 truncate text-[10px] text-faint-foreground">
           {c.why}
         </span>
@@ -218,11 +284,16 @@ function LocatorCandidates({
       {showExpression ? (
         <span className="mono mt-0.5 block break-all text-[10px] leading-relaxed text-foreground/90 select-all">
           {/* ★ 模板行显示的是**表达式**，不是它的稳定标识（标识是内部用的）。 */}
-          {isTpl ? ((c as { display?: string }).display ?? c.locator) : c.locator}
+          {isTpl
+            ? ((c as { display?: string }).display ?? c.locator)
+            : ai && !ai.selector
+              ? "（没有候选：selector 留空）"
+              : c.locator}
         </span>
       ) : null}
     </>
-  );
+    );
+  };
 
   return (
     <div className="mb-2">
@@ -247,6 +318,13 @@ function LocatorCandidates({
             const on = c.locator === picked;
             const pr = probeOf(c.locator);
             const isTpl = c.basis === "template";
+            /*
+              ★ AI 的 `unverified` 行 `selector` 是空的 —— 它没有可用定位，
+                不能点选（选中它等于把资产清空）。仍然显示（"模型没给出候选"
+                这件事必须看得见），但不可点。
+            */
+            const ai = (c as MergedCandidate).ai;
+            const selectable = !(ai && !ai.selector);
 
             /*
               ★ 模板行**不能**整体是个 `<button>`：选中后它要在原地展开
@@ -279,7 +357,7 @@ function LocatorCandidates({
                   <div className="flex items-start gap-1">
                     <button
                       type="button"
-                      onClick={() => onPickCandidate?.(c.locator)}
+                      onClick={() => onPickCandidate?.(c)}
                       title={on ? "当前使用的就是这一条" : "改用这一条（集合定位）"}
                       className="min-w-0 flex-1 px-1.5 py-1 text-left hover:bg-primary/5"
                     >
@@ -408,13 +486,26 @@ function LocatorCandidates({
                 data-tv-candidate-active={on ? "1" : "0"}
                 data-tv-candidate-template="0"
                 data-tv-candidate-probe={pr?.state ?? ""}
-                onClick={() => onPickCandidate?.(c.locator)}
-                title={pr ? PROBE_LABEL[pr.state].hint : c.why}
+                data-tv-candidate-ai={ai ? ai.verified.status : ""}
+                disabled={!selectable}
+                onClick={() => onPickCandidate?.(c)}
+                title={
+                  !selectable
+                    ? "这条没有可用 selector（模型没给出候选），不能选用"
+                    : pr
+                      ? PROBE_LABEL[pr.state].hint
+                      : ai
+                        ? ai.ai_why || c.why
+                        : c.why
+                }
                 className={
                   "block w-full rounded border px-1.5 py-1 text-left transition-colors " +
                   (on
                     ? "border-primary/60 bg-primary/10"
-                    : "border-border bg-background/40 hover:bg-accent/60")
+                    : "border-border bg-background/40 hover:bg-accent/60") +
+                  // ★ 不可选的 AI 行（无 selector）压暗，但**仍然可读** —— 它是在说
+                  //   "模型没给出候选"，压到看不见就等于隐瞒了一条结论。
+                  (selectable ? "" : " cursor-not-allowed opacity-60 hover:bg-background/40")
                 }
               >
                 {rowBody(c, on, false, pr)}
@@ -454,6 +545,20 @@ function LocatorCandidates({
         <div className="mono mt-0.5 break-all text-[10px] leading-relaxed text-muted-foreground select-all">
           {identitySelector}
         </div>
+        {/*
+          ★ T6-8 的**落盘证据**必须看得见：这条资产是"从 AI 候选采纳"的。
+            只写进 `locators.json` 而不显示，人无法核对它到底有没有存对 ——
+            而这个字段正是"下次别再为同一元素花钱"的唯一依据。
+        */}
+        {adoptedFromAi ? (
+          <div
+            data-tv-adopted-from-ai="1"
+            className="mt-1 rounded bg-primary/10 px-1 py-0.5 text-[10px] leading-snug text-primary"
+            title="这条定位已写入 locators.json 的 from_ai 标记；「AI 生成」会跳过它，不再重复分析"
+          >
+            来自 AI 候选（已落盘 `from_ai`）
+          </div>
+        ) : null}
       </div>
     </div>
   );
@@ -1079,6 +1184,7 @@ export function LocatorDetailPanel({
   onTemplateProbe,
   onSuggestTemplate,
   onClose,
+  aiCandidates,
 }: {
   locator: PageElement | null;
   /**
@@ -1126,7 +1232,14 @@ export function LocatorDetailPanel({
    *   换高亮等于什么都没验，而人点它就是想确认"这条到底指哪儿"。
    */
   activeCandidate?: string;
-  onPickCandidate?: (locator: string) => void;
+  /**
+   * 选中的候选变了。
+   *
+   * ★ 带的是整条候选（不是字符串）：AI 行要在采纳时回传
+   *   `ai_suggestion_key` / `identity_sel`（T6-8），光有 locator 字符串
+   *   就丢了来源信息。
+   */
+  onPickCandidate?: (c: LocatorCandidate) => void;
   /**
    * 探针结论，按 `locator` 查。`null` = 还没验完（不显示任何结论）。
    *
@@ -1145,6 +1258,15 @@ export function LocatorDetailPanel({
   onSuggestTemplate?: () => TemplateSuggestion | null;
   /** 关闭这个面板（浮动形态下由容器提供）。 */
   onClose?: () => void;
+  /**
+   * 这个元素的 **AI 候选**（`items` + `unverified_items` 的并集）。
+   *
+   * ★ 可选：不给 = 行为与引入 AI 之前**逐字一致**（既有调用点一个都不用改）。
+   * ★ 混排而不是另起一块：AI 候选和采集候选是"同一个元素的不同写法"，
+   *   分数又是同一套口径（服务端按前端 `confidenceOf()` 的规则重写），
+   *   所以它们本来就能放在一起比 —— 见 `lib/ai-candidates.ts`。
+   */
+  aiCandidates?: AiSuggestionItem[] | null;
 }) {
   const [name, setName] = useState("");
   const [desc, setDesc] = useState("");
@@ -1207,9 +1329,16 @@ export function LocatorDetailPanel({
                 : [];
             })()
           : [];
-    if (!template) return base;
+    /*
+      ★ AI 候选**先**混进 base，模板行再插到最前（模板那一行永远排第一，
+        它是"覆盖整族"这一档特殊语义，不该被分数挤到中间）。
+      ★ 已经有 AI 候选的同一串 selector 会被去重（见 `mergeCandidates`）——
+        否则同一行会出现两遍，一次带徽章一次不带。
+    */
+    const merged: LocatorCandidate[] = mergeCandidates(base, aiCandidates);
+    if (!template) return merged;
     const tplRow = templateAsCandidate(template);
-    return [tplRow, ...base.filter((c) => c.locator !== tplRow.locator)];
+    return [tplRow, ...merged.filter((c) => c.locator !== tplRow.locator)];
   })();
 
   /**
@@ -1277,7 +1406,12 @@ export function LocatorDetailPanel({
         却因为没点卡片本身而丢掉模板，这完全说不通。
     */
     onTemplateExprEdit: () => {
-      onPickCandidate?.(TEMPLATE_CANDIDATE_KEY);
+      onPickCandidate?.({
+        locator: TEMPLATE_CANDIDATE_KEY,
+        confidence: 90,
+        basis: "template",
+        why: "模板 · 覆盖整族",
+      });
       setExprDraft(template ? template.expression : "");
     },
     templateEditorOpen,
@@ -1431,6 +1565,7 @@ export function LocatorDetailPanel({
             onPickCandidate={onPickCandidate}
             identitySelector={staged.selector}
             emptyNote="这条没有候选：采集那一刻没算出可用的标准 CSS（只能靠下面的身份 selector 描框）"
+            adoptedFromAi={staged.from_ai === true}
             {...tplExprProps}
             // ★ 只读（对比视图）不提供删除：那里是看资产，不是改资产。
             onClearTemplate={readOnly ? undefined : () => setTemplate(null)}
@@ -1598,6 +1733,9 @@ export function LocatorDetailPanel({
           onPickCandidate={onPickCandidate}
           identitySelector={locator.selector}
           emptyNote="这条是旧数据：只存了身份 selector。这份快照里没算出可用的标准 CSS（元素可能已经不在了）"
+          // ★ 已保存行读的是**落盘**的 `from_ai`（从 locators.json 来），
+          //   这正是"跨会话"那条要验证的东西。
+          adoptedFromAi={locator.from_ai === true}
           {...tplExprProps}
           onClearTemplate={readOnly ? undefined : () => setTemplate(null)}
           renderTemplateEditor={() =>

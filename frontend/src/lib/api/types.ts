@@ -649,6 +649,21 @@ export interface PageElement {
   geometry_unknown?: boolean;
   /** 可选模板层；缺省 = 这条不是模板。 */
   template?: TemplateFields | null;
+  /**
+   * 这条定位是**从 AI 候选采纳**的。
+   *
+   * ★ 只标记来源，不改任何既有行为：`from_ai` 不参与失效检测、不改变候选
+   *   渲染。它的用途是让「AI 生成」跳过已经采纳过的元素（T6-9）—— 重花一次
+   *   钱，还会用新结果盖掉人已经采纳的那条。
+   * ★ 缺省（`undefined`）与人标的完全等价，所以老数据一个字段都不用补。
+   * ★ 后端只在 `from_ai` 为真时才写这个键，所以老数据里它**不存在**，
+   *   而不是 `false` —— 两种写法在读侧等价（见 `services_locators._from_ai_fields`）。
+   */
+  from_ai?: boolean;
+  /** 采纳的是哪一条 AI 候选（`ai_suggestions.json` 里的 `key`）。 */
+  ai_suggestion_key?: string;
+  /** 采纳时间（ISO 时间戳）。 */
+  ai_generated_at?: string;
   created_at: string;
   updated_at: string;
 }
@@ -665,6 +680,19 @@ export interface CollectItem {
   tag: string;
   text: string;
   local_box: { x: number; y: number; w: number; h: number } | null;
+  /**
+   * 来源标记：这条是从 AI 候选采纳的（M6 / T6-8）。
+   *
+   * ★ 三个字段后端**已经接住**（`routes_pages.ElementItemBody` 与
+   *   `services_locators._clean_item`）：`from_ai` 为真时它们会真的落进
+   *   `locators.json`，为假时**一个键都不写**（既有数据形状不变）。
+   * ★ `ai_suggestion_key` 后端按 64 截断（与 `services_ai_contract.MAX_KEY`
+   *   一致），超长不报错 —— 它是溯源注记，不该让整次采集失败。
+   * ★ 下面的 `PageElement.from_ai` 是读回来的那一份，两个方向对称。
+   */
+  from_ai?: boolean;
+  ai_suggestion_key?: string;
+  ai_generated_at?: string;
 }
 
 export interface CollectResult extends PageElements {
@@ -1122,4 +1150,273 @@ export interface McpStats {
   since: number;
   bucket_s: number;
   source: string;
+}
+
+// ---------------------------------------------------------------------------
+// AI 定位候选（`/api/ai/*`，M5 已交付的契约）
+// ---------------------------------------------------------------------------
+//
+// 字段名与 `traceview/api/routes_ai.py` + `services_ai_suggest.py` 一一对应。
+// 契约原文见 `docs/vibe/tasks/M6-frontend.md` 文首那一节。
+
+/**
+ * 一条 AI 候选在服务端验过之后的结论。
+ *
+ * ★ `status` 是**真实判定**，不是桶归属。这条区分是本模块最容易写错的地方：
+ *
+ *   - `hit`        唯一命中目标 → 落在响应的 `items` 里（绿色，普通候选）
+ *   - `multi`      命中**多个**元素。**已落盘**，但住在 `unverified_items` 里
+ *                  （黄色 + 必须显示 `hits` 的真实值）
+ *   - `unverified` 模型没给出候选 → 住在 `unverified_items` 里（灰色 + 「未校验」）
+ *   - `wrong_target` / `miss` / `invalid_syntax` **不落盘**（进 `rejected`），
+ *                  不该被当成候选展示
+ *
+ * ★ 所以判断"这条能不能当候选"只能看 `verified.status`，**不能**看它在哪个
+ *   数组里 —— `multi` 就住在 `unverified_items` 里，而它是一条真实候选。
+ *
+ * 后端出处：`services_ai_suggest._item_entry`（hit）与 `_unverified_entry`
+ * （multi / unverified）。
+ */
+export type AiVerifiedStatus =
+  | "hit"
+  | "multi"
+  | "wrong_target"
+  | "miss"
+  | "invalid_syntax"
+  | "unverified";
+
+export interface AiVerified {
+  /** 服务端真的在这份 DOM 上求过值没有。 */
+  evaluated: boolean;
+  status: AiVerifiedStatus;
+  /**
+   * 命中几个元素。
+   *
+   * ★ `status === "multi"` 时这是**真实值**（>1），必须显示成「命中 N 个」；
+   *   压掉它等于把"指不准"说成"没问题"（NFR-1：`hits > 1` 必须显示）。
+   */
+  hits: number;
+  /** 命中的是不是采集时那个元素。`multi` / `unverified` 恒为 false。 */
+  same_target: boolean;
+}
+
+/**
+ * 一条 AI 候选。
+ *
+ * ★ `selector` 可能为**空串**：`unverified_items` 里的条目一律留空（一条没验过
+ *   唯一性的 selector 不能当可用候选），最后一次尝试的写法在 `last_selector`。
+ *   空串 + `status === "unverified"` = "模型没给出候选"，不是"给了一个空候选"。
+ */
+export interface AiSuggestionItem {
+  key: string;
+  /** 前端的身份选择器（`stableSelector()` 的结果），用来和草稿配对。 */
+  identity_sel: string;
+  selector: string;
+  /** `""` = 没给出候选（`unverified_items` 里那些）。 */
+  kind: "css" | "xpath" | "";
+  /** 0–100。与前端 `confidenceOf()` 同一套规则，所以两者可直接比较排序。 */
+  confidence: number;
+  confidence_basis: string;
+  /** 模型给的一句话理由。 */
+  ai_why: string;
+  score_why: string;
+  verified: AiVerified;
+  /** `unverified_items` 里才有：最后一次被拒的写法（**不是**可用候选）。 */
+  last_selector?: string;
+  /** `hit` 条目才有：用了第几轮。 */
+  turns_used?: number;
+  created_at?: string;
+  level?: string;
+}
+
+/** `POST /api/ai/suggest/region` 请求体里的一条草稿。 */
+export interface AiElementIn {
+  /** 前端生成，建议 `"${regionId}:${index}"`；批内必须唯一。 */
+  key: string;
+  /** 前端 `stableSelector()` 的结果。 */
+  identity_sel: string;
+  tag: string;
+  text: string;
+  /** 前端已算好的候选（原样透传，服务端不信任它们）。 */
+  frontend_candidates: Record<string, unknown>[];
+}
+
+/** `POST /api/ai/suggest/region` 请求体。 */
+export interface AiSuggestRegionBody {
+  page_key: string;
+  archive_key: string;
+  region_id: string;
+  no_image?: boolean;
+  model?: string;
+  /** 1..300（`routes_ai.MAX_ELEMENTS`）。 */
+  elements: AiElementIn[];
+}
+
+/** 被拒的一条。`reason` 是机器码：`miss` / `wrong_target` / `invalid_syntax` / `target_not_found`。 */
+export interface AiRejectedItem {
+  key: string;
+  reason: string;
+  selector?: string;
+  hits?: number;
+  rule?: string;
+}
+
+/** 每轮的记账（响应里的 `trace[]`）。 */
+export interface AiTraceTurn {
+  turn: number;
+  proposed?: number;
+  passed?: number;
+  newly_hit?: number;
+  shape_bad?: number;
+  unknown_key?: number;
+  absent?: number;
+  gave_up?: string[];
+  usage?: { input_tokens: number; output_tokens: number };
+}
+
+/** `POST /api/ai/suggest/region` 的响应。 */
+export interface AiSuggestResponse {
+  /** 成功生成并**落盘**的条数（= `items.length`）。 */
+  written: number;
+  /** 请求了几个。必须和 `written` 对照看。 */
+  requested: number;
+  batches: number;
+  /** 实际用了几轮（1–4）。 */
+  turns: number;
+  /**
+   * ★ `max_turns` **不是错误**：4 轮用完了，但部分条目已经落盘。
+   *   界面上应该说「N 个已生成，M 个未通过」，**不能**说"失败"。
+   *   只有 `error` 才是真失败。
+   */
+  stop_reason: "all_hit" | "max_turns" | "error";
+  usage: { input_tokens: number; output_tokens: number; model?: string };
+  /** 通过校验的（`status === "hit"`）。 */
+  items: AiSuggestionItem[];
+  rejected: AiRejectedItem[];
+  /** 模型从头到尾没给过候选的 key。 */
+  missing: string[];
+  /** 模型主动放弃的 key。 */
+  gave_up: string[];
+  /** 轮数用尽的 key 列表（**含 `multi`** —— 它已落盘，但桶归属算 unverified）。 */
+  unverified: string[];
+  /**
+   * ★ 落盘的明细，**含 `multi`**。
+   *
+   * 桶归属算 unverified，但这里是真实条目：`status="multi"` + 真实 `hits`。
+   * 前端必须按 `verified.status` 分支渲染，不能一律当"未校验"。
+   */
+  unverified_items: AiSuggestionItem[];
+  warnings: string[];
+  trace: AiTraceTurn[];
+  model?: string;
+  page_key?: string;
+  archive_key?: string;
+  region_id?: string;
+  /** 分区键：`archive_key:region_id`。 */
+  partition_key?: string;
+  screenshot?: unknown;
+  budget?: Record<string, unknown>;
+}
+
+/**
+ * `GET /api/ai/suggestions`（带 `archive_key`）。
+ *
+ * `partition` 是跨该归档**所有 region 分区聚合**后的一份；`null` = 这一屏还没
+ * 分析过（**那不是错误**）。`partition_keys` 说明这次聚合覆盖了哪些分区 ——
+ * 不给的话"同一个归档被覆盖"这件事在响应里看不出来。
+ */
+export interface AiSuggestionsResponse {
+  page_key: string;
+  archive_key?: string;
+  partition_keys?: string[];
+  revision?: number;
+  partition?: AiPartition | null;
+  /** 不带 `archive_key` 时的形态：分区索引（不含 items 全文）。 */
+  partitions?: AiPartitionSummary[];
+}
+
+/** 落盘的一个分区（`ai_suggestions.json` 的 `by_archive[{archive}:{region}]`）。 */
+export interface AiPartition {
+  analyzed_at?: string;
+  model?: string;
+  region_id?: string;
+  turns?: number;
+  stop_reason?: string;
+  usage?: { input_tokens: number; output_tokens: number };
+  trace?: AiTraceTurn[];
+  requested?: number;
+  written?: number;
+  items?: AiSuggestionItem[];
+  unverified_items?: AiSuggestionItem[];
+  rejected?: AiRejectedItem[];
+  gave_up?: string[];
+  warnings?: string[];
+}
+
+/** 分区索引里的一行（`GET /api/ai/suggestions` 不给 `archive_key`）。 */
+export interface AiPartitionSummary {
+  partition_key: string;
+  archive_key: string;
+  region_id: string;
+  item_count: number;
+  unverified_count: number;
+  requested: number | null;
+  written: number | null;
+  turns: number | null;
+  stop_reason: string | null;
+  model: string | null;
+  analyzed_at: string | null;
+  usage?: { input_tokens: number; output_tokens: number } | null;
+}
+
+/** `DELETE /api/ai/suggestions` 的请求体。 */
+export interface AiDiscardBody {
+  page_key: string;
+  archive_key: string;
+  region_id?: string;
+  /** 给 `key` = 丢一条；不给 = 清空该归档的**所有**分区。 */
+  key?: string;
+}
+
+export interface AiDiscardResponse {
+  page_key: string;
+  archive_key: string;
+  key?: string;
+  /** 给了 `key` 时：是否真的删到。 */
+  removed?: boolean;
+  /** 没给 `key` 时：是否真的清掉了东西。 */
+  cleared?: boolean;
+}
+
+/**
+ * `GET /api/ai/config` —— 配置状态（供前端判开关）。
+ *
+ * ★ 这个端点**永不 503**：关闭状态本身就是要给前端看的信息。
+ *   `available === false` 时把 `reason` 原样显示，别自己编一句"AI 不可用"。
+ */
+export interface AiConfig {
+  enabled: boolean;
+  available: boolean;
+  /** 「为什么不能用」的一句话（可用时为空串）。 */
+  reason: string;
+  provider: {
+    id: string | null;
+    protocol: string | null;
+    model: string | null;
+    base_url: string | null;
+    /** 已掩码（`sk-…c9f2`）。 */
+    api_key: string | null;
+    max_tokens: number | null;
+    temperature: number | null;
+    timeout_s: number | null;
+    vision: boolean | null;
+  };
+  /** 能力与限制（前端据此决定按钮的 title 与上限）。 */
+  limits: {
+    max_elements: number;
+    batch_size: number;
+    max_batches: number;
+    max_turns: number;
+    max_selector: number;
+  };
 }

@@ -196,12 +196,42 @@ def _clean_item(raw: Any, index: int) -> dict:
     text = str(raw.get("text") or "").strip()
     if len(text) > 200:
         text = text[:200]
-    return {
+    # ★ 显式标注 `dict[str, Any]`，不要交给 mypy 从字面量推断。
+    #   推断出来的值类型是 `str | dict | None`（全部键都是那几种），而下面
+    #   `out["from_ai"] = True` 会立刻超出它 —— mypy 报 assignment 错误，
+    #   而运行时一切正常。这不是"为了让 mypy 闭嘴"的注解：这个 dict 本来就
+    #   要装**多种类型的值**（selector 是 str、local_box 是 dict|None、
+    #   from_ai 是 bool），标注正是那个事实。
+    out: dict[str, Any] = {
         "selector": sel,
         "tag": tag,
         "text": text,
         "local_box": _clean_local_box(raw.get("local_box"), f"{what}.local_box"),
     }
+    # ★ 来源标记（M6 / T6-8）：**只在 `from_ai` 为真时**才写后两个字段。
+    #
+    #   为什么不无条件写：`locators.json` 里已有 75 条真实数据，给每一条都塞
+    #   `"from_ai": false, "ai_suggestion_key": "", "ai_generated_at": ""`
+    #   是纯粹的噪音 —— 它会改变**所有**既有标注的磁盘形状，而收益是零
+    #   （`False` 和"没有这个键"在读侧完全等价）。所以这里是"缺省即不存在"。
+    #
+    #   `from_ai` 为假时连 `from_ai` 自己都不写：同一个道理，缺省=人采集的。
+    if bool(raw.get("from_ai")):
+        out["from_ai"] = True
+        # ★ `ai_suggestion_key` 允许为空：它不是必填的来源凭据，而是"追得回那条
+        #   候选"的辅助信息。**不报错**的理由有两条：
+        #     ① 前端在"人点了 AI 候选但该候选没有 key"的极端情况下仍应能保存 ——
+        #        拒绝保存会让人丢掉一个他明确要的定位，而错的只是溯源粒度；
+        #     ② 这个字段的用途是"下次别再为同一元素花钱"（T6-9），判定用的是
+        #        `from_ai` + 身份 selector，key 为空不影响那个判定。
+        #   所以降级为：为空就不写这个键（不落一个空字符串）。
+        key = str(raw.get("ai_suggestion_key") or "").strip()
+        if key:
+            out["ai_suggestion_key"] = key[:64]
+        at = str(raw.get("ai_generated_at") or "").strip()
+        if at:
+            out["ai_generated_at"] = at[:40]
+    return out
 
 
 def _to_page_box(local: dict | None, region_box: dict) -> dict | None:
@@ -321,6 +351,28 @@ def collect(
         )
 
 
+def _from_ai_fields(item: dict) -> dict:
+    """``_clean_item`` 清出来的来源标记 → 落盘时要写的键。
+
+    ★ 返回**空 dict** 是最常见的情形（人采集的条目）。调用方用 ``**`` 展开，
+      空 dict 展开后一个键都不加 —— 所以普通采集的落盘形状与改动前逐字一致，
+      既有 75 条真实数据不会被塞进三个空字段。
+
+    ★ 只在这里定义"哪些键算来源标记"，采集的新增/更新两条路径共用它：
+      两处各写一份必然有一处漏改，而漏改的表现是"有时候追得回、有时候追不回"。
+    """
+    if not item.get("from_ai"):
+        return {}
+    out = {"from_ai": True}
+    key = item.get("ai_suggestion_key")
+    if key:
+        out["ai_suggestion_key"] = key
+    at = item.get("ai_generated_at")
+    if at:
+        out["ai_generated_at"] = at
+    return out
+
+
 def _collect_locked(
     page_key: str,
     region_id: str,
@@ -399,6 +451,9 @@ def _collect_locked(
                 **({"fingerprint": fp} if fp else {}),
                 **source,
                 **({"note": fallback_note} if fallback_note else {}),
+                # ★ 来源标记（M6 / T6-8）：`from_ai` 为假时**一个键都不写**，
+                #   普通采集落盘的数据形状与改动前逐字一致。
+                **_from_ai_fields(item),
             }
             added += 1
             continue
@@ -412,6 +467,14 @@ def _collect_locked(
         hit["page_box"] = _to_page_box(hit["local_box"], region_box)
         if observed_in:
             hit["observed_in"] = observed_in
+        # ★ 已存在的那条也要吃来源标记：AI 候选采纳的元素可能**此前已被人采过**
+        #   （同 selector），那这次是更新而非新增。只在新增分支写的话，
+        #   `from_ai` 就永远追不上"先采集、后采纳 AI"这个很常见的顺序。
+        #
+        # ★ 只增不减：`from_ai` 为假时**不动**已有的标记。人重新采集一遍不该
+        #   抹掉"这条曾是 AI 采纳的"这条事实 —— 抹掉之后「AI 生成」会为同一个
+        #   元素再花一次钱（T6-9 的过滤正是靠它）。
+        hit.update(_from_ai_fields(item))
         # 指纹：只有**不更弱**时才覆盖。
         # ★ 采到一半异步没渲染完（文本空、class 少）时算出的指纹信息更少，
         #   拿它覆盖等于主动丢信息；保留旧的让它显式"对不上"，人还能看见

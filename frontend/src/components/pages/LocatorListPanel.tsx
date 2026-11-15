@@ -86,6 +86,17 @@ export interface StagedLocator {
    *   与 `locator_candidates` 一样只活在内存里（docs/dom-regions.md §6.4.3）。
    */
   template_suggestion?: import("@/lib/template-locator").TemplateSuggestion | null;
+  /**
+   * 这条草稿是从 **AI 候选采纳**来的（T6-8）。
+   *
+   * ★ 和 `locator_candidates` / `template_suggestion` 一样只活在内存里、
+   *   不落盘 —— 但**必须一路带到保存**：保存时它要跟着进 `CollectItem`，
+   *   否则「AI 生成」下次还会为这个元素再花一次钱。
+   * ★ 缺省（`undefined`）= 人采集的，与既有行为完全一致。
+   */
+  from_ai?: boolean;
+  /** 采纳的是哪一条 AI 候选（`ai_suggestions.json` 的 `key`）。 */
+  ai_suggestion_key?: string;
 }
 
 /**

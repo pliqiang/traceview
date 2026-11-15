@@ -472,3 +472,92 @@ export function useDeleteElement() {
     },
   });
 }
+
+// ---------------------------------------------------------------------------
+// AI 定位候选（`/api/ai/*`）
+// ---------------------------------------------------------------------------
+
+/**
+ * AI 候选的 query key。
+ *
+ * ★ 与既有 `keys` 分开成一个小命名空间：这批 key 要用**前缀失效**
+ *   （`["ai-suggestions", pageKey]`），混进 `keys` 里没有好处。
+ * ★ `archiveKey` 必须进 key：候选按 `archive_key:region_id` 分区落盘，
+ *   换一屏就是另一组候选。只带 pageKey 会让切快照后看到上一屏的候选 ——
+ *   而那看起来完全正常，只是全错。
+ */
+export const aiKeys = {
+  suggestions: (pageKey: string, archiveKey = "") =>
+    ["ai-suggestions", pageKey, archiveKey] as const,
+  /** 前缀：失效这一页的**所有**快照候选。 */
+  suggestionsPrefix: (pageKey: string) => ["ai-suggestions", pageKey] as const,
+  config: () => ["ai-config"] as const,
+};
+
+/**
+ * 这一页/这一屏的 AI 候选。
+ *
+ * `staleTime` 给 5 秒（而不是 0）：候选只在"点了 AI 生成"之后变，而那个动作
+ * 自己会失效缓存。给 0 会让每次切块都重拉一遍几 KB 的 JSON。
+ *
+ * ★ `partition` 为 `null` 是**正常状态**（这一屏还没分析过），调用方要显示成
+ *   "还没有 AI 候选"，不是"加载失败"。
+ */
+export function useAiSuggestions(pageKey: string, archiveKey = "") {
+  return useQuery({
+    queryKey: aiKeys.suggestions(pageKey, archiveKey),
+    queryFn: () => api.aiSuggestions(pageKey, archiveKey),
+    enabled: pageKey !== "" && archiveKey !== "",
+    staleTime: 5_000,
+  });
+}
+
+/**
+ * AI 配置状态（判按钮开关）。
+ *
+ * ★ `retry: false` + `staleTime` 60s：这个值只在人去设置里改配置时才变，
+ *   而它决定的是"按钮能不能点"，不值得反复打。
+ * ★ 端点永不 503，所以失败=真的后端不可用，不重试更诚实。
+ */
+export function useAiConfig() {
+  return useQuery({
+    queryKey: aiKeys.config(),
+    queryFn: () => api.aiConfig(),
+    staleTime: 60_000,
+    retry: false,
+  });
+}
+
+/**
+ * 层级① 生成。
+ *
+ * 成功后失效**两类**缓存：
+ *   ① `ai-suggestions` 前缀（按页）—— 新候选要立刻在列表/详情里出现；
+ *   ② `pageElements` —— 生成流程可能带回 `from_ai` 的采纳信息，元素列表的
+ *      派生视图要重算（见 `AiSuggestButton` 的说明）。
+ *
+ * ★ 不做 `setQueryData`：生成返回的是"这一次"的响应，而读取侧要的是
+ *   **该归档所有分区聚合后**的一份。直接把响应塞进缓存会让 `partition_keys`
+ *   与实际落盘不一致 —— 那是一个只有刷新后才自愈的谎。
+ */
+export function useAiSuggestRegion() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: import("./types").AiSuggestRegionBody) => api.aiSuggestRegion(body),
+    onSuccess: (_data, body) => {
+      void qc.invalidateQueries({ queryKey: aiKeys.suggestionsPrefix(body.page_key) });
+      void qc.invalidateQueries({ queryKey: keys.pageElements(body.page_key) });
+    },
+  });
+}
+
+/** 丢弃某一屏/某条 AI 候选。失败必须让调用方看见，不静默吞。 */
+export function useAiDiscardSuggestions() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: import("./types").AiDiscardBody) => api.aiDiscardSuggestions(body),
+    onSuccess: (_data, body) => {
+      void qc.invalidateQueries({ queryKey: aiKeys.suggestionsPrefix(body.page_key) });
+    },
+  });
+}

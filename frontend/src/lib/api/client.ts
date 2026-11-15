@@ -18,6 +18,22 @@ export class ApiError extends Error {
 const TIMEOUT_MS = 30_000;
 
 /**
+ * AI 生成的超时。
+ *
+ * ★ 为什么不直接把 `TIMEOUT_MS` 调大：那个值是所有 GET 的默认值，调大会让
+ *   每一个失败的网络请求都拖 10 分钟才报错。只有这一个端点是"慢但正常"的
+ *   —— 服务端串行跑批，`MAX_ELEMENTS=300` / 批 30 / 最多 4 轮，打满可能
+ *   好几分钟。所以按请求单独给。
+ */
+const AI_SUGGEST_TIMEOUT_MS = 10 * 60_000;
+
+/** `request()` 的 init：在标准 `RequestInit` 之外允许逐请求指定超时。 */
+type RequestInitEx = RequestInit & {
+  /** 毫秒。缺省用 `TIMEOUT_MS`。 */
+  timeoutMs?: number;
+};
+
+/**
  * 把后端 `regions` 响应里的 `range` 映射成前端的 `box`。
  *
  * ★ 只有这一处转换。线上契约沿用 `range`（它和存储里的 `boxes[archive_key]`
@@ -78,15 +94,16 @@ function normalizeRegions(data: import("./types").PageRegions): import("./types"
   return view ? { ...data, view: view.map(mapScoped) } : data;
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function request<T>(path: string, init?: RequestInitEx): Promise<T> {
+  const { timeoutMs = TIMEOUT_MS, ...rest } = init ?? {};
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   let res: Response;
   try {
-    res = await fetch(path, { ...init, signal: controller.signal });
+    res = await fetch(path, { ...rest, signal: controller.signal });
   } catch (e) {
     if (e instanceof DOMException && e.name === "AbortError") {
-      throw new ApiError(0, "timeout", `请求超时（${TIMEOUT_MS}ms）：${path}`);
+      throw new ApiError(0, "timeout", `请求超时（${timeoutMs}ms）：${path}`);
     }
     throw new ApiError(0, "network", `无法连接后端：${path}`);
   } finally {
@@ -525,4 +542,66 @@ export const api = {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ url, original_name: originalName }),
     }),
+
+  // -------------------------------------------------------------------------
+  // AI 定位候选（`/api/ai/*`）
+  // -------------------------------------------------------------------------
+  //
+  // ★ 这四个端点的错误形状是**展平到顶层**的 `{error, detail}`（见
+  //   `routes_ai.ai_error_handler`），而上面的 `request()` 已经按这个形状
+  //   解析并填进 `ApiError.code` —— 所以前端按机器码分支就够，不用再猜文本。
+  //
+  // ★ `POST /api/ai/suggest/region` 可能跑满 4 轮 × N 批（服务端串行），
+  //   远超 `request()` 的 30s 超时。所以这里**单独传一个更长的超时**，
+  //   而不是把全局 `TIMEOUT_MS` 调大（那会让所有 GET 都变迟钝）。
+
+  /**
+   * 层级①：块内生成。
+   *
+   * 服务端串行跑批（§9「批间并发=串行」），`routes_ai.MAX_ELEMENTS = 300`，
+   * 单批 30 条、最多 4 轮 —— 一次请求打满可能好几分钟。
+   */
+  aiSuggestRegion: (body: import("./types").AiSuggestRegionBody) =>
+    request<import("./types").AiSuggestResponse>("/api/ai/suggest/region", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      // ★ 由调用方在 signal 上另外收口；这里的数字只是"别按 30s 掐断"
+      timeoutMs: AI_SUGGEST_TIMEOUT_MS,
+    }),
+
+  /**
+   * 读 AI 候选。
+   *
+   * 给 `archiveKey`：返回该归档**所有 region 分区聚合后**的一份
+   * （`partition` 为 `null` = 这一屏还没分析过，不是错误）。
+   * 不给：返回分区索引（每行一条元数据，不含 items 全文）。
+   */
+  aiSuggestions: (pageKey: string, archiveKey = "") => {
+    const q = new URLSearchParams({ page_key: pageKey });
+    if (archiveKey) q.set("archive_key", archiveKey);
+    return request<import("./types").AiSuggestionsResponse>(
+      `/api/ai/suggestions?${q.toString()}`,
+    );
+  },
+
+  /**
+   * 丢弃 AI 候选。
+   *
+   * ★ 返回体必须看 `removed` / `cleared`：静默的成功会让人以为删掉了，
+   *   而聚合视图里那条候选仍然可见（跨分区删，见 `store.drop_item`）。
+   */
+  aiDiscardSuggestions: (body: import("./types").AiDiscardBody) =>
+    request<import("./types").AiDiscardResponse>("/api/ai/suggestions", {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+
+  /**
+   * 配置状态（**永不 503**，关闭状态本身就是要给前端看的信息）。
+   *
+   * 前端用它判按钮开关：`available === false` 时把 `reason` 原样显示。
+   */
+  aiConfig: () => request<import("./types").AiConfig>("/api/ai/config"),
 };

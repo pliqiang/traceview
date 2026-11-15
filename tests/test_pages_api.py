@@ -493,3 +493,156 @@ def test_page_level_endpoints_are_the_only_way(client, page_with_two_archives):
     assert view["r-left"]["why"] == "not_annotated_in_archive"
     assert first in view["r-left"]["archives"]
 
+
+# ---------------------------------------------------------------------------
+# AI 来源标记（M6 / T6-8）
+# ---------------------------------------------------------------------------
+#
+# ★ 为什么要有这一节：前端「AI 生成」靠 `from_ai` 判断"这个元素是否已经有 AI
+#   候选"，跨会话（前端内存没了）时这是**唯一**的依据。它若落不了盘，
+#   T6-9 的过滤就只在同一个页面会话里有效 —— 换个会话就会为同一批元素
+#   再花一次 AI 的钱。
+#
+# ★ 三条断言的形状都是刻意的：
+#   1. 带标记 → 三个字段读得回来（闭环）；
+#   2. 不带标记 → 落盘数据里**没有**这三个键（不污染既有 75 条真实数据）；
+#   3. 超长 key → 被截断到 64（与 M5 的 `MAX_KEY` 一致，不产生对不回候选的 key）。
+
+
+def _collect_items(client, key: str, archive_key: str, items: list[dict]) -> dict:
+    r = client.post(
+        f"/api/pages/{key}/regions/r-left/elements",
+        json={"items": items, "archive_key": archive_key},
+    )
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_collect_persists_from_ai_fields(client, page_with_two_archives):
+    """带 `from_ai=true` 的采集项，落盘后三个字段都读得回来。"""
+    key, first, _ = page_with_two_archives
+    _collect_items(
+        client,
+        key,
+        first,
+        [
+            {
+                "selector": "#left a",
+                "tag": "a",
+                "text": "首页",
+                "from_ai": True,
+                "ai_suggestion_key": "r-left:0",
+                "ai_generated_at": "2026-11-15T10:00:00Z",
+            }
+        ],
+    )
+
+    # 从**磁盘**读回来，不只看响应体：`read_locators` 才是跨会话的那份数据
+    from traceview.api import services_locators
+
+    loc = services_locators.read_locators(key)["locators"][0]
+    assert loc["from_ai"] is True
+    assert loc["ai_suggestion_key"] == "r-left:0"
+    assert loc["ai_generated_at"] == "2026-11-15T10:00:00Z"
+    # 经 HTTP 的同一份数据也要有（前端就是走这条链路读的）
+    over_http = client.get(f"/api/pages/{key}/elements").json()["locators"][0]
+    assert over_http["from_ai"] is True
+    assert over_http["ai_suggestion_key"] == "r-left:0"
+
+
+def test_collect_without_from_ai_does_not_pollute(client, page_with_two_archives):
+    """不带标记的采集项，落盘数据里**没有**这三个键（既有数据形状不变）。"""
+    key, first, _ = page_with_two_archives
+    _collect_items(
+        client,
+        key,
+        first,
+        [{"selector": "#left a", "tag": "a", "text": "首页"}],
+    )
+
+    from traceview.api import services_locators
+
+    loc = services_locators.read_locators(key)["locators"][0]
+    assert "from_ai" not in loc
+    assert "ai_suggestion_key" not in loc
+    assert "ai_generated_at" not in loc
+    # 既有字段一个都不能少
+    assert loc["selector"] == "#left a"
+    assert loc["name"] == ""
+    assert "created_at" in loc
+
+
+def test_collect_truncates_overlong_ai_suggestion_key(client, page_with_two_archives):
+    """`ai_suggestion_key` 超过 64 被截断（与 M5 的 MAX_KEY 一致）。"""
+    key, first, _ = page_with_two_archives
+    long_key = "k" * 200
+    _collect_items(
+        client,
+        key,
+        first,
+        [{"selector": "#left a", "tag": "a", "from_ai": True,
+          "ai_suggestion_key": long_key}],
+    )
+
+    from traceview.api import services_locators
+
+    loc = services_locators.read_locators(key)["locators"][0]
+    assert len(loc["ai_suggestion_key"]) == 64
+    assert loc["ai_suggestion_key"] == "k" * 64
+
+
+def test_collect_from_ai_without_key_is_accepted(client, page_with_two_archives):
+    """`from_ai` 为真但没给 key：**接受**，只是不落那个键。
+
+    ★ 为什么不报错：`ai_suggestion_key` 是"追得回那条候选"的辅助信息，不是
+      来源凭据本身。为了让一个可有可无的溯源粒度而拒收一个人明确要的定位，
+      代价远大于收益。判定"是否已有 AI 候选"用的是 `from_ai` + 身份 selector，
+      key 为空不影响那个判定。
+    """
+    key, first, _ = page_with_two_archives
+    _collect_items(
+        client,
+        key,
+        first,
+        [{"selector": "#left a", "tag": "a", "from_ai": True}],
+    )
+
+    from traceview.api import services_locators
+
+    loc = services_locators.read_locators(key)["locators"][0]
+    assert loc["from_ai"] is True
+    # 空串不落盘（留一个空字符串等于"有过一个 key"，那是假信息）
+    assert "ai_suggestion_key" not in loc
+    assert "ai_generated_at" not in loc
+
+
+def test_recollect_does_not_erase_from_ai(client, page_with_two_archives):
+    """已存在的标注再被**人**采集一次，不应抹掉 `from_ai`。
+
+    ★ 这是真实操作顺序：先点「采集」拿到草稿 → 再从 AI 候选里挑一条采纳 →
+      之后又点了一次「采集」。若第二次采集把人标记抹掉，下次「AI 生成」
+      会为同一个元素再花一次钱。
+    """
+    key, first, _ = page_with_two_archives
+    _collect_items(
+        client,
+        key,
+        first,
+        [{"selector": "#left a", "tag": "a", "from_ai": True,
+          "ai_suggestion_key": "r-left:0"}],
+    )
+    _collect_items(
+        client,
+        key,
+        first,
+        [{"selector": "#left a", "tag": "a", "text": "首页"}],
+    )
+
+    from traceview.api import services_locators
+
+    loc = services_locators.read_locators(key)["locators"][0]
+    assert loc["from_ai"] is True
+    assert loc["ai_suggestion_key"] == "r-left:0"
+    # 普通采集该补的事实仍然补上了
+    assert loc["text"] == "首页"
+

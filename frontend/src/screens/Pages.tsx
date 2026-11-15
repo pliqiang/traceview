@@ -30,6 +30,7 @@ import { RegionOverlay } from "@/components/pages/RegionOverlay";
 import { RegionPopover } from "@/components/pages/RegionPopover";
 import {
   useBackfillFingerprints,
+  useAiSuggestions,
   useCollectElements,
   useCreateArchive,
   useDeleteArchive,
@@ -42,6 +43,7 @@ import {
   usePatchElement,
   useSavePageRegions,
 } from "@/lib/api/hooks";
+import { AiSuggestButton } from "@/components/pages/AiSuggestButton";
 import { api } from "@/lib/api/client";
 import type {
   PageRegion,
@@ -55,6 +57,7 @@ import { readNum, writeNum } from "@/lib/memory";
 import type { LocatorMarkResult, ProbeResult } from "@/lib/preview/target-outline";
 import { iframeDocument, parsePlaywrightSelector, queryInDocumentTree } from "@/lib/preview/target-outline";
 import { locatorCandidates, type LocatorCandidate } from "@/lib/locator";
+import { hasAiCandidates, type MergedCandidate } from "@/lib/ai-candidates";
 import { suggestTemplate, probeTemplate, templateElements, type TemplateSuggestion } from "@/lib/template-locator";
 import { num } from "@/lib/format";
 import {
@@ -682,6 +685,40 @@ export function Pages() {
   const stagedItem = staged.find((s) => s.selector === stagedActive) ?? null;
 
   /**
+   * 这一页/这一屏的 AI 候选（T6-6 的数据来源）。
+   *
+   * ★ 取的是 `partition`（该归档**所有 region 分区聚合后**的一份），
+   *   再按"当前详情列正在看的那条"过滤 —— 混排发生在详情面板里，
+   *   面板一次只显示一个元素，把 300 条全塞进去是白算。
+   * ★ `partition == null` 是**正常状态**（这一屏还没分析过），不是错误：
+   *   界面上就是"没有 AI 候选"，不显示任何红条。
+   */
+  const aiSuggestions = useAiSuggestions(pageKey, selectedKey);
+  /**
+   * 当前详情对象对应的 AI 候选。
+   *
+   * ★ 配对用**身份 selector**（`identity_sel` ↔ `staged.selector` /
+   *   `locator.selector`）：AI 那边拿到的就是这个字符串（请求里的
+   *   `identity_sel` 就是 `stableSelector()` 的结果），所以配对是**同一个值**，
+   *   不需要靠文本或位置去猜。
+   * ★ `items` + `unverified_items` **都要**：`multi` 就住在后者里，
+   *   只取 `items` 会把"命中多个"那条整条丢掉（M6 语义第 1 条）。
+   */
+  const aiCandidatesForDetail = useMemo(() => {
+    const part = aiSuggestions.data?.partition;
+    if (!part) return null;
+    const identity = stagedItem?.selector ?? activeLocator?.selector ?? "";
+    if (!identity) return null;
+    const all = [...(part.items ?? []), ...(part.unverified_items ?? [])];
+    const mine = all.filter((i) => i.identity_sel === identity);
+    return hasAiCandidates(mine) ? mine : null;
+  }, [
+    aiSuggestions.data,
+    stagedItem?.selector,
+    activeLocator?.selector,
+  ]);
+
+  /**
    * 已保存行的候选：**按当前这份快照现算**，不落盘。
    *
    * ★ 为什么现算而不是存下来：`locators.json` 里只有身份 selector
@@ -768,10 +805,27 @@ export function Pages() {
    *   删掉、再点候选，界面照样显示两个「唯一命中」——一个会说谎的指标。
    *   点一次就重验一次，是这里唯一可靠的时机。
    */
-  const pickCandidate = useCallback((locator: string) => {
-    setActiveCandidate(locator);
+  const pickCandidate = useCallback((c: LocatorCandidate) => {
+    setActiveCandidate(c.locator);
+    /*
+      ★ T6-8 `from_ai` 的来源：人**采纳**了一条 AI 候选。
+        生成 ≠ 采纳：生成是让 AI 提建议，采纳是人的判断。所以来源字段
+        只在这里打 —— 在 `AI 生成` 成功时打等于替人做了决定。
+      ★ 打的时机是"点到它"，不是"保存"，因为草稿（`staged`）也可能要带
+        这个标记一路走到保存（见 `saveStaged`）。
+    */
+    const ai = (c as MergedCandidate).ai;
+    if (ai && stagedActive) {
+      setStaged((prev) =>
+        prev.map((s) =>
+          s.selector === stagedActive
+            ? { ...s, from_ai: true, ai_suggestion_key: ai.key }
+            : s,
+        ),
+      );
+    }
     setProbeNonce((n) => n + 1);
-  }, []);
+  }, [stagedActive]);
 
   /**
    * 详情列的模板集合探针回执 → 交给画布画家族框。
@@ -1480,6 +1534,26 @@ export function Pages() {
             tag: item.tag,
             text: item.text,
             local_box: item.local_box,
+            /*
+              ★ T6-8：来源字段跟着这条草稿一起进 `CollectItem`。
+                只在**真从 AI 采纳过**（`from_ai === true`）时才带 —— 人采集的
+                条目保持原样，既有采集路径一行都没改。
+
+              ★ 后端已经接住这三个字段（`ElementItemBody` →
+                `services_locators._clean_item` → `locators.json`），
+                并且**只在 `from_ai` 为真时才写后两个键**，所以普通人采集落盘的
+                数据形状一点没变。跨会话的 T6-9 过滤正是靠这份落盘数据。
+            */
+            ...(item.from_ai
+              ? {
+                  from_ai: true,
+                  ...(item.ai_suggestion_key
+                    ? { ai_suggestion_key: item.ai_suggestion_key }
+                    : {}),
+                  // 采纳时刻由前端打：后端不知道"人什么时候点的采纳"
+                  ai_generated_at: new Date().toISOString().slice(0, 19) + "Z",
+                }
+              : {}),
           },
         ],
         // 这批几何是哪一屏量出来的：决定 `observed_in`，也决定 `page_box` 能不能算
@@ -2005,6 +2079,24 @@ export function Pages() {
                     <span className="shrink-0 truncate text-2xs text-primary">{collectNote}</span>
                   ) : null}
                   <span className="flex-1" />
+                  {/*
+                    ★ AI 生成：挂在单块视图的工具条里（"这一块"的动作都在这）。
+
+                    位置在**缩放控件之前**：它产出的是"这一块的定位候选"，
+                    和缩放（看的问题）不是一类；放在三列开关之前是因为它
+                    是**动作**，而右端那组是视图开关。
+
+                    T6-5 的要求是"只加一个，不改现有按钮布局" —— 所以它作为一个
+                    独立的 flex 子项插在 `flex-1` 之后，既有按钮的间距规则一个字
+                    都没动。
+                  */}
+                  <AiSuggestButton
+                    pageKey={pageKey}
+                    archiveKey={selectedKey}
+                    regionId={focused.id}
+                    staged={staged}
+                    locators={allLocators}
+                  />
                   {/*
                     ★ 缩放控件：与整页视图**同一个组件**（`ZoomControl`）。
 
@@ -2683,6 +2775,7 @@ export function Pages() {
                       archiveKey={selectedKey}
                       onTemplateProbe={handleTemplateProbe}
                       onSuggestTemplate={handleSuggestTemplate}
+                      aiCandidates={aiCandidatesForDetail}
                     />
                   </DockedPanel>
                 ) : !cmpKey && focused && showDetail ? (
@@ -2711,6 +2804,7 @@ export function Pages() {
                       archiveKey={selectedKey}
                       onTemplateProbe={handleTemplateProbe}
                       onSuggestTemplate={handleSuggestTemplate}
+                      aiCandidates={aiCandidatesForDetail}
                     />
                   </MovablePanel>
                 ) : null}
