@@ -617,12 +617,6 @@ def test_collect_from_ai_without_key_is_accepted(client, page_with_two_archives)
 
 
 def test_recollect_does_not_erase_from_ai(client, page_with_two_archives):
-    """已存在的标注再被**人**采集一次，不应抹掉 `from_ai`。
-
-    ★ 这是真实操作顺序：先点「采集」拿到草稿 → 再从 AI 候选里挑一条采纳 →
-      之后又点了一次「采集」。若第二次采集把人标记抹掉，下次「AI 生成」
-      会为同一个元素再花一次钱。
-    """
     key, first, _ = page_with_two_archives
     _collect_items(
         client,
@@ -645,4 +639,125 @@ def test_recollect_does_not_erase_from_ai(client, page_with_two_archives):
     assert loc["ai_suggestion_key"] == "r-left:0"
     # 普通采集该补的事实仍然补上了
     assert loc["text"] == "首页"
+
+
+def test_adopt_ai_after_plain_collect_sets_from_ai(client, page_with_two_archives):
+    """★ `from_ai` 落盘的**唯一真实入口**：先普通采集，后采纳 AI 候选。
+
+    真实操作顺序就是这样：
+      ① 用户点「采集」→ 元素进了 `locators.json`（**没有** `from_ai`）；
+      ② 用户从 AI 候选里挑一条采纳 → 前端再发一次采集，带 `from_ai=true`
+         与相同的 selector → 走的是 `_collect_locked` 的 **`hit is not None`**
+         更新分支，而不是新增分支。
+
+    ★ 为什么这条测试非有不可（M6 复核必修 2）：
+      上一版只测了反向顺序（标记先、普通采集后），而那个方向走的是
+      "已存在分支里不动标记"。把更新分支的
+      ``hit.update(_from_ai_fields(item))`` 整行删掉后，5 条既有测试**全绿** ——
+      也就是说这个唯一入口根本没有被覆盖。这是变异测试发现的，不是猜的。
+    """
+    key, first, _ = page_with_two_archives
+    # ① 普通采集（先）
+    _collect_items(
+        client,
+        key,
+        first,
+        [{"selector": "#left a", "tag": "a", "text": "首页"}],
+    )
+
+    from traceview.api import services_locators
+
+    before = services_locators.read_locators(key)["locators"][0]
+    assert "from_ai" not in before
+
+    # ② 采纳 AI 候选（后）：同 selector + 来源标记
+    _collect_items(
+        client,
+        key,
+        first,
+        [{"selector": "#left a", "tag": "a", "from_ai": True,
+          "ai_suggestion_key": "r-left:7",
+          "ai_generated_at": "2026-11-15T10:00:00Z"}],
+    )
+
+    after = services_locators.read_locators(key)["locators"][0]
+    # 这两条断言就是那个变异的杀手：删掉更新分支的那一行，它们会变 None 而失败
+    assert after["from_ai"] is True
+    assert after["ai_suggestion_key"] == "r-left:7"
+    assert after["ai_generated_at"] == "2026-11-15T10:00:00Z"
+    # 普通采集时写进去的人/事实字段不能被这次覆盖掉
+    assert after["text"] == "首页"
+    # 仍然是同一条（没有因为二次采集变成两条）
+    assert len(services_locators.read_locators(key)["locators"]) == 1
+
+
+def test_mcp_path_string_false_does_not_set_from_ai(client, page_with_two_archives):
+    """★ MCP 路径（不过 Pydantic）传 ``"false"`` 不能落一个假的 `from_ai`。
+
+    ★ 为什么会有这个坑：`collect()` 有两条入口 ——
+      · HTTP：`ElementItemBody.from_ai: bool`，Pydantic 会把 `"false"` 变成 `False`；
+      · MCP：`routes_mcp` 直接把 dict 交给 service，**没有** Pydantic。
+      所以 `bool("false")` 在 MCP 路径上是 **True**，一条人采集的标注会被打上
+      "来自 AI"的假标记，而界面看起来完全正常（它只影响「AI 生成」要不要跳过）。
+    """
+    key, first, _ = page_with_two_archives
+    # 绕过 HTTP 直接调 service，模拟 MCP 那条路径
+    from traceview.api import services_locators
+
+    services_locators.collect(
+        key,
+        "r-left",
+        {"items": [{"selector": "#left a", "tag": "a", "from_ai": "false"}]},
+        archive_key=first,
+        actor="ai",
+    )
+
+    loc = services_locators.read_locators(key)["locators"][0]
+    assert "from_ai" not in loc
+    assert "ai_suggestion_key" not in loc
+
+
+def test_service_accepts_explicit_truthy_forms(client, page_with_two_archives):
+    """非 Pydantic 路径上的各种"是"都要被认出来（不能静默失败）。
+
+    ★ 与上一条配对：判"假"要严，判"真"要宽。调用方传 ``1`` / ``"1"`` /
+      ``"true"`` 时本意显然是"是"；把它们判成否，调用方得到的是一份
+      "成功但没生效"的数据 —— 那是这类 bug 最难查的形态。
+    """
+    key, first, _ = page_with_two_archives
+    from traceview.api import services_locators
+
+    for idx, truthy in enumerate([True, 1, "1", "true", "TRUE", "yes", "on"]):
+        sel = f"#truthy{idx}"
+        services_locators.collect(
+            key,
+            "r-left",
+            {"items": [{"selector": sel, "tag": "a", "from_ai": truthy}]},
+            archive_key=first,
+            actor="ai",
+        )
+
+    locs = {l["selector"]: l for l in services_locators.read_locators(key)["locators"]}
+    for idx in range(7):
+        assert locs[f"#truthy{idx}"]["from_ai"] is True, f"#{idx} 没被认成真"
+
+
+def test_service_rejects_falsy_forms_for_from_ai(client, page_with_two_archives):
+    """判"否"要严：`"false"` / `"0"` / `"no"` / `"off"` / `""` / `None` / `0` 全为假。"""
+    key, first, _ = page_with_two_archives
+    from traceview.api import services_locators
+
+    falsy = ["false", "FALSE", "0", "no", "off", "", None, 0, 2, -1]
+    for idx, value in enumerate(falsy):
+        services_locators.collect(
+            key,
+            "r-left",
+            {"items": [{"selector": f"#falsy{idx}", "tag": "a", "from_ai": value}]},
+            archive_key=first,
+            actor="ai",
+        )
+
+    locs = {l["selector"]: l for l in services_locators.read_locators(key)["locators"]}
+    for idx, value in enumerate(falsy):
+        assert "from_ai" not in locs[f"#falsy{idx}"], f"{value!r} 被误判为真"
 

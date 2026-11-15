@@ -293,8 +293,181 @@ def test_merged_partition_prefers_newer_item_for_same_key(data_root):
     assert merged["items"][0]["selector"] == "#new"
 
 
+def test_merged_partition_multi_in_non_first_region(data_root):
+    """★ BLOCKER 的最小复现：multi 只在**第二个** region 里 → 旧实现返回空。
+
+    ★ 这才是那个 bug 的精确形状：``merged`` 从 ``deepcopy(base)`` 起手，
+      ``base`` 是排序后的**第一个**分区。只要 ``unverified_items`` 不被重置
+      也不被聚合，结果就等于"第一个分区的 unverified_items"。
+      实测（旧代码）：
+        - r-a 有 multi、r-b 没有 → 侥幸正确（base 里正好有）
+        - r-a 没有 multi、r-b 有 → **空数组**，multi 完全消失
+      所以这条测试必须让 multi 落在**非 base** 的分区上，否则它抓不住 bug
+      （第一版测试就是这么写的，跑变异时发现抓不住，已改）。
+    """
+    page_key = "p_merge_nonfirst"
+    # r-a 排序在前，且没有 multi
+    store.write_partition(page_key, "archA:r-a", {"items": [_entry("a1", "hit")]})
+    # r-b 有 multi
+    store.write_partition(page_key, "archA:r-b", {
+        "items": [_entry("b1", "hit")],
+        "unverified_items": [_entry("b2", "multi", hits=4)],
+    })
+
+    merged = store.merged_partition(page_key, "archA")
+    assert merged is not None
+    # 旧实现在这一行返回 [] —— 这就是界面上"永远看不到 multi"的后端成因
+    assert [i["key"] for i in merged["unverified_items"]] == ["b2"]
+    assert merged["unverified_items"][0]["verified"]["hits"] == 4
+    assert sorted(i["key"] for i in merged["items"]) == ["a1", "b1"]
+
+
 def test_merged_partition_missing_returns_none(data_root):
     assert store.merged_partition("p_no", "archX") is None
+
+
+# ---------------------------------------------------------------------------
+# 聚合必须覆盖 unverified_items（M6 复核 BLOCKER）
+# ---------------------------------------------------------------------------
+#
+# ★ 背景：`multi`（命中多个）按设计住在 `unverified_items` 里 —— 它已落盘、
+#   带真实 `hits`，是 M6 语义 #1 用来显示「命中 N 个」的唯一数据来源。
+#   上一版 `merged_partition` 只重置/聚合了 `items`，`unverified_items`
+#   直接继承 `deepcopy(base)` 的内容（base 只是**一个**分区）。
+#   后果：只要这块不是该归档里第一个被分析的 region，`multi` 就永远看不到。
+#
+# ★ 下面这几条测试是照着那个 bug 的实际形状写的，不是照着实现写的。
+
+
+def _entry(key: str, status: str, *, hits: int = 1, selector: str = "") -> dict:
+    """一条最小可用的候选条目（形状与 `_item_entry` / `_unverified_entry` 对齐）。"""
+    return {
+        "key": key,
+        "selector": selector or f"#{key}",
+        "verified": {"evaluated": True, "status": status, "hits": hits,
+                     "same_target": status == "hit"},
+    }
+
+
+def test_merged_partition_aggregates_unverified_items(data_root):
+    """★ BLOCKER 回归：两个 region 各含 multi → 聚合结果必须含两条 multi。
+
+    ★ 断言 `items` 也要完整：复核者复现时发现 r-a 的 hit **同样**丢了，
+      因为 base 是排序后的第一个分区（`archA:r-a`），而 `items` 被重置后
+      只从……—— 总之两条都要钉住，不然修一半也算过。
+    """
+    page_key = "p_merge_multi"
+    store.write_partition(page_key, "archA:r-a", {
+        "items": [_entry("a1", "hit")],
+        "unverified_items": [_entry("a2", "multi", hits=8)],
+    })
+    store.write_partition(page_key, "archA:r-b", {
+        "items": [_entry("b1", "hit")],
+        "unverified_items": [],
+    })
+
+    merged = store.merged_partition(page_key, "archA")
+    assert merged is not None
+
+    # multi 必须跨 region 活下来（这就是上一版丢掉的那条）
+    unverified = merged["unverified_items"]
+    assert [i["key"] for i in unverified] == ["a2"]
+    assert unverified[0]["verified"]["status"] == "multi"
+    assert unverified[0]["verified"]["hits"] == 8
+
+    # hit 也必须全在（复核者报告 r-a 的 hit 也丢了）
+    assert sorted(i["key"] for i in merged["items"]) == ["a1", "b1"]
+
+
+def test_merged_partition_does_not_inherit_base_unverified_items(data_root):
+    """base 分区的 unverified_items **不能**被原样带出来（必须真的聚合）。
+
+    ★ 用一个"base 里没有、另一个分区里有"的形状：如果实现退化成
+      `deepcopy(base)` 不重置，这条会看到空数组 —— 正是修复前的行为。
+    """
+    page_key = "p_merge_base"
+    # 主分区（archA 恰好存在）= 空
+    store.write_partition(page_key, "archA", {"items": [_entry("x1", "hit")]})
+    # 细分分区里才有 multi
+    store.write_partition(page_key, "archA:r-z", {
+        "unverified_items": [_entry("z1", "multi", hits=3)],
+    })
+
+    merged = store.merged_partition(page_key, "archA")
+    assert merged is not None
+    assert [i["key"] for i in merged["unverified_items"]] == ["z1"]
+
+
+def test_merged_partition_key_appears_exactly_once_across_buckets(data_root):
+    """同一个 key 在 r-a 是 multi、在 r-b 是 hit → 结果里**只出现一次**。
+
+    ★ 为什么必须定这个不变量：两个桶若各去各的，同一个元素会同时出现在
+      `items` 与 `unverified_items` 里，前端就为它渲染两行（一行黄一行绿）。
+      那比"丢掉 multi"更难自查 —— 界面上有两个"看起来都对"的结论。
+    ★ 后者胜出：用户重新分析后结论从 multi 变 hit，要整体搬到 `items`。
+    """
+    page_key = "p_merge_dup"
+    store.write_partition(page_key, "archA:r-a", {
+        "unverified_items": [_entry("same", "multi", hits=5)],
+    })
+    store.write_partition(page_key, "archA:r-b", {
+        "items": [_entry("same", "hit")],
+    })
+
+    merged = store.merged_partition(page_key, "archA")
+    assert merged is not None
+    in_items = [i["key"] for i in merged["items"]]
+    in_unverified = [i["key"] for i in merged["unverified_items"]]
+    assert in_items == ["same"]
+    assert in_unverified == []
+    assert merged["items"][0]["verified"]["status"] == "hit"
+
+
+def test_merged_partition_aggregates_rejected_and_key_lists(data_root):
+    """`rejected` / `gave_up` / `unverified` 同样是契约的一部分，不该只剩 base 的。"""
+    page_key = "p_merge_rej"
+    store.write_partition(page_key, "archA:r-a", {
+        "items": [_entry("a1", "hit")],
+        "rejected": [{"key": "a2", "reason": "miss"}],
+        "gave_up": ["a3"],
+        "unverified": ["a4"],
+        "warnings": ["w-a"],
+        "requested": 4,
+        "written": 1,
+    })
+    store.write_partition(page_key, "archA:r-b", {
+        "items": [_entry("b1", "hit")],
+        "rejected": [{"key": "b2", "reason": "wrong_target"}],
+        "gave_up": ["b3"],
+        "unverified": ["b4"],
+        "warnings": ["w-b"],
+        "requested": 3,
+        "written": 1,
+    })
+
+    merged = store.merged_partition(page_key, "archA")
+    assert merged is not None
+    assert sorted(r["key"] for r in merged["rejected"]) == ["a2", "b2"]
+    assert sorted(merged["gave_up"]) == ["a3", "b3"]
+    assert sorted(merged["unverified"]) == ["a4", "b4"]
+    assert sorted(merged["warnings"]) == ["w-a", "w-b"]
+    # 分子与分母必须来自同一批分区：items 有 2 条，requested 就得是 4+3
+    assert merged["requested"] == 7
+    assert merged["written"] == 2
+
+
+def test_merged_partition_same_key_rejected_is_deduped(data_root):
+    """`rejected` 同名 key 后者覆盖，不产生两条。"""
+    page_key = "p_merge_rej2"
+    store.write_partition(page_key, "archA:r-a",
+                          {"items": [], "rejected": [{"key": "d1", "reason": "miss"}]})
+    store.write_partition(page_key, "archA:r-b",
+                          {"items": [], "rejected": [{"key": "d1", "reason": "invalid_syntax"}]})
+
+    merged = store.merged_partition(page_key, "archA")
+    assert merged is not None
+    assert len(merged["rejected"]) == 1
+    assert merged["rejected"][0]["reason"] == "invalid_syntax"
 
 
 def test_drop_item_removes_one_and_reports_hit(data_root):

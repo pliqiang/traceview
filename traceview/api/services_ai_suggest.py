@@ -999,6 +999,14 @@ def _persist(
         "unverified_items": list(response.get("unverified_items") or []),
         "rejected": list(response.get("rejected") or []),
         "gave_up": list(response.get("gave_up") or []),
+        # ★ `unverified`（key 列表）与 `missing` 也要落盘（M6 复核建议 2）。
+        #
+        #   它们之前只出现在 POST 响应里，从磁盘读回的分区上恒为缺省 ——
+        #   于是"同一个字段在两条读路径上形状不同"：刚分析完看得到、刷新之后就
+        #   看不到了，而人只会觉得"数据没保存"。聚合读（`merged_partition`）
+        #   现在会把它们合并去重，前提是磁盘上真的有。
+        "unverified": list(response.get("unverified") or []),
+        "missing": list(response.get("missing") or []),
         "warnings": list(response.get("warnings") or []),
     }
     store.write_partition(page_key, partition_key(archive_key, region_id), part)

@@ -149,7 +149,14 @@ export function describeAiError(e: unknown): string {
       case "bad_request":
         return `请求不合法：${e.message}`;
       case "timeout":
-        return `AI 生成超时（服务端仍在跑时会落盘，可稍后刷新查看）`;
+        /*
+          ★ 措辞必须保守（复核者指出的第一条）。
+            落盘发生在 `services_ai_suggest._persist`，它在**整个请求的最后**
+            统一写一次；前端超时只说明"我等不下去了"，服务端可能还在跑、
+            也可能已经中断 —— **不能承诺结果会落盘**。
+            所以说"不一定有结果、稍后刷新看"，而不是"稍后刷新就有"。
+        */
+        return "AI 生成超时（已停止等待；服务端可能仍在跑，也可能已经中断，稍后刷新看有无结果）";
       case "network":
         return "连不上后端";
       default:

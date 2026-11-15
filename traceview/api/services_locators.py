@@ -216,7 +216,7 @@ def _clean_item(raw: Any, index: int) -> dict:
     #   （`False` 和"没有这个键"在读侧完全等价）。所以这里是"缺省即不存在"。
     #
     #   `from_ai` 为假时连 `from_ai` 自己都不写：同一个道理，缺省=人采集的。
-    if bool(raw.get("from_ai")):
+    if _flag(raw.get("from_ai")):
         out["from_ai"] = True
         # ★ `ai_suggestion_key` 允许为空：它不是必填的来源凭据，而是"追得回那条
         #   候选"的辅助信息。**不报错**的理由有两条：
@@ -351,6 +351,44 @@ def collect(
         )
 
 
+def _flag(value: Any) -> bool:
+    """把"来自 HTTP / 来自 MCP / 来自存储"三种来源的布尔值判成同一个意思。
+
+    ★ 为什么不能直接 ``bool(value)``（M6 复核必修 3）
+    ================================================
+    ``collect()`` 有**两条**入口，Pydantic 只覆盖了其中一条：
+
+    · HTTP：``routes_pages.post_collect_elements`` 收 ``CollectBody``，
+      ``ElementItemBody.from_ai: bool`` 会把 ``"false"`` 强制成 ``False``；
+    · MCP：``routes_mcp`` 直接把 dict 交给 service，**不过 Pydantic**。
+
+    于是 ``{"from_ai": "false"}`` 走 MCP 时 ``bool("false")`` 是 **True** ——
+    一条人采集的标注会被打上"来自 AI"的假标记，而它看起来完全正常
+    （`from_ai: true` 只影响「AI 生成」要不要跳过这个元素）。实测确认过这个
+    差异：HTTP 路径得到 ``None``（正确），MCP 路径得到 ``True``（错误）。
+
+    ★ 为什么是"识别真值"而不是"只认 ``value is True``"
+    ==================================================
+    严格布尔更安全，但会**静默失败**在一种常见情形上：MCP 客户端（以及任何
+    手写 JSON 的调用方）传 ``1`` / ``"1"`` / ``"true"`` 时，本意显然是"是"，
+    严格判定会把它们全判成否 —— 调用方得到的是一份"成功但没生效"的数据，
+    而这正是这类 bug 最难查的形态。
+
+    所以采用**白名单**：只有明确表示"是"的才为真，其余（含 ``"false"``、
+    ``"0"``、``"no"``、``"off"``、``""``、``None``、缺键）一律为假。
+    判定偏"否"是安全的：假 → 不打标记 → 最坏结果是多花一次 AI 调用；
+    判定偏"是"则会给人的资产写下错误的来源。
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "y", "on"}
+    if isinstance(value, (int, float)):
+        # 只有 1/1.0 算真；0 算假，其余数字（2、-1）不猜，一律当假。
+        return value == 1
+    return False
+
+
 def _from_ai_fields(item: dict) -> dict:
     """``_clean_item`` 清出来的来源标记 → 落盘时要写的键。
 
@@ -360,8 +398,12 @@ def _from_ai_fields(item: dict) -> dict:
 
     ★ 只在这里定义"哪些键算来源标记"，采集的新增/更新两条路径共用它：
       两处各写一份必然有一处漏改，而漏改的表现是"有时候追得回、有时候追不回"。
+
+    ★ ``from_ai`` 的判定必须走 ``_flag`` 而不是真值测试：``_clean_item`` 已经
+      用 ``_flag`` 决定过"要不要写"，这里若换个口径，两条路径会在
+      ``"false"`` 这种输入上分叉（写进了 ``out`` 却在落盘时被丢掉）。
     """
-    if not item.get("from_ai"):
+    if not _flag(item.get("from_ai")):
         return {}
     out = {"from_ai": True}
     key = item.get("ai_suggestion_key")

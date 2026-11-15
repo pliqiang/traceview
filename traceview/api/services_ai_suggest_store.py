@@ -212,19 +212,47 @@ def read_partition(page_key: str, archive_key: str) -> dict | None:
 
 
 def merged_partition(page_key: str, archive_key: str) -> dict | None:
-    """跨该归档的**所有**分区聚合 items（存储可能按 ``region_id`` 细分）。
+    """跨该归档的**所有**分区聚合（存储按 ``archive_key:region_id`` 细分）。
 
     口径：
 
-    - ``items``：按分区键排序后依次拼接；``key`` 重复时**后者覆盖前者**
-      （同一元素被重新分析 → 新结果胜出），位置保留第一次出现处；
-    - ``turns`` / ``usage``：跨分区求和（成本是可加的）；
+    - ``items`` / ``unverified_items``：**两个数组一起按 ``key`` 去重**，
+      后者覆盖前者，位置保留第一次出现处（详见下面「跨桶去重」的说明）；
+    - ``rejected``：按 ``key`` 去重，后者覆盖；
+    - ``gave_up`` / ``unverified`` / ``missing`` / ``warnings``：合并去重；
+    - ``turns`` / ``usage`` / ``requested`` / ``written``：跨分区**求和**
+      （成本与条数都是可加的）；
     - ``trace``：跨分区拼接（``turn`` 字段由写入方自己带）；
-    - 其余标量（``model`` / ``stop_reason`` / ``analyzed_at``）取主分区，
+    - 其余标量（``model`` / ``stop_reason`` / ``analyzed_at`` 等）取主分区，
       没有主分区就取排序后的第一个。
 
     该归档没有任何分区 → ``None``。读也持锁：聚合要看到一致的一份快照，
     而不是"读到一半另一个线程覆盖了主分区"。
+
+    ★ 为什么 ``unverified_items`` 必须一起聚合（M6 复核 BLOCKER）
+    ==========================================================
+    上一版只重置并聚合了 ``items``，``unverified_items`` 直接继承了
+    ``deepcopy(base)`` 的内容 —— 而 ``base`` 只是**一个**分区。后果是
+    ``GET /api/ai/suggestions?archive_key=`` 在这块不是该归档里第一个被分析
+    过的 region 时，**永远看不到 ``multi``**：``multi`` 按设计就住在
+    ``unverified_items`` 里（见 ``services_ai_suggest._unverified_entry``），
+    它已落盘、带真实 ``hits``，是 M6 语义 #1 要靠它显示「命中 N 个」的
+    唯一数据来源。丢在这里，前端那条专门写的 ``multi`` 分支就成了死代码。
+
+    ★ 跨桶去重：``items`` 与 ``unverified_items`` **共用一套 key → 最终归属**
+    ==========================================================================
+    两处细节都不是可选的：
+
+    1. **key 空间会重叠。** 单次响应内等式保证一个 key 只进一个桶，但**跨分区**
+       同一元素可以被两个 region 各分析一次：r-a 里它是 ``multi``（进
+       ``unverified_items``）、r-b 里它是 ``hit``（进 ``items``）。若两个桶
+       各去各的，聚合结果里同一个 key 会**同时出现在两个数组**，前端就为同一个
+       元素渲染两行（一行黄、一行绿）—— 那是比"丢掉 multi"更难自查的错。
+    2. **要让"后者胜出"跨桶生效。** 用户重新分析后结论从 ``multi`` 变成
+       ``hit``，必须整体搬到 ``items`` 里，而不是在两个数组各留一份。
+
+    所以这里维护的是 ``key → (桶, 条目)`` 的一张表 + 首次出现顺序，
+    最后再按桶切开。不变量：**聚合结果里每个 key 恰好出现一次**。
     """
     with page_lock(page_key):
         by_archive = read_suggestions(page_key)["by_archive"]
@@ -234,30 +262,103 @@ def merged_partition(page_key: str, archive_key: str) -> dict | None:
         base_key = archive_key if archive_key in by_archive else keys[0]
         base = by_archive[base_key]
         merged: dict[str, Any] = copy.deepcopy(base) if isinstance(base, dict) else {}
-        merged["items"] = []
-        merged["trace"] = []
-        merged["turns"] = 0
-        merged["usage"] = {"input_tokens": 0, "output_tokens": 0}
-        index_of: dict[str, int] = {}
-        items: list[dict] = merged["items"]
-        for key in [base_key] + [k for k in keys if k != base_key]:
-            part = by_archive.get(key)
+
+        # 先按主分区（再看其余分区）排出遍历顺序：base 优先，保证它作为
+        # 「标量来源」与「位置基准」的地位和上一版一致。
+        ordered = [base_key] + [k for k in keys if k != base_key]
+
+        # ---- 结果条目：跨桶共享 key 空间 ----------------------------------
+        order: list[str] = []
+        final: dict[str, tuple[str, dict]] = {}
+        for part_key in ordered:
+            part = by_archive.get(part_key)
             if not isinstance(part, dict):
                 continue
-            for item in part.get("items") or []:
-                if not isinstance(item, dict):
+            for bucket in ("items", "unverified_items"):
+                for row in part.get(bucket) or []:
+                    if not isinstance(row, dict):
+                        continue
+                    ident = row.get("key")
+                    if not isinstance(ident, str) or not ident:
+                        # 没有 key 的条目无法去重，也不好被调用方引用 —— 丢弃
+                        # （写入侧 _item_entry/_unverified_entry 保证一定有 key）。
+                        continue
+                    if ident not in final:
+                        order.append(ident)
+                    final[ident] = (bucket, row)
+
+        merged["items"] = [final[k][1] for k in order if final[k][0] == "items"]
+        merged["unverified_items"] = [
+            final[k][1] for k in order if final[k][0] == "unverified_items"
+        ]
+
+        # ---- 被拒条目：按 key 去重，后者覆盖（dict 覆盖保留首次位置）------
+        rejected: dict[str, dict] = {}
+        for part_key in ordered:
+            part = by_archive.get(part_key)
+            if not isinstance(part, dict):
+                continue
+            for row in part.get("rejected") or []:
+                if not isinstance(row, dict):
                     continue
-                ident = item.get("key")
-                if isinstance(ident, str) and ident in index_of:
-                    items[index_of[ident]] = item
-                else:
-                    if isinstance(ident, str):
-                        index_of[ident] = len(items)
-                    items.append(item)
+                ident = row.get("key")
+                # 无 key 的拒绝条目保留不了身份，但它是"发生过的事"，
+                # 用一个不会与真实 key 冲突的占位下标当键，避免静默丢弃。
+                rejected[ident if isinstance(ident, str) and ident else f"#{len(rejected)}"] = row
+        merged["rejected"] = list(rejected.values())
+
+        # ---- key 列表字段：合并去重、保持首次出现顺序 ---------------------
+        for field in ("gave_up", "unverified", "missing"):
+            acc: list[str] = []
+            seen: set[str] = set()
+            for part_key in ordered:
+                part = by_archive.get(part_key)
+                if not isinstance(part, dict):
+                    continue
+                for value in part.get(field) or []:
+                    if not isinstance(value, str) or not value or value in seen:
+                        continue
+                    seen.add(value)
+                    acc.append(value)
+            merged[field] = acc
+
+        # ---- trace / warnings：拼接（warnings 去重）-----------------------
+        merged["trace"] = []
+        warnings_acc: list[str] = []
+        warnings_seen: set[str] = set()
+        for part_key in ordered:
+            part = by_archive.get(part_key)
+            if not isinstance(part, dict):
+                continue
             merged["trace"].extend(part.get("trace") or [])
+            for text in part.get("warnings") or []:
+                if not isinstance(text, str) or text in warnings_seen:
+                    continue
+                warnings_seen.add(text)
+                warnings_acc.append(text)
+        merged["warnings"] = warnings_acc
+
+        # ---- 可加的标量：求和 --------------------------------------------
+        #
+        # ★ `requested` / `written` 也要求和，与 `turns` / `usage` 同一个理由：
+        #   它们是"这个归档一共要了几个、成了几个"。只继承 base 会让界面上
+        #   的分母只反映一个 region —— 而分子（items 条数）是跨 region 的，
+        #   两个数字立刻自相矛盾。
+        merged["turns"] = 0
+        merged["usage"] = {"input_tokens": 0, "output_tokens": 0}
+        for field in ("requested", "written"):
+            merged[field] = 0
+        for part_key in ordered:
+            part = by_archive.get(part_key)
+            if not isinstance(part, dict):
+                continue
             turns = part.get("turns")
             if isinstance(turns, int) and not isinstance(turns, bool):
                 merged["turns"] += turns
+            for field in ("requested", "written"):
+                value = part.get(field)
+                if isinstance(value, int) and not isinstance(value, bool):
+                    merged[field] += value
             usage = part.get("usage")
             if isinstance(usage, dict):
                 for token in ("input_tokens", "output_tokens"):

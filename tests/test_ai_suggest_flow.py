@@ -291,6 +291,31 @@ def test_multi_is_persisted_but_counted_as_unverified(wired):
     assert part is not None and len(part["unverified_items"]) == 4
 
 
+def test_partition_persists_unverified_and_missing_lists(wired):
+    """★ `unverified` / `missing` 也要落盘（M6 复核建议 2）。
+
+    ★ 为什么：这两个字段原先只出现在 POST 响应里，从磁盘读回的分区上恒为
+      缺省 —— 同一个字段在"刚分析完"和"刷新之后"两条读路径上形状不同，
+      而人只会觉得"数据没保存"。聚合读（`merged_partition`）现在会把它们
+      合并去重，前提是磁盘上真的有。
+    """
+    # 全部给多命中 → 进 unverified；再让一个 key 从不出现 → 进 missing
+    bad = [{"key": f"e{i + 1}", "selector": "div.file-name", "kind": "css", "why": ""}
+           for i in range(3)]
+    provider = _Scripted([{"results": bad} for _ in range(4)])
+
+    out = suggest.suggest_region(_PAGE, _ARCHIVE, _REGION, _elements(),
+                                 provider=provider, max_turns=4)
+
+    part = store.read_partition(_PAGE, f"{_ARCHIVE}:{_REGION}")
+    assert part is not None
+    # 与响应里的形状一致（不是"响应有、盘上没有"）
+    assert part["unverified"] == out["unverified"]
+    assert part["missing"] == out["missing"]
+    assert isinstance(part["unverified"], list)
+    assert isinstance(part["missing"], list)
+
+
 # ---------------------------------------------------------------------------
 # T5-10 分批与截断减半
 # ---------------------------------------------------------------------------
