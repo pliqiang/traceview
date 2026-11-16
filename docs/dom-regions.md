@@ -482,6 +482,17 @@ pages/{pk}/locators.json   标注（selector + 归属 + 描述）           -- �
 属性），探针还给了绿勾 —— 拿出去一个都用不了。现在 `locatorFor` 的黑名单和
 `locatorCandidates` 的兜底过滤都会挡掉（`OUR_MARK_PATTERN`）。
 
+★ **另有一条独立的运行时标记黑名单** `RUNTIME_MARK_PATTERN`
+（`__playwright_*` / `__puppeteer_*` / `__selenium_*`）。**刻意不与
+`OUR_MARK_PATTERN` 合并**：来源不同（我们注入的 vs 回放工具运行时注入的），
+将来要分别演进。实测 `[__playwright_checked_]` 在真实归档上求值 **hits=0**
+（属性在 `hasAttribute` 里为 true，但 CSS 属性选择器匹配不到），却会作为候选产出。
+前后端**两侧都要挡**，否则上报与复算会出现"同一元素上报里有、复算里没有"。
+边界不误杀：`[x__playwright_foo]` / `#a__playwright_b` 均保留。
+
+> 候选的完整契约（两套键、复算范围、失败模式、MCP 工具）见
+> **`docs/locator-candidates.md`**。
+
 ##### 存储：候选落在**独立非正式层**（本节已取代上一版"候选不进存储"的结论）
 
 > **上一版原文**：「候选不进存储：改 `locators.json` 形状属于单独的阶段」。

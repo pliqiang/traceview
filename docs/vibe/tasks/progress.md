@@ -165,3 +165,57 @@ M4 模型协议层 ───────────────────┘
 - [ ] `cd rebuild/frontend && npx vite build` → 成功
 - [ ] 人工：切块页采集 → 点 AI 生成 → 看到候选 → 混排展示正确
 - [ ] 人工：确认 `locators.json` 未被污染
+
+---
+
+## 后续增量（6 个模块完成之后）
+
+上面六个模块交付后，接真实模型跑通了，又暴露出若干**只有真实数据/真实模型才显现**
+的缺陷。这些不在原任务书里，单独记在这里。
+
+| # | 内容 | 提交 | 状态 |
+|---|---|---|---|
+| 1 | **M5 两阶段**：有工具可用时模型会无限调用、永不收敛（max_turns 提到 4 仍全 	ool_calls），26 个元素全落 unverified | 8a1feb5 | - [x] |
+| 2 | **请求/响应弹窗**（AiRequestInspector）：失败自动展开、结论摘要、key 打码 | de6c13f | - [x] |
+| 3 | **单条 AI 识别**（v3 层级③）：详情栏保存按钮右侧，可反复点 | de6c13f | - [x] |
+| 4 | **候选落盘 + MCP 工具** get_locator_candidates | 2287e8b 起 6 个提交 | - [x] |
+
+### 关键教训（都是测试全绿但功能是死的）
+
+| 缺陷 | 为什么测试没抓到 |
+|---|---|
+| 模型有 tools 就无限调用、永不返回最终答案 | 所有测试用**配合的假 provider**（按时返回 inal） |
+| 复算只遍历 locators.json，而 6 个真实页面的 locators.json 全是 0 条 | parity 夹具是**自建 HTML**，没走真实归档 |
+| 新工具的档位没写进数据库（seed_defaults 只在表为空时写） | 测试只断言**键集合一致**，没断言**数据库里真的有** |
+| ruff「全通过」是假绿灯 | 仓库**没有任何 ruff 配置**，默认规则不查 I001/SIM/FURB |
+
+**共同形状**：判据本身是错的（假 provider / 自建夹具 / 只比键集合 / 无配置），
+而错判据给出的绿灯比红灯更危险 —— 它让人停止怀疑。
+
+### 复算范围的实测依据
+
+真实归档（TRACE_DATA_ROOT=traceview_data）：
+
+| archive_key | 元素 | 候选 |
+|---|---|---|
+| db777c1e1a64bde5 | 13 | 29 |
+| 98df87e4d96fd67d | 94 | 94 |
+| 798520b78c89ebca | 124 | 193 |
+| decdcbc92dd32b5c | 193 | 268 |
+| **合计** | **424** | **584** |
+
+完整契约见 docs/locator-candidates.md。
+
+### 门禁现状
+
+`
+pytest -q                     1359 passed / 62 skipped
+mypy traceview                18 errors（= 基线，改动文件 0）
+ruff check <新增/改动文件>      All checks passed / 零新增
+npx tsc --noEmit              exit 0
+npm run build                 exit 0
+`
+
+> ⚠️ **已知遗留**：uv run --with ruff 没有固定版本（无 pyproject.toml /
+> uv.lock），同一份代码不同版本报的数量会差几项（实测 344 vs 348）。
+> 门禁**只看改动前后差值**，不看绝对值。

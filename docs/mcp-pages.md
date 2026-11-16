@@ -240,12 +240,19 @@ hash8 = sha1(box|viewport|scroll|SHOT_VERSION)[:8]
 | 框无效（尺寸 0 / 视口未知） | `invalid_box`，不出空图 |
 | 归档资源缺失 | 图如实破，同时返回 `resource_count` / `missing_resource_count` |
 
-## 6. MCP 工具（新增 4 个，共 11 个）
+## 6. MCP 工具（本节讲页面级 5 个；工具面**共 13 个**）
+
+> 本节只展开**页面级**工具（与本文的 `page_key` 坐标系相关的那几个）。
+> 完整工具面是 13 个，另有 trace 级的 `list_steps` / `get_view` /
+> `get_step_context` / `get_screenshot` / `list_network_requests` /
+> `get_network_request` / `trace_upload` / `compare_snapshots`
+> （见 `routes_mcp.py` 的 `_SPECS`）。
 
 | 工具 | 档 | 说明 |
 |---|---|---|
 | `list_pages` | read | 页面目录（url 不含 host） |
 | `get_page` | read | 四件事：url / DOM / 切块（含名称+范围） / 截图地址 |
+| `get_locator_candidates` | read | 元素的定位候选（多种写法 + 置信度 + 依据），见 `locator-candidates.md` |
 | `annotate_element` | full | `list` / `add` / `update` / `delete` 四动作 |
 | `get_region_screenshot` | full | 绝对 URL + 路径；`inline=true` 给真正的图片 |
 
