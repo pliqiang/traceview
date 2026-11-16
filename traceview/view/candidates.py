@@ -83,8 +83,8 @@ OUR_MARK_PATTERN = re.compile(r"data-tv[rl]?-|\.tvr-")
 #: ★ 顺序与内容都是**前端的行为**：``isDynamicClass`` 先查 ``tvr-`` 前缀、再查
 #:   状态词、最后查这三条正则。改任何一条都会让候选列表与前端不同。
 _DYNAMIC_CLASS_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"^\.?(?:css-|sc-|jsx-|_|svelte-|v-|emotion-)", re.I),  # 框架前缀
-    re.compile(r"[a-f0-9]{8,}", re.I),  # 构建 hash
+    re.compile(r"^\.?(?:css-|sc-|jsx-|_|svelte-|v-|emotion-)", re.IGNORECASE),  # 框架前缀
+    re.compile(r"[a-f0-9]{8,}", re.IGNORECASE),  # 构建 hash
     re.compile(r"\d{4,}"),  # 列表序号 / 时间戳片段
 )
 
@@ -176,21 +176,28 @@ def _css_escape(value: str) -> str:
     out: list[str] = []
     for index, ch in enumerate(value):
         code = ord(ch)
+        # ★ 下面几条分支**刻意分行**，不要合并（`ruff --select SIM114` 会建议合并，
+        #   那是误判）：它们分属 CSSOM 规范里**三条独立的转义规则**，各自有各自的
+        #   理由 —— 控制字符、串首数字、`-` 后紧跟数字。合并成一条长 `or` 表达式
+        #   后，读者看不出"为什么这个字符要转义"，而这条函数是逐字复刻
+        #   `CSS.escape()` 的，任何一条写错都会让两端生成的字符串不同
+        #   （前端按**字符串**去重，字符串一不同就是两条候选）。
         if code == 0:
+            # 规则 1：NUL 换成替换字符（CSSOM 规定，不是简单转义）
             out.append("\ufffd")
         elif code <= 0x1F or code == 0x7F:
+            # 规则 2：控制字符 → 十六进制转义 + 空格
             out.append(f"\\{code:x} ")
         elif index == 0 and ch.isdigit():
+            # 规则 3：串首数字会被当成 unicode-range，必须转义
             out.append(f"\\{code:x} ")
-        elif (
-            0 < index == 1
-            and value[0] == "-"
-            and ch.isdigit()
-        ):
+        elif 0 < index == 1 and value[0] == "-" and ch.isdigit():
+            # 规则 4：`-` 后紧跟数字，同样是 unicode-range 形态
             out.append(f"\\{code:x} ")
         elif index == 0 and ch == "-" and len(value) == 1:
+            # 规则 5：单独一个 `-` 也是标识符，但要转义（否则像运算符）
             out.append("\\-")
-        elif code >= 0x80 or ch in "-_" or ch.isascii() and ch.isalnum():
+        elif code >= 0x80 or ch in "-_" or (ch.isascii() and ch.isalnum()):
             out.append(ch)
         else:
             out.append("\\" + ch)
@@ -275,7 +282,7 @@ _NTH_CHILD = re.compile(r":nth-child\((\d+)\)")
 #:   ``services/serializers`` 给重名选择器补的消歧后缀）。不认它，复算就只能在
 #:   69/193 个元素上出结果 —— 剩下 124 个会静默地"没有候选"。
 #: ★ 0-based 与 Playwright 一致，不是 CSS 的 1-based。
-_NTH_SUFFIX = re.compile(r"^nth=(\d+)$", re.I)
+_NTH_SUFFIX = re.compile(r"^nth=(\d+)$", re.IGNORECASE)
 _ATTR_SEL = re.compile(r"^\[([^=\]]+)(?:=('[^']*'|\"[^\"]*\"))?\]$")
 _IDENT_CHAR = re.compile(r"[A-Za-z0-9_\u00a0-\uffff-]")
 
@@ -694,6 +701,13 @@ def _is_valid_attribute(name: str, value: str, tag: str) -> bool:
     - ``ng-*``（Angular）整类排除；
     - ``input`` / ``option`` 的 ``value`` 不用（表单值不是身份）；
     - ``src`` 以 ``data:`` 开头（内联 base64）不用。
+
+    ★ 前三条各写一个 ``if ... return False``，**最后一条**（``src`` 的 ``data:``）
+      并进 ``return`` 里 —— 这不是风格不一致，是刻意的：最后一条之后没有别的
+      规则了，条件本身就可以直接作为返回值（``ruff SIM103`` 的建议在这里是
+      对的）。而前三条保留独立 ``if``，是因为它们后面还有规则要判：合并成
+      ``return not (a or b or c or d)`` 就看不出四个条件各来自哪四个来源，
+      将来加第五条也更容易漏。**四条的顺序是库的顺序**，不要重排。
     """
     if name in ("class", "id"):
         return False
@@ -701,9 +715,8 @@ def _is_valid_attribute(name: str, value: str, tag: str) -> bool:
         return False
     if tag in ("input", "option") and name == "value":
         return False
-    if name == "src" and value.startswith("data:"):
-        return False
-    return True
+    # 最后一条：之后没有别的规则了，条件直接作为返回值
+    return not (name == "src" and value.startswith("data:"))
 
 
 def _element_selectors_by_type(

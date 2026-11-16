@@ -21,8 +21,7 @@ import json
 
 import pytest
 
-from traceview.api import services_candidates, services_candidates_store
-from traceview.api import services_pages
+from traceview.api import services_candidates, services_candidates_store, services_pages
 from traceview.api.locks import reset_locks
 from traceview.store import layout
 

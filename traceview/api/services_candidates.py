@@ -49,14 +49,11 @@ from __future__ import annotations
 
 import logging
 
+from traceview.api import services_candidates_store as store
+from traceview.api import services_fingerprint
 from traceview.store import layout
 from traceview.view import candidates as view_candidates
 from traceview.view import dom_match
-
-from traceview.api import (
-    services_candidates_store as store,
-    services_fingerprint,
-)
 
 log = logging.getLogger(__name__)
 
@@ -99,7 +96,7 @@ def _resolve(
         return None
     try:
         hits = view_candidates.evaluate_on(nodes, selector)
-    except Exception:  # noqa: BLE001 —— 外部数据，任何解析异常都当"求不到"
+    except Exception:
         return None
     return hits[0] if hits else None
 

@@ -49,7 +49,7 @@ def _real_archives() -> list[dict]:
 
     try:
         return services_materialize.list_archives()
-    except Exception:  # noqa: BLE001 —— 数据目录不可读就当没有
+    except Exception:
         return []
 
 
@@ -92,7 +92,7 @@ def test_real_archive_recompute_is_not_empty(archive, tmp_path, monkeypatch):
     这是"功能在真实数据上不是死的"的直接证据。旧实现（只遍历 ``locators.json``）
     在这里 6/6 全红 —— 而那正是复审发现的缺口。
     """
-    from traceview.api import services_candidates, services_pages, services_fingerprint
+    from traceview.api import services_candidates, services_fingerprint, services_pages
 
     archive_key = str(archive.get("archive_key") or "")
     page_key = services_pages.archive_page_key(archive)
@@ -130,7 +130,7 @@ def test_real_archive_keys_resolve_to_nodes(tmp_path, monkeypatch):
     ★ 用 ``compute_partition`` 的产出反查，而不是直接看视图：验的是
       "写出去的东西读得回来"，这才是有意义的不变量。
     """
-    from traceview.api import services_candidates, services_pages, services_fingerprint
+    from traceview.api import services_candidates, services_fingerprint, services_pages
     from traceview.view import candidates as view_candidates
 
     checked = 0
@@ -194,7 +194,7 @@ def test_real_archive_recompute_perf_is_acceptable():
     """
     import time
 
-    from traceview.api import services_candidates, services_pages, services_fingerprint
+    from traceview.api import services_candidates, services_fingerprint, services_pages
 
     biggest = None
     biggest_size = 0

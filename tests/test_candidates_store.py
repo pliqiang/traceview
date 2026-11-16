@@ -353,7 +353,7 @@ def test_concurrent_writes_to_different_archives_do_not_lose_each_other():
             store.write_partition(
                 PAGE, key, store.clean_partition(PAGE, key, "collect", [_element(f"#{key}")])
             )
-        except BaseException as exc:  # noqa: BLE001 —— 收集后统一断言
+        except BaseException as exc:
             errors.append(exc)
 
     threads = [threading.Thread(target=work, args=(key,)) for key in keys]
