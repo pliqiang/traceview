@@ -795,7 +795,13 @@ def post_page_candidates(page_key: str, body: CandidatesPutBody):
     part = services_candidates_store.clean_partition(
         page_key, body.archive_key, "collect", elements
     )
-    data = services_candidates_store.write_partition(page_key, body.archive_key, part)
+    # ★ merge=True：前端**每次保存只上报当前 1 个元素**（"一条一条保存"是刻意的
+    #   交互）。整分区覆盖会让"采 10 条存 10 次 → 只剩最后 1 条有候选"，
+    #   而工具照常 200、数量也"非零"，看不出任何异常。
+    #   合并语义 = 新键追加、同键替换（见 services_candidates_store._merge_by_selector）。
+    data = services_candidates_store.write_partition(
+        page_key, body.archive_key, part, merge=True
+    )
     return {
         "page_key": page_key,
         "archive_key": body.archive_key,

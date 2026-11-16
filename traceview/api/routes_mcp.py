@@ -920,7 +920,16 @@ def _get_locator_candidates(args: dict) -> dict:
 
     result = services_candidates.ensure_candidates(page_key, archive_key)
     part = result["partition"]
+    # ★ 到这一步 part 已被 services_candidates_store.normalize_partition 规整过
+    #   （by_selector 一定是 dict、每条 candidates 一定是 list），所以下面
+    #   ``.get()`` 与 ``[0]`` 都是安全的。这一层不做第二次类型判断 ——
+    #   类型守卫只在存储层写一次，否则必然漏一处（实测那处漏点就是 500）。
     by_selector = part.get("by_selector") or {}
+
+    # ★ 分区结构本来是坏的（外部改坏 / 旧版本写的）→ 200 + 明确的 why。
+    #   MCP 的调用方是 AI：它拿到 500 只会重试或换工具，永远不知道数据坏了；
+    #   而 ``why=bad_partition`` 是可执行的信息（"别信这一页的候选，重采一次"）。
+    bad_partition = result.get("bad_partition") is True
 
     # ★ 保序：``by_selector`` 的键顺序就是"写入时的顺序"，而那就是前端采集/复算
     #   时元素的文档序。用 ``sorted()`` 会把它变成字典序 —— 调用方按顺序读
@@ -960,7 +969,17 @@ def _get_locator_candidates(args: dict) -> dict:
     if missing:
         out["missing"] = missing[:50]
         out["missing_count"] = len(missing)
-    if not by_selector:
+    if bad_partition:
+        # ★ 优先于下面的 no_view / no_elements：先告诉调用方"数据本身坏了"，
+        #   而不是让它以为"这一屏没有元素"（那会让人去重采，而真正该做的是
+        #   重报/删除坏文件）。
+        out["why"] = "bad_partition"
+        out["detail"] = (
+            "candidates.json 里这个归档的分区结构损坏（by_selector 不是对象，"
+            "或某条 candidates 不是数组），已降级为空结果。"
+            "重新采集并上报一次即可覆盖"
+        )
+    elif not by_selector:
         # ★ 说得清"为什么一个都没有"：这与"元素在这一屏求不到"是两件事。
         out["why"] = "no_view" if not services_candidates.view_available(archive_key) else "no_elements"
         out["detail"] = (

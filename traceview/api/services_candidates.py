@@ -224,30 +224,46 @@ def _read_view(archive_key: str) -> dict | None:
 
 
 def ensure_candidates(page_key: str, archive_key: str) -> dict:
-    """读候选；磁盘没有就复算并写回。返回 ``{"partition", "source"}``。
+    """读候选；磁盘没有就复算并写回。返回 ``{"partition", "source", "bad_partition"}``。
 
     ``source`` 取值：
 
     - ``"cached"``：磁盘上有这个归档的分区（可能是前端上报的，也可能是上次复算的）；
     - ``"recompute"``：这次现算的（刚写回磁盘）。
 
+    ``bad_partition`` 为真表示**磁盘上那份结构是坏的**（``by_selector`` 不是对象，
+    或某条 ``candidates`` 不是数组），``partition`` 是**降级后**的可用子集。
+    读侧据此报 ``why=bad_partition``，而不是让坏结构一路走到 500。
+
     ★ 为什么返回值里要带 ``source``：MCP 工具的响应必须能让调用方知道"这批候选
       是哪来的"。上报的那份代表"人当时看到的",复算的那份代表"服务端现在算的",
       两者不一致时调用方要能自己判断该信哪个 —— 而不是我们悄悄选一个。
+
+    ★ 坏分区**不触发复算**（只在**没有**分区时才复算）：复算会覆盖掉那份数据，
+      而"覆盖坏文件"与"覆盖好文件"在用户看来是同一种不可逆操作。宁可降级读，
+      让人看见 ``why=bad_partition`` 之后自己决定（重新上报会正常覆盖）。
 
     ★ ``archive_key`` 为空时**不猜**"最新归档"：候选是"这一屏上这个元素的写法"，
       换一屏就是另一组。猜一个会让调用方拿到一批与自己问的快照无关的候选，
       而且看起来完全正常。路由层负责把"留空"翻译成一个明确的 key。
     """
-    part = store.read_partition(page_key, archive_key)
-    if part is not None:
-        return {"partition": part, "source": "cached"}
+    raw = store.read_candidates(page_key)["by_archive"].get(archive_key)
+    if raw is not None:
+        usable = store.partition_is_usable(raw)
+        part = store.normalize_partition(raw)
+        return {
+            "partition": part or {"generated_at": "", "source": "", "by_selector": {}},
+            "source": "cached",
+            # 只有"分区在、但结构坏了"才算 bad；分区是 dict 且 by_selector 是
+            # dict 时即便某几条被丢弃也不算（那是局部降级，不是整体结构错）
+            "bad_partition": not usable,
+        }
 
     computed = compute_partition(page_key, archive_key)
     # ★ 写回就算"这个归档算过了"，即使是空分区 —— 否则每次读都会重算一遍
     #   （一页 75 条标注 ≈ 几秒），而"这个归档里的元素都不在这一屏"是稳定结论。
     store.write_partition(page_key, archive_key, computed)
-    return {"partition": computed, "source": "recompute"}
+    return {"partition": computed, "source": "recompute", "bad_partition": False}
 
 
 def page_archive_keys(page_key: str) -> list[str]:

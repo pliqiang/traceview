@@ -92,6 +92,38 @@ function isDynamicClass(token: string): boolean {
 const OUR_MARK_PATTERN = /data-tv[rl]?-|\.tvr-/;
 
 /**
+ * **运行时/工具注入标记** —— 一律不当锚点。
+ *
+ * ★ 为什么不并进 `OUR_MARK_PATTERN`：两者来源不同，混在一起会让"我们自己
+ *   注入的"与"回放工具注入的"变成同一件事，而它们将来要分别演进
+ *   （我们的前缀会改，工具的名字由工具决定）。
+ *
+ * - `data-tv*` / `.tvr-`：**我们**（描框、预览）注入的。人看着预览觉得
+ *   "这个选择器好使"，但归档里根本没有这些属性 → 拿出去必失效。
+ * - `__playwright_*` / `__puppeteer_*` / `__selenium_*`：**回放/录制工具**
+ *   在运行时注入的。它们出现在 DOM 里说明录制工具当时接管了页面，
+ *   同样不属于页面本身，同样拿出去（别的浏览器/别的工具）必然失效。
+ *
+ * ★ 实测的坑：真实归档里出现过 `[__playwright_checked_]` 候选，该属性在
+ *   归档 HTML 上求值 hits=0（它只在 Playwright 接管时才存在）。
+ *   一个"唯一命中"却在实际页面上求不到的选择器，比没有候选更糟：
+ *   它会被当成可用答案交出去。
+ *
+ * ★ 用 `(?:^|[\[\.\s#:])` 把匹配限定在"标记的开头"，避免把
+ *   `x__playwright_foo` 这种正常名字误杀。
+ *
+ * ★ **必须与 `traceview/view/candidates.py` 的 `RUNTIME_MARK_PATTERN` 逐字一致**：
+ *   前端上报的候选与后端复算的候选会并排展示，两侧判据不同就会出现
+ *   "同一元素上报里有、复算里没有"，而那种分歧无法自查。
+ */
+const RUNTIME_MARK_PATTERN = /(?:^|[\[\.\s#:])(?:__playwright_|__puppeteer_|__selenium_)/i;
+
+/** 归一的"不当锚点"判据：命中任一即丢弃该候选（与后端 `_has_disallowed_mark` 同义）。 */
+function hasDisallowedMark(selector: string): boolean {
+  return OUR_MARK_PATTERN.test(selector) || RUNTIME_MARK_PATTERN.test(selector);
+}
+
+/**
  * 一条定位候选 + 它的置信度。
  *
  * ★ 为什么要多候选而不是只给一条：
@@ -265,8 +297,9 @@ export function locatorCandidates(el: Element): LocatorCandidate[] {
   const out: LocatorCandidate[] = [];
   for (const sel of raw) {
     if (!sel || seen.has(sel)) continue;
-    // ★ 自己注入的标记不当资产：它在预览里"唯一命中"，拿出去一个都用不了
-    if (OUR_MARK_PATTERN.test(sel)) continue;
+    // ★ 不该当锚点的标记（我们自己注入的 + 回放工具注入的）一律丢弃：
+    //   它们在预览里"唯一命中"，拿出去一个都用不了
+    if (hasDisallowedMark(sel)) continue;
     seen.add(sel);
     let ok = false;
     try {
@@ -299,8 +332,10 @@ export function locatorFor(el: Element): string {
     selectors: ["id", "attribute", "class", "tag", "nthoftype", "nthchild"],
     blacklist: [
       // 黑名单作用于整条候选选择器（库的语义），所以按类名模式给
-      // ★ 我们自己注入的属性/类（data-tv-loc 等）不属于页面，必须排除
+      // ★ 不该当锚点的标记（我们注入的 data-tv-loc 等 + 回放工具注入的
+      //   __playwright_* 等）都不属于页面，必须排除
       OUR_MARK_PATTERN,
+      RUNTIME_MARK_PATTERN,
       ...DYNAMIC_CLASS_PATTERNS,
       ...Array.from(STATE_CLASS_WORDS).map((w) => new RegExp(`\\.${w}(?![\\w-])`, "i")),
     ],
@@ -324,8 +359,9 @@ export function locatorFor(el: Element): string {
 export function safeLocator(el: Element): string {
   try {
     const sel = locatorFor(el);
-    // ★ 命中我们自己注入的标记（`data-tv-loc` 等）等于给出一个只在预览里成立的定位
-    if (sel && !sel.includes(":scope") && !OUR_MARK_PATTERN.test(sel)) return sel;
+    // ★ 命中"不该当锚点"的标记（我们注入的 / 工具注入的）等于给出一个
+    //   只在预览或特定工具下成立的定位
+    if (sel && !sel.includes(":scope") && !hasDisallowedMark(sel)) return sel;
   } catch {
     /* 落到下面 */
   }

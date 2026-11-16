@@ -44,6 +44,7 @@ from pathlib import Path
 from traceview.api import (
     serializers,
     services,
+    services_candidates_store,
     services_html,
     services_locators,
     services_pages,
@@ -582,6 +583,20 @@ def delete_archive(archive_key: str) -> None:
     services_regions.prune_archive(archive_key)
     for page_key in _pages_touching(archive_key):
         services_locators.drop_archive_geometry(page_key, archive_key)
+
+    # ★ 级联：候选也随快照消失。与几何同理，但这里更隐蔽 ——
+    #   ``get_locator_candidates`` 按 ``page_key + archive_key`` 读分区，
+    #   而它**不检查归档是否还存在**（读候选不该反查 manifest，那会让一次
+    #   读盘变成一次扫目录）。所以残留分区会让工具对一份**已经不存在的归档**
+    #   返回 200 + 一批候选，而 ``source=cached`` 表示"这是当时算好的"——
+    #   调用方无法分辨"归档还在"与"归档没了但候选还在"，那是幽灵数据。
+    #
+    # ★ 必须遍历 ``_pages_touching`` 逐个 page 清：归档目录删了之后
+    #   ``archive_page_key`` 就算不出 page_key 了（manifest 在里面），
+    #   所以**先算好 page 列表再删目录**是做不到的 —— 这个函数被调用时
+    #   目录已经删了（见上面 ``rmtree``）。因此这里用一次全页扫描兜住：
+    #   候选文件很小（每页一个 JSON），扫描代价远低于留下幽灵数据。
+    services_candidates_store.drop_archive_everywhere(archive_key)
 
     # 注：这里原本还有一步 ``_expire_proposals_for_archive(archive_key)`` ——
     # 把引用该归档的待审批提案标成 ``expired``。随 ``services_proposals``

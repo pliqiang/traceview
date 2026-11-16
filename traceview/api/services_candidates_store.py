@@ -297,15 +297,36 @@ def clean_partition(
 # ---------------------------------------------------------------------------
 
 
-def write_partition(page_key: str, archive_key: str, part: dict) -> dict:
-    """写入/覆盖**一个归档分区**，其他分区原样保留。返回完整文档。
+def write_partition(
+    page_key: str, archive_key: str, part: dict, *, merge: bool = False
+) -> dict:
+    """写入一个归档分区，其他分区原样保留。返回完整文档。
 
     持 :func:`page_lock` 包住"读整份 → 改一个键 → 整份覆盖"，所以两个线程写
-    不同归档（或同一归档）都不会丢更新：后者是**覆盖**（last-write-wins 在分区
-    粒度上），前者两条都在。
+    不同归档（或同一归档）都不会丢更新：前者两条都在，后者按 ``merge`` 决定。
 
-    ★ 是覆盖而不是按 selector 合并：一次上报代表"这一刻前端看到的候选"。
-      合并会让上一次的条目永久残留（前端把某个元素删了，候选还在）。
+    ``merge`` 的两种语义，**必须由调用方明确选择**（不给默认值会让"该合并的
+    被覆盖"这种事再发生一次）：
+
+    - ``merge=True``（**前端上报** ``source=collect``）：按 ``selector`` 键**并入**。
+      已有的键被替换、新的键被追加。这是 :func:`_merge_by_selector` 的语义。
+    - ``merge=False``（**服务端复算** ``source=recompute``）：整分区**替换**。
+      复算一次就覆盖这一屏的全部元素，残留旧条目才是错的。
+
+    ★ 为什么上报必须合并（实测的真实缺陷）
+    =====================================
+    前端 ``Pages.tsx`` 每次保存**只上报当前这 1 个元素**（"一条一条保存"是
+    刻意的交互，见那里的注释）。而这里原来是整分区覆盖，于是：
+
+        上报 #element-one → 分区 ['#element-one']
+        上报 #element-two → 分区 ['#element-two']      ← 前一条没了
+
+    采 10 条存 10 次，只有最后 1 条有候选。"前端上报是主来源"这条决策在真实
+    使用下只剩 1/N，而**看不出任何异常**（工具照常 200、数量也"非零"）。
+
+    ★ 为什么复算不能也合并：复算的产出代表"这一屏现在的全部元素"。若合并，
+      一条已经被删掉/改名、不再出现在视图里的旧条目会永久残留 —— 而那正是
+      ``test_compute_skips_saved_locator_missing_from_view`` 想避免的形状。
     """
     if not isinstance(archive_key, str) or not archive_key:
         raise _bad("archive_key 必须是非空字符串")
@@ -313,8 +334,36 @@ def write_partition(page_key: str, archive_key: str, part: dict) -> dict:
         raise _bad("分区必须是对象")
     with page_lock(page_key):
         data = read_candidates(page_key)
-        data["by_archive"][archive_key] = part
+        if merge:
+            existing = normalize_partition(data["by_archive"].get(archive_key)) or {}
+            data["by_archive"][archive_key] = _merge_by_selector(existing, part)
+        else:
+            data["by_archive"][archive_key] = part
         return _write(page_key, data)
+
+
+def _merge_by_selector(existing: dict, incoming: dict) -> dict:
+    """按 ``selector`` 键合并两个分区：**新键追加、同键替换**。
+
+    ★ 这是 ``dict.update`` 的语义，不是"列表 append"：
+      - **新键** → 加进结果（前端接连上报不同元素）；
+      - **同键** → **替换**（同一元素被重新采集/重报，候选变了就该换掉）。
+
+      若把同键也做成追加，同一个元素每保存一次就多一份候选，文件会无限长大，
+      而 ``by_selector`` 的"一个键一个元素"这个不变量当场破掉。
+
+    ★ ``generated_at`` 取**新的**（这次上报的时刻）；``source`` 也取新的，
+      但只在 incoming 明确给了非空值时才覆盖 —— 否则一次 collect 上报会把
+      分区来源从 ``recompute`` 抹成空串，而 ``source`` 是调用方判断"这批候选
+      哪来的"的唯一依据。
+    """
+    merged = dict(existing.get("by_selector") or {})
+    merged.update(incoming.get("by_selector") or {})
+    return {
+        "generated_at": incoming.get("generated_at") or existing.get("generated_at") or "",
+        "source": incoming.get("source") or existing.get("source") or "",
+        "by_selector": merged,
+    }
 
 
 def read_partition(page_key: str, archive_key: str) -> dict | None:
@@ -323,9 +372,116 @@ def read_partition(page_key: str, archive_key: str) -> dict | None:
     ★ ``None`` 与"分区存在但 by_selector 为空"是两件事：前者要触发复算，
       后者是"算了，但这个归档里一个元素都没求到" —— 混成一个会让
       "元素全都不在这一屏"表现为"每次读都重新复算一遍"。
+
+    ★ 返回值已经过 :func:`normalize_partition`，所以调用方可以**直接**
+      ``.get("by_selector", {}).get(sel)`` 而不必逐层判类型 ——
+      读侧的类型守卫只写一次（见该函数的说明）。
     """
     part = read_candidates(page_key)["by_archive"].get(archive_key)
-    return part if isinstance(part, dict) else None
+    return normalize_partition(part)
+
+
+#: ``by_selector`` 允许的条数上限（超过就截断）。
+#:
+#: ★ 与 ``MAX_ELEMENTS_PER_PUT`` 不同：那是"写入时的硬闸"，这里是"读到一个
+#:   被外部改大的文件时的止损"。截断而不是 500，因为候选是增值信息 ——
+#:   前 4096 条对调用方已经够用，而整份拒掉会让一次坏写把工具永久打死。
+MAX_SELECTORS_READ = 4096
+
+
+def normalize_partition(part: Any) -> dict | None:
+    """把一个**可能被改坏**的分区规范化成可安全读取的形状。
+
+    ``None`` = 这个分区根本不可用（不是 dict）；否则保证：
+
+    - 返回值是 ``dict``，且 ``by_selector`` 一定是 ``dict[str, dict]``；
+    - 每个元素值是 ``dict``，``candidates`` 一定是 ``list[dict]``；
+    - ``tag`` / ``text`` 一定是 ``str``（缺失即空串）。
+
+    ★ 为什么需要这个函数（实测的 3 种 500）
+    ========================================
+    ``candidates.json`` 是**外部可写**的非正式层（前端上报、人手工改、旧版本
+    写的）。此前读侧只校验到"分区是 dict"这一层，于是下面三种坏结构一路走到
+    ``routes_mcp`` 才炸成 500：
+
+    ============================  =====================================
+    坏结构                        炸点
+    ============================  =====================================
+    ``by_selector`` 是字符串        ``'str' object has no attribute 'get'``
+    ``by_selector`` 是数组          同上
+    ``candidates`` 是字典           ``KeyError: 0``（当 list 用）
+    ============================  =====================================
+
+    而 MCP 工具**没有"500"这个语义**：调用方是 AI，它拿到 500 只会重试或者
+    换工具，永远不知道"这份数据坏了"。所以坏结构必须**降级成 200 + why**。
+
+    ★ 为什么在这里收敛、不在 ``routes_mcp`` 打补丁：读这份数据的还有
+      ``GET /api/pages/{pk}/candidates``、``services_candidates.compute_partition``
+      的合并路径、以及未来的消费方。在每个调用点各写一遍 ``isinstance`` 必然
+      漏一个，而漏掉的那个就是下一个 500。类型守卫**只有一处**才守得住。
+
+    ★ 为什么"丢弃坏元素"而不是整份拒：与写入侧的 ``clean_candidates`` 同一口径
+      —— 局部坏不该让整批不可用。一个元素写坏了，另外 300 个还是好的。
+    """
+    if not isinstance(part, dict):
+        return None
+    by_selector = part.get("by_selector")
+    if not isinstance(by_selector, dict):
+        # ★ 坏的不是"某一条"，而是索引本身：一个元素的候选都取不出来。
+        #   如实返回空索引（而不是抛），让上层说"这个分区没有可用候选"。
+        by_selector = {}
+
+    cleaned: dict[str, dict] = {}
+    for index, (selector, entry) in enumerate(by_selector.items()):
+        if index >= MAX_SELECTORS_READ:
+            break
+        if not isinstance(selector, str) or not selector:
+            continue
+        if not isinstance(entry, dict):
+            # 元素值是字符串/数组等：无法从中取候选，丢掉这一条
+            continue
+        candidates = entry.get("candidates")
+        if not isinstance(candidates, list):
+            # ★ ``candidates`` 是字典时，``candidates[0]`` / ``_best_candidate``
+            #   会抛 KeyError —— 这里直接当"没有候选"处理，但**保留这个元素**
+            #   （它的 tag/text 仍是有用的路标）。
+            candidates = []
+        rows = [item for item in candidates if isinstance(item, dict)]
+        # 每条候选至少要有 locator 与 confidence，否则 MCP 响应里会出现
+        # 只有一半字段的行（调用方按 locator 取用会拿到 None）
+        rows = [
+            item
+            for item in rows
+            if isinstance(item.get("locator"), str)
+            and item.get("locator")
+            and isinstance(item.get("confidence"), int)
+            and not isinstance(item.get("confidence"), bool)
+        ]
+        cleaned[selector] = {
+            "tag": entry.get("tag") if isinstance(entry.get("tag"), str) else "",
+            "text": entry.get("text") if isinstance(entry.get("text"), str) else "",
+            "candidates": rows,
+        }
+
+    return {
+        "generated_at": part.get("generated_at")
+        if isinstance(part.get("generated_at"), str)
+        else "",
+        "source": part.get("source") if isinstance(part.get("source"), str) else "",
+        "by_selector": cleaned,
+    }
+
+
+def partition_is_usable(part: Any) -> bool:
+    """分区是否**结构可用**（用于读侧区分"坏了"与"空的"）。
+
+    ★ 与 :func:`normalize_partition` 的分工：那个负责"能读就尽量读出来"，
+      这个负责"告诉调用方它原本是不是坏的"。两者都要，因为 MCP 需要
+      ``why=bad_partition`` 这种可执行的提示，而不只是空列表。
+    """
+    if not isinstance(part, dict):
+        return False
+    return isinstance(part.get("by_selector"), dict)
 
 
 def merged_partition(page_key: str, archive_key: str) -> dict | None:
@@ -345,6 +501,9 @@ def drop_archive(page_key: str, archive_key: str) -> bool:
     ★ 与 ``ai_suggestions.drop_item`` 同一个理由：归档被删时它的候选必须一起
       消失，否则 ``GET`` 会对一个不存在的归档返回一批候选，而那看起来像
       "这个归档的数据还在"。
+
+    ★ 一般不用直接调它，用 :func:`drop_archive_everywhere`：删归档时 page_key
+      常常已经算不出来了（manifest 在归档目录里，目录已删）。
     """
     with page_lock(page_key):
         data = read_candidates(page_key)
@@ -355,6 +514,56 @@ def drop_archive(page_key: str, archive_key: str) -> bool:
         data["by_archive"].pop(archive_key, None)
         _write(page_key, data)
         return True
+
+
+def drop_archive_everywhere(archive_key: str) -> list[str]:
+    """扫全部页面，删掉该归档的候选分区。返回真的删到东西的 page_key 列表。
+
+    ★ 为什么需要"扫全部页面"而不是先算出 page_key 再删：``services_materialize
+      .delete_archive`` 是**先** ``rmtree`` 归档目录、**后**做级联清理的，
+      而 ``archive_page_key(manifest)`` 要读 manifest —— 那时它已经没了。
+      所以级联清理这一步拿不到 page_key，只能反查。
+
+    ★ **按 ``candidates.json`` 文件名递归找**，而不是遍历 ``pages_root()`` 的
+      一级子目录当 page_key。虽然 ``page_key`` 现在是单段哈希
+      （``p4757cf4395d5965``，``page_dir`` = ``pages_root() / page_key``），
+      两者**恰好**一致 —— 但那是 ``layout.page_key_for`` 的实现细节，
+      不是 ``drop_archive_everywhere`` 该依赖的事实。一旦 page_key 的形态变了
+      （带上主机名分段、或加一层分桶），遍历一级目录会**静默地一条都删不到**
+      而函数"正常返回 ``[]``"（没有异常、没有日志），那正是幽灵数据的成因。
+
+    ★ 为什么是"扫文件 + 读内容里的 page_key"而不是"从目录名还原 page_key"：
+      ``page_key → 目录`` 的映射由 ``layout.page_candidates`` 唯一决定。反过来从
+      目录推 page_key 等于把那个映射**再实现一遍**，两处一旦不一致就会删错或
+      删不掉。用文件内容里的 ``page_key`` 字段（写的时候一定写进去）更可靠，
+      再用 ``layout.page_candidates(page_key) == path`` 反查一次位置是否吻合。
+    """
+    root = layout.pages_root()
+    if not root.is_dir():
+        return []
+    dropped: list[str] = []
+    for path in root.rglob(layout.PAGE_CANDIDATES_NAME):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            # 坏文件无法判断它属于哪一页：跳过（不猜，也不因为一个坏文件
+            # 让整次级联中断 —— 删归档是用户已经确认过的操作）
+            continue
+        if not isinstance(data, dict):
+            continue
+        page_key = data.get("page_key")
+        if not isinstance(page_key, str) or not page_key:
+            # 写的时候一定带 page_key；没有说明这份文件不是本模块写的
+            continue
+        if layout.page_candidates(page_key) != path:
+            # 内容里的 page_key 与它所在的位置不一致（文件被移动/复制过）。
+            # ★ 以**位置**为准去删是不安全的（可能删到别页）；以**内容**为准
+            #   才与 read_candidates 的行为一致（它是按内容里的骨架读的）。
+            #   这里两者不一致就跳过，宁可漏删也不删错。
+            continue
+        if drop_archive(page_key, archive_key):
+            dropped.append(page_key)
+    return dropped
 
 
 def archive_index(page_key: str) -> list[dict]:
@@ -387,13 +596,17 @@ __all__ = [
     "CANDIDATE_FIELDS",
     "MAX_CANDIDATES_PER_ELEMENT",
     "MAX_ELEMENTS_PER_PUT",
+    "MAX_SELECTORS_READ",
     "SOURCES",
     "archive_index",
     "clean_candidates",
     "clean_partition",
     "drop_archive",
+    "drop_archive_everywhere",
     "empty_candidates",
     "merged_partition",
+    "normalize_partition",
+    "partition_is_usable",
     "read_candidates",
     "read_partition",
     "write_partition",

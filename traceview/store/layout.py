@@ -184,6 +184,16 @@ def page_suggestions(page_key: str) -> Path:
     return page_dir(page_key) / "ai_suggestions.json"
 
 
+#: 候选文件的**文件名**（唯一事实源）。
+#:
+#: ★ 为什么要单独暴露这个名字：删归档时要"扫全部页面找候选文件"，而
+#:   ``page_key`` 是 ``host/path_pattern`` 形态（**含** ``/``），
+#:   ``pages/console.example.com/_v_list__id/candidates.json`` 是两层目录 ——
+#:   按目录层级去猜 page_key 会得到主机名，然后一条都删不掉而函数"正常返回"。
+#:   所以那条路径按**文件名**递归找；把字面量写两次就会有一处忘改。
+PAGE_CANDIDATES_NAME = "candidates.json"
+
+
 def page_candidates(page_key: str) -> Path:
     """定位候选的**非正式层**（``locator-candidates/1``）。
 
@@ -212,7 +222,7 @@ def page_candidates(page_key: str) -> Path:
       与"属于哪一块"无关；而且生成时手上就有元素，按块细分只会引入一个
       聚合问题（同一元素在两个块里被各算一次）。分区粒度到归档为止。
     """
-    return page_dir(page_key) / "candidates.json"
+    return page_dir(page_key) / PAGE_CANDIDATES_NAME
 
 
 def archive_resources_dir(archive_key: str) -> Path:

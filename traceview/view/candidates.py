@@ -77,6 +77,43 @@ from traceview.view import confidence, dom_match
 #:   一个恒亮的绿勾比没有勾更糟。
 OUR_MARK_PATTERN = re.compile(r"data-tv[rl]?-|\.tvr-")
 
+#: **运行时/工具注入标记** —— 一律不当锚点。
+#:
+#: ★ 为什么不并进 :data:`OUR_MARK_PATTERN`：两者来源不同，混在一起会让"我们
+#:   自己注入的"与"回放工具注入的"变成同一件事，而它们将来要分别演进
+#:   （我们的前缀会改，工具的名字由工具决定）。
+#:
+#: - ``data-tv*`` / ``.tvr-``：**我们**（traceview 描框、预览）注入的。
+#:   人看着预览觉得"这个选择器好使"，但归档里根本没有这些属性 → 拿出去必失效。
+#: - ``__playwright_*`` / ``__puppeteer_*`` / ``__selenium_*``：**回放/录制工具**
+#:   在运行时注入的。它们出现在归档 HTML 里说明渲染时带进来了，
+#:   同样不属于页面本身，同样拿出去（在别的浏览器/别的工具下）必然失效。
+#:
+#: ★ 实测的坑：真实归档 ``798520b78c89ebca`` 的候选里出现
+#:   ``[__playwright_checked_]`` —— 该属性在归档上求值 **hits=0**（它只在
+#:   Playwright 接管时才存在）。一个"唯一命中"却在实际页面上求不到的选择器，
+#:   比没有候选更糟：它会被当成可用答案交出去。
+#:
+#: ★ 匹配的是**属性名或类名前缀**，用 ``(?:^|[\[\.\s])`` 限定在"标记的开头"，
+#:   避免把 ``x__playwright_foo`` 这种正常名字误杀。
+RUNTIME_MARK_PATTERN = re.compile(
+    r"(?:^|[\[\.\s#:])(?:__playwright_|__puppeteer_|__selenium_)", re.IGNORECASE
+)
+
+#: 归一的"不当锚点"判据：命中任一即丢弃该候选。
+#:
+#: ★ 只留这一个入口，让"哪些标记不能用"**只有一处**判据。两处各写一遍
+#:   必然漏一个，而漏掉的那个会以"候选看起来能用"的形式交出去。
+_DISALLOWED_MARK_PATTERNS: tuple[re.Pattern[str], ...] = (
+    OUR_MARK_PATTERN,
+    RUNTIME_MARK_PATTERN,
+)
+
+
+def _has_disallowed_mark(selector: str) -> bool:
+    """这个 selector 是否依赖"不该当锚点"的标记（我们的 / 工具注入的）。"""
+    return any(pattern.search(selector) for pattern in _DISALLOWED_MARK_PATTERNS)
+
 #: 状态词 / 动态类名黑名单 —— 逐条照抄 ``locator.ts`` 的
 #: ``DYNAMIC_CLASS_PATTERNS``（:41）与 ``STATE_CLASS_WORDS``（:50）。
 #:
@@ -823,14 +860,17 @@ def _matches_selector_blacklist(fragment: str) -> bool:
     前端                              这里
     ===============================  ===========================================
     ``OUR_MARK_PATTERN``             :data:`OUR_MARK_PATTERN`
+    ``RUNTIME_MARK_PATTERN``         :data:`RUNTIME_MARK_PATTERN`
     ``...DYNAMIC_CLASS_PATTERNS``    同上（含 ``\\d{4,}`` 与 8 位 hex）
     每个状态词的 ``/\\.word(?![-\\w])/i``  :func:`_matches_state_word`
     ===============================  ===========================================
 
     ★ 黑名单匹配的是**单个片段**（``.active`` / ``[data-v-abc]``），不是整条
       候选 —— 库的 ``filterSelectors`` 就是在"某一种 type 的片段列表"上过滤。
+    ★ 两条标记规则（我们的 / 工具注入的）都走 :func:`_has_disallowed_mark`，
+      不在各处各写一遍 ``.search()``。
     """
-    if OUR_MARK_PATTERN.search(fragment):
+    if _has_disallowed_mark(fragment):
         return True
     if any(pattern.search(fragment) for pattern in _DYNAMIC_CLASS_PATTERNS):
         return True
@@ -1067,8 +1107,9 @@ def candidates_of(
     for selector in raw:
         if not selector or selector in seen:
             continue
-        # ★ 自己注入的标记不当资产：它在预览里"唯一命中"，拿出去一个都用不了
-        if OUR_MARK_PATTERN.search(selector):
+        # ★ 不该当锚点的标记（我们自己注入的 + 回放工具注入的）一律丢弃：
+        #   它们在预览里"唯一命中"，拿出去一个都用不了
+        if _has_disallowed_mark(selector):
             continue
         seen.add(selector)
         if not _test_selector(doc, selector, [target], None):
@@ -1100,6 +1141,7 @@ def text_of(node: dom_match.DomNode, limit: int = 60) -> str:
 
 __all__ = [
     "OUR_MARK_PATTERN",
+    "RUNTIME_MARK_PATTERN",
     "Document",
     "candidates_of",
     "evaluate_on",

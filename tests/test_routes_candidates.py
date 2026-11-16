@@ -194,16 +194,53 @@ def test_post_rejects_unsafe_archive_key(client, page):
     assert response.status_code == 404
 
 
-def test_post_overwrites_same_archive(client, page):
-    """同一归档重报 → 覆盖（不是累加）。"""
-    client.post(f"/api/pages/{PAGE_KEY}/candidates", json=_body())
+def test_post_merges_by_selector_within_same_archive(client, page):
+    """同一归档重报 → **按 selector 合并**：新键追加、同键替换。
+
+    ★ 契约在 R2 之后变了（原来整分区覆盖），但这条测试**原来想守的东西没变**：
+      "同一归档反复上报不该无限累加"。判据从"整个分区只剩这一条"变成
+      "同一个 selector 只有一条、不同 selector 各占一条"。
+
+    ★ 为什么必须改成合并：前端 ``Pages.tsx`` 每次保存**只上报当前 1 个元素**。
+      整分区覆盖会让"采 10 条存 10 次 → 只剩最后 1 条有候选"，而工具照常
+      200、数量也"非零"，看不出任何异常。真实缺陷就是这么发生的。
+    """
+    first = _body()
+    first["elements"][0]["selector"] = "#uniq"
+    first["elements"][0]["candidates"][0]["locator"] = "#uniq"
+    client.post(f"/api/pages/{PAGE_KEY}/candidates", json=first)
+
+    # 上报另一个元素 → 两条都在（这是 R2 的修复点）
     second = _body()
     second["elements"][0]["selector"] = "#other"
     second["elements"][0]["candidates"][0]["locator"] = "#other"
     response = client.post(f"/api/pages/{PAGE_KEY}/candidates", json=second)
     assert response.status_code == 200
     data = json.loads(layout.page_candidates(PAGE_KEY).read_text(encoding="utf-8"))
-    assert list(data["by_archive"][ARCHIVE_A]["by_selector"]) == ["#other"]
+    assert list(data["by_archive"][ARCHIVE_A]["by_selector"]) == ["#uniq", "#other"]
+
+    # 重报**同一个** selector → 替换，不是变成两条
+    third = _body()
+    third["elements"][0]["selector"] = "#uniq"
+    third["elements"][0]["candidates"][0]["locator"] = "#uniq-v2"
+    client.post(f"/api/pages/{PAGE_KEY}/candidates", json=third)
+    data = json.loads(layout.page_candidates(PAGE_KEY).read_text(encoding="utf-8"))
+    by_selector = data["by_archive"][ARCHIVE_A]["by_selector"]
+    assert list(by_selector) == ["#uniq", "#other"], "同键不能被追加成两条"
+    assert by_selector["#uniq"]["candidates"][0]["locator"] == "#uniq-v2"
+
+
+def test_post_different_archive_keeps_both_partitions(client, page):
+    """不同归档各占一个分区（合并只发生在**同一分区内**）。"""
+    client.post(f"/api/pages/{PAGE_KEY}/candidates", json=_body())
+    other = _body(archive_key=ARCHIVE_B)
+    other["elements"][0]["selector"] = "#in-b"
+    client.post(f"/api/pages/{PAGE_KEY}/candidates", json=other)
+
+    data = json.loads(layout.page_candidates(PAGE_KEY).read_text(encoding="utf-8"))
+    assert set(data["by_archive"]) == {ARCHIVE_A, ARCHIVE_B}
+    assert list(data["by_archive"][ARCHIVE_A]["by_selector"]) == ["#uniq"]
+    assert list(data["by_archive"][ARCHIVE_B]["by_selector"]) == ["#in-b"]
 
 
 # ---------------------------------------------------------------------------
