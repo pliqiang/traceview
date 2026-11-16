@@ -120,6 +120,19 @@ CREATE TABLE IF NOT EXISTS mcp_tool_tiers (
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- 工具档位**追加式迁移**的水位（哪些迁移条目已经 apply 过）。
+--
+-- 为什么需要单独一张表：`seed_defaults` 只在**表为空**时整批写入，所以
+-- 后来新增的工具在**已存在的库**上永远写不进去 —— 表现为"工具静默不可用"。
+-- 而"缺就补"又违反既有设计（会把运维故意删掉的归属写回去）。
+-- 解法是把「补」变成**显式、有水位、只发生一次**的迁移：只有写死在
+-- `mcp_registry.TOOL_TIER_MIGRATIONS` 里的工具会被补，且每个 epoch 只 apply
+-- 一次。运维删掉一个**旧**工具不会被复活，因为它的归属不在任何迁移条目里。
+CREATE TABLE IF NOT EXISTS mcp_tool_tier_migrations (
+    epoch      INTEGER PRIMARY KEY,
+    applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 -- 默认身份的 token。**明文存**，因为它的用途就是"显示给人复制"。
 -- 唯一的长期凭据只有这一个，且绑定回环；OAuth 发出去的 access/refresh
 -- 一律只存 sha256（见 oauth_tokens），不给"导出全部 token"留后门。
@@ -278,13 +291,21 @@ def close(conn: sqlite3.Connection | None = None) -> None:
 
 
 def init_schema(conn: sqlite3.Connection | None = None) -> None:
-    """建表 + 首次初始化各注册表的默认值。
+    """建表 + 首次初始化各注册表的默认值 + 补齐新增工具的档位。
 
     ``seed_defaults`` 是**惰性 import**：两个 registry 反过来都要用本模块的
     连接，顶层互相 import 会成环。延迟到调用时再取，代价是一次 dict 查找。
 
     ★ 两个 seed 都是"只在表空时写"：重复调用 ``init_schema``（启动、
       测试、端点自保）不会覆盖运维已经改过的配置。
+
+    ★ 但"只在表空时写"有个盲点：**已存在的库上新增工具永远写不进去**，
+      表现为工具静默不可用（``tiers.matrix()`` 里 ``available_in`` 两档全
+      ``False``）。所以这里**还要**调 :func:`mcp_registry.apply_tool_tier_migrations`
+      —— 它只补 ``TOOL_TIER_MIGRATIONS`` 里写死的新工具、每个 epoch 只 apply
+      一次、已存在的行绝不覆盖（所以不会复活运维删掉的旧工具，也不会把
+      "提到 full"改回 read）。顺序必须在 ``seed_defaults`` **之后**：
+      新库由 seed 一次种好，本函数随后发现行都在，一条不写。
     """
     c = connect(conn)
     c.executescript(SCHEMA)
@@ -292,6 +313,8 @@ def init_schema(conn: sqlite3.Connection | None = None) -> None:
     from traceview.store import ai_registry, mcp_registry
 
     mcp_registry.seed_defaults(c)
+    # ★ 必须排在 seed_defaults 之后（见 docstring 最后一句）
+    mcp_registry.apply_tool_tier_migrations(c)
     ai_registry.seed_defaults(c)
 
 

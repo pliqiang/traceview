@@ -79,6 +79,39 @@ SEED_TOOL_TIERS: dict[str, str] = {
 #: 而"方便"的实际含义就是"能直接调通任意工具"。需要收窄就改一行 SQL。
 SEED_DEFAULT_TIER = "full"
 
+#: **追加式**工具档位迁移：``epoch`` → 那一次新增的 ``{工具名: 最低档}``。
+#:
+#: 为什么需要它（这是一条踩过的坑，不是洁癖）
+# ==========================================
+#: :func:`seed_defaults` 只在**表为空**时整批写入。所以在一个**已存在**的库上
+#: 新增工具，那个工具**永远不会**被写进 ``mcp_tool_tiers`` ——
+#: 表现为"工具静默不可用"：``tiers.matrix()`` 里 ``tier_id=None``、
+#: ``available_in`` 两档全 ``False``、``tools/list`` 看不到它。
+#: 实测 ``get_locator_candidates`` 就是这样：``SEED_TOOL_TIERS`` 里有、``_SPECS``
+#: 里有、键集合断言也绿，而真实库 12 行里没有它，``/mcp`` 上完全不可用。
+#:
+#: 为什么不直接把 ``seed_defaults`` 改成"缺就补"（那样更省事）
+# ==========================================================
+#: 那种改法会把运维**故意删掉**的归属重新写回去 —— 模块头第 7–9 行就是为
+#: 拒绝这件事写的："那是一种静默改变……宁可让新工具停在未分配 → 不可用 +
+#: 界面标红，让它被看见"。
+#:
+#: 所以缺一行有两种含义，必须分开：**新工具**（该补）与**被删掉的旧工具**
+#: （绝不能复活）。唯一可靠的区分方式是"这个工具什么时候引入的"，也就是
+#: 本表 —— 只有写在这里的工具会被补，且每个 ``epoch`` 只 apply 一次
+#: （水位在 ``mcp_tool_tier_migrations``）。运维删掉 ``get_screenshot`` 不会
+#: 被复活，因为它不在任何 epoch 里。
+#:
+#: 加新工具的规矩：**同时**更新 ``SEED_TOOL_TIERS``（新库直接种好）**和**
+#: 本表新增一个 epoch（老库补齐）。少了后者，老库上那个工具永远不可用，
+#: 而 ``tests/test_mcp_registry.py::test_migration_covers_every_seed_tool``
+#: 会当场变红。
+TOOL_TIER_MIGRATIONS: dict[int, dict[str, str]] = {
+    # 2026-11：`get_locator_candidates`（定位候选）随本功能新增。
+    # 它是只读工具（只花 token），与 list_pages / get_page 同级 → read。
+    1: {"get_locator_candidates": "read"},
+}
+
 
 # ---------------------------------------------------------------------------
 # 初始化
@@ -111,6 +144,62 @@ def seed_defaults(conn: sqlite3.Connection | None = None) -> bool:
                 (tool_name, tier_id),
             )
     return True
+
+
+def apply_tool_tier_migrations(conn: sqlite3.Connection | None = None) -> list[str]:
+    """把 :data:`TOOL_TIER_MIGRATIONS` 里**未 apply 过**的 epoch 补进库。
+
+    返回这次真的写进去的工具名（已排序），便于调用方/测试断言"补了什么"。
+
+    语义（三条都必须成立，否则就是"静默改变配置"）：
+
+    1. **只补写死在迁移表里的工具** —— 运维删掉的旧工具不在任何 epoch 里，
+       所以**不会**被复活。这正是本机制与"缺就补"的区别；
+    2. **每个 epoch 只 apply 一次**（水位记在 ``mcp_tool_tier_migrations``）。
+       重启、每个请求都调一次 ``init_schema`` 都不会重复写；
+    3. **已存在的行绝不覆盖** —— 运维可能把 ``get_locator_candidates`` 从
+       ``read`` 提到 ``full``。迁移只在工具行**不存在**时插入。
+
+    ★ 幂等性是硬要求：``db.init_schema`` 会在启动、每次列表端点自保、每个
+      测试夹具里被调用。一次"重复写"就会把运维的调整改回默认值，
+      而且**没有任何痕迹**（``updated_at`` 会变，但谁也不会去看）。
+
+    ★ 与 :func:`seed_defaults` 的关系是**互补**而不是替代：新库走
+      ``seed_defaults`` 一次种好（``SEED_TOOL_TIERS`` 是全量），老库走本函数
+      补差额。两个都调是安全的（新库里本函数发现行都在，一条不写）。
+
+    ★ **不在这里建表**。``mcp_tool_tiers`` / 水位表都由 ``db.SCHEMA`` 建
+      （``init_schema`` 的 ``executescript``）。本函数若自己补一份 DDL，就会
+      让"库没初始化过"这件事被静默糊过去 —— 那时缺的不止这两张表，
+      真正的错误应该暴露在 ``init_schema`` 那一层。老库升级走的是
+      ``init_schema``（``CREATE TABLE IF NOT EXISTS`` 会把水位表补出来），
+      所以调用方**总是**先有 schema；本函数只需要处理"表在、行缺"。
+    """
+    c = connect(conn)
+    applied = {
+        int(row[0])
+        for row in c.execute("SELECT epoch FROM mcp_tool_tier_migrations").fetchall()
+    }
+    written: list[str] = []
+    with c:
+        for epoch in sorted(TOOL_TIER_MIGRATIONS):
+            if epoch in applied:
+                continue
+            for tool_name, tier_id in TOOL_TIER_MIGRATIONS[epoch].items():
+                cursor = c.execute(
+                    # ★ ON CONFLICT DO NOTHING：工具行已存在时**不覆盖**运维的档位。
+                    #   用 REPLACE/UPDATE 会把"提到 full"改回 read —— 那正是
+                    #   模块头拒绝的那种静默改变。
+                    "INSERT INTO mcp_tool_tiers (tool_name, tier_id) VALUES (?,?)"
+                    " ON CONFLICT(tool_name) DO NOTHING",
+                    (tool_name, tier_id),
+                )
+                if cursor.rowcount:
+                    written.append(tool_name)
+            c.execute(
+                "INSERT INTO mcp_tool_tier_migrations (epoch) VALUES (?)", (epoch,)
+            )
+    return sorted(written)
 
 
 # ---------------------------------------------------------------------------
@@ -320,6 +409,8 @@ __all__ = [
     "SEED_TIERS",
     "SEED_TOOL_TIERS",
     "SEED_DEFAULT_TIER",
+    "TOOL_TIER_MIGRATIONS",
+    "apply_tool_tier_migrations",
     "seed_defaults",
     "ordered_tiers",
     "enabled_tiers",
