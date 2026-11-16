@@ -268,6 +268,14 @@ def _children(node: dom_match.DomNode) -> list[dom_match.DomNode]:
 _STEP_SPLIT = re.compile(f"(?:[{confidence.JS_WS}]*>[{confidence.JS_WS}]*)|[{confidence.JS_WS}]+")
 _NTH_OF_TYPE = re.compile(r":nth-of-type\((\d+)\)")
 _NTH_CHILD = re.compile(r":nth-child\((\d+)\)")
+
+#: Playwright 的 ``>> nth=N`` 后缀（0-based）。
+#:
+#: ★ 冻结视图里一半的 ``sel`` 是这种形态（实测 193 个元素里 124 个，
+#:   ``services/serializers`` 给重名选择器补的消歧后缀）。不认它，复算就只能在
+#:   69/193 个元素上出结果 —— 剩下 124 个会静默地"没有候选"。
+#: ★ 0-based 与 Playwright 一致，不是 CSS 的 1-based。
+_NTH_SUFFIX = re.compile(r"^nth=(\d+)$", re.I)
 _ATTR_SEL = re.compile(r"^\[([^=\]]+)(?:=('[^']*'|\"[^\"]*\"))?\]$")
 _IDENT_CHAR = re.compile(r"[A-Za-z0-9_\u00a0-\uffff-]")
 
@@ -413,15 +421,70 @@ def _parse_step(text: str) -> _Step | None:
     return out
 
 
-def _step_matches(node: dom_match.DomNode, step: _Step) -> bool:
-    """这个节点是否匹配该 compound selector。"""
+class Document:
+    """一份节点表 + 它的**求值缓存**，一次复算内共享。
+
+    为什么需要它（实测数据）
+    ========================
+
+    复算一页 193 个元素时，``candidates_of`` 会调用求值器 23871 次；
+    如果每次都从 2513 个节点全表扫，``_step_matches`` 会跑 **5700 万次**、
+    单页耗时 **32 秒** —— 而这是 ``GET /candidates`` 与 MCP 工具的同步路径，
+    不可接受。
+
+    三处缓存都**不改变结果**，只去掉重复劳动：
+
+    - ``tag_index``：第一步按 tag 取桶，而不是遍历全表；
+    - ``class_cache``：同一节点的 class 列表只切一次（实测 ``_class_list``
+      被调用 1226 万次，而节点只有 2513 个）；
+    - ``memo``：**同一条选择器在同一份文档上只求一次**。生成器会反复验证
+      相同的候选（``_test_selector`` 既是"作用域内"也是"文档内"的判据），
+      而求值本身是纯函数。
+
+    ★ 为什么缓存挂在"一份文档"而不是模块级全局：模块级缓存会跨请求持有
+      2500+ 节点（``services_fingerprint.TreeCache`` 模块头踩过同样的坑），
+      既吃内存又容易拿到过期树。这个对象由调用方按次创建、用完即弃。
+    """
+
+    __slots__ = ("class_cache", "memo", "nodes", "tag_index")
+
+    def __init__(self, nodes: list[dom_match.DomNode]) -> None:
+        self.nodes = nodes
+        self.class_cache: dict[int, frozenset[str]] = {}
+        self.tag_index: dict[str, list[dom_match.DomNode]] = {}
+        for node in nodes:
+            self.tag_index.setdefault(node.tag, []).append(node)
+        self.memo: dict[str, list[dom_match.DomNode] | None] = {}
+
+    def classes_of(self, node: dom_match.DomNode) -> frozenset[str]:
+        """该节点的 class token 集合（按 ``node.i`` 缓存）。"""
+        key = node.i
+        cached = self.class_cache.get(key)
+        if cached is None:
+            cached = frozenset(_class_list(node))
+            self.class_cache[key] = cached
+        return cached
+
+    def candidates_by_tag(self, tag: str) -> list[dom_match.DomNode]:
+        """该 tag 的全部节点（文档序）；``""``/``*`` → 全部节点。"""
+        if not tag or tag == "*":
+            return self.nodes
+        return self.tag_index.get(tag, [])
+
+
+def _step_matches(node: dom_match.DomNode, step: _Step, doc: Document | None = None) -> bool:
+    """这个节点是否匹配该 compound selector。
+
+    ``doc`` 给了就用它的 class 缓存（复算时的热路径）；不给就现算
+    （单次调用的小场景，不值得为它建一个 Document）。
+    """
     if step.tag and step.tag != "*" and node.tag != step.tag:
         return False
     attrs = node.attrs or {}
     if step.id and str(attrs.get("id") or "") != step.id:
         return False
     if step.classes:
-        have = set(_class_list(node))
+        have = doc.classes_of(node) if doc is not None else frozenset(_class_list(node))
         if not all(item in have for item in step.classes):
             return False
     for name, value in step.attrs:
@@ -453,11 +516,58 @@ def _descendants(node: dom_match.DomNode):
         stack.extend(reversed(item.children))
 
 
-def _evaluate(nodes: list[dom_match.DomNode], selector: str) -> list[dom_match.DomNode] | None:
-    """在整份文档上求值，返回命中（文档序）。``None`` = 这个写法求不了。"""
+def _evaluate(
+    nodes: list[dom_match.DomNode],
+    selector: str,
+    doc: Document | None = None,
+) -> list[dom_match.DomNode] | None:
+    """在整份文档上求值，返回命中（文档序）。``None`` = 这个写法求不了。
+
+    ``doc`` 给了就复用它（含求值记忆化与 tag/class 缓存，见 :class:`Document`）；
+    不给就现建一个 —— 单次调用时这也只是 O(n) 建索引，没有额外语义。
+
+    ★ 支持 Playwright 的 ``>> nth=N`` 后缀（冻结视图的 ``sel`` 一半是这种形态，
+      实测 193 个元素里 124 个）。**不支持**其余 ``>>`` 段（``enter-frame`` /
+      ``internal:*``）：那些跨帧或走 Playwright 文本引擎，我们没有对应求值器，
+      如实返回 ``None``（= 求不了），而不是拿前缀去误命中。
+    """
     if not nodes or not selector.strip():
         return None
+    if doc is None:
+        doc = Document(nodes)
+    # ★ 记忆化：同一份文档上同一条选择器只真算一次。
+    #   ``_test_selector`` 会拿同一条候选验两次（"作用域内唯一" + "文档内唯一"），
+    #   而相邻元素的候选大量重叠 —— 实测 23871 次调用里重复占绝大多数。
+    #   求值是纯函数（不改节点、不依赖调用顺序），所以记忆化不改变结果。
+    if selector in doc.memo:
+        return doc.memo[selector]
+    result = _evaluate_uncached(doc, selector)
+    doc.memo[selector] = result
+    return result
+
+
+def _evaluate_uncached(
+    doc: Document, selector: str
+) -> list[dom_match.DomNode] | None:
+    """``_evaluate`` 的真算部分（记忆化只包在外面一层）。"""
     text = selector.strip()
+    # ---- Playwright ``>>`` 链：只消费末尾 ``nth=N`` ------------------------
+    nth_index: int | None = None
+    if ">>" in text:
+        chain = [piece.strip() for piece in text.split(">>") if piece.strip()]
+        if not chain:
+            return None
+        suffix = _NTH_SUFFIX.match(chain[-1])
+        if suffix:
+            nth_index = int(suffix.group(1))
+            chain = chain[:-1]
+        if len(chain) != 1:
+            # ``enter-frame`` / ``internal:text=`` 等：我们求不了，如实报
+            return None
+        text = chain[0]
+        if not text:
+            return None
+
     # ``_STEP_SPLIT`` 会把组合符当分隔符吃掉，所以按它的匹配位置**自己切**，
     # 并从每段分隔符的内容判断是 ``>`` 还是后代（空格）。
     steps: list[tuple[str, _Step]] = []
@@ -486,19 +596,27 @@ def _evaluate(nodes: list[dom_match.DomNode], selector: str) -> list[dom_match.D
     if not steps or steps[0][0]:
         return None
 
-    current = [node for node in nodes if _step_matches(node, steps[0][1])]
+    current = [node for node in doc.candidates_by_tag(steps[0][1].tag) if _step_matches(node, steps[0][1], doc)]
     for combinator, step in steps[1:]:
         collected: list[dom_match.DomNode] = []
         if combinator == ">":
             for parent in current:
                 collected.extend(
-                    child for child in parent.children if _step_matches(child, step)
+                    child for child in parent.children if _step_matches(child, step, doc)
                 )
         else:
-            for parent in current:
-                collected.extend(
-                    item for item in _descendants(parent) if _step_matches(item, step)
-                )
+            # ★ 按**后代总集**求值一次再筛，而不是对每个起点各走一遍子树：
+            #   起点多、子树重叠时（``#only`` 已在第一步筛过，通常 1–3 个起点）
+            #   逐个走子树会重复访问同一批节点；而"候选桶筛一遍 + 判祖先"
+            #   对 2500 节点的页面是 O(n) × O(1)（``ancestor_ids`` 是集合）。
+            #   等价性：CSS 后代选择器的结果集 = {匹配 step 的节点} ∩ {任一
+            #   起点的后代} —— 与"每个起点各取后代再并"完全相同。
+            roots = current
+            for item in doc.candidates_by_tag(step.tag):
+                if not _step_matches(item, step, doc):
+                    continue
+                if any(root.i in item.ancestor_ids for root in roots):
+                    collected.append(item)
         if not collected:
             return []
         # 子树可能重叠（多个起点），按文档序去重
@@ -509,7 +627,25 @@ def _evaluate(nodes: list[dom_match.DomNode], selector: str) -> list[dom_match.D
                 seen.add(item.i)
                 unique.append(item)
         current = unique
+    if nth_index is not None:
+        # Playwright 的 ``nth=`` 是 0-based 第几个；越界 = 没命中
+        return [current[nth_index]] if 0 <= nth_index < len(current) else []
     return current
+
+
+def evaluate_on(nodes: list[dom_match.DomNode], selector: str) -> list[dom_match.DomNode] | None:
+    """在**已建好的节点表**上求值一个 selector（本模块的公开求值入口）。
+
+    ``None`` = 这个写法求不了；``[]`` = 没命中。两者必须分开（同
+    ``dom_match.match_dom_css_all`` 的四态口径）。
+
+    ★ 存在的理由：调用方（``api/services_candidates``）要拿视图的 ``sel`` 找元素，
+      而**必须**在跟 ``candidates_of`` 同一棵树上找 —— 唯一性验证按 ``id(node)``
+      比对，换成另一棵树建的节点就永远比不中（实测后果是"每个元素零候选"，
+      且不报错）。导出这一个函数比导出整个求值器干净，也比让调用方去
+      ``dom_match`` 里挑一个"看起来差不多"的更安全。
+    """
+    return _evaluate(nodes, selector)
 
 
 def _is_descendant_of(node: dom_match.DomNode, root: dom_match.DomNode) -> bool:
@@ -521,7 +657,7 @@ def _is_descendant_of(node: dom_match.DomNode, root: dom_match.DomNode) -> bool:
 
 
 def _test_selector(
-    nodes: list[dom_match.DomNode],
+    doc: Document,
     selector: str,
     elements: list[dom_match.DomNode],
     root: dom_match.DomNode | None,
@@ -535,7 +671,7 @@ def _test_selector(
       显式排除），所以这个等价成立。
     ★ 求不了（``None``）按"不唯一"处理，与库的 ``try/catch`` 后返回 false 同向。
     """
-    hits = _evaluate(nodes, selector)
+    hits = _evaluate(doc.nodes, selector, doc)
     if hits is None:
         return False
     if root is not None:
@@ -571,7 +707,7 @@ def _is_valid_attribute(name: str, value: str, tag: str) -> bool:
 
 
 def _element_selectors_by_type(
-    node: dom_match.DomNode, selector_type: str, nodes: list[dom_match.DomNode]
+    node: dom_match.DomNode, selector_type: str, doc: Document
 ) -> list[str]:
     """库的 ``ELEMENT_SELECTOR_TYPE_GETTERS[type]`` —— 单元素的候选片段（保序）。"""
     tag = node.tag
@@ -589,7 +725,7 @@ def _element_selectors_by_type(
         if not value or re.search(f"[{confidence.JS_WS}]", value):
             return []
         selector = f"#{_css_escape(value)}"
-        return [selector] if _test_selector(nodes, selector, [node], None) else []
+        return [selector] if _test_selector(doc, selector, [node], None) else []
 
     if selector_type == "class":
         return [f".{_css_escape(token)}" for token in _class_list(node)]
@@ -689,14 +825,14 @@ def _matches_selector_blacklist(fragment: str) -> bool:
 
 
 def _selector_data(
-    node: dom_match.DomNode, nodes: list[dom_match.DomNode]
+    node: dom_match.DomNode, doc: Document
 ) -> dict[str, list[list[str]]]:
     """库的 ``getSelectorsList``：每种 type → 去黑名单后的**幂集**。"""
     return {
         selector_type: _power_set(
             [
                 item
-                for item in _element_selectors_by_type(node, selector_type, nodes)
+                for item in _element_selectors_by_type(node, selector_type, doc)
                 if not _matches_selector_blacklist(item)
             ],
             _MAX_COMBINATIONS,
@@ -717,13 +853,13 @@ def _construct_selector(parts: dict[str, str]) -> str:
     return "".join(parts.get(item, "") for item in pattern)
 
 
-def _all_selectors(node: dom_match.DomNode, nodes: list[dom_match.DomNode]):
+def _all_selectors(node: dom_match.DomNode, doc: Document):
     """库的 ``allSelectorsGenerator``（单元素）：按组合顺序产出选择器。
 
     ★ 组合按**子集大小递增**枚举：第一组是 ``["id"]``，于是第一条拼出来的候选
       是纯 ``#id``。换成"按 selectors 顺序逐条试"会得到完全不同的候选列表。
     """
-    data = _selector_data(node, nodes)
+    data = _selector_data(node, doc)
     seen: set[str] = set()
     for combination in _power_set(list(_SELECTOR_TYPES), _MAX_CANDIDATES):
         keys = [key for key in combination if data.get(key)]
@@ -755,7 +891,7 @@ def _candidate_selectors(selector: str, root_selector: str) -> list[str]:
 
 def _selectors_within_root(
     elements: list[dom_match.DomNode],
-    nodes: list[dom_match.DomNode],
+    doc: Document,
     root: dom_match.DomNode | None,
     root_selector: str,
 ):
@@ -765,9 +901,9 @@ def _selectors_within_root(
         # 永远是单元素。这里如实不产出，不做半套支持。
         return
     element = elements[0]
-    for selector in _all_selectors(element, nodes):
+    for selector in _all_selectors(element, doc):
         for candidate in _candidate_selectors(selector, root_selector):
-            if _test_selector(nodes, candidate, elements, root):
+            if _test_selector(doc, candidate, elements, root):
                 yield candidate
 
 
@@ -789,7 +925,7 @@ def _parents_within(
 
 def _closest_identifiable_parents(
     elements: list[dom_match.DomNode],
-    nodes: list[dom_match.DomNode],
+    doc: Document,
     root: dom_match.DomNode | None,
     root_selector: str,
 ):
@@ -803,11 +939,11 @@ def _closest_identifiable_parents(
     )
     groups += [[parent] for parent in _parents_within(elements[0], root)]
     for group in groups:
-        for selector in _selectors_within_root(group, nodes, root, root_selector):
+        for selector in _selectors_within_root(group, doc, root, root_selector):
             yield group, selector
 
 
-def locator_for(nodes: list[dom_match.DomNode], target: dom_match.DomNode) -> str:
+def locator_for(nodes: list[dom_match.DomNode], target: dom_match.DomNode, doc: Document | None = None) -> str:
     """``locatorFor(el)`` 的服务端复刻：**一条**唯一命中的标准 CSS。
 
     失败返回空串（前端那边是抛异常，由 ``locatorCandidates`` 的 ``try/catch``
@@ -827,16 +963,17 @@ def locator_for(nodes: list[dom_match.DomNode], target: dom_match.DomNode) -> st
     """
     if not nodes:
         return ""
+    doc = doc or Document(nodes)
     root: dom_match.DomNode | None = None  # None = 整份文档
     root_selector = ""
     while True:
         found_any = False
         advanced = False
         for _group, selector in _closest_identifiable_parents(
-            [target], nodes, root, root_selector
+            [target], doc, root, root_selector
         ):
             found_any = True
-            if _test_selector(nodes, selector, [target], None):
+            if _test_selector(doc, selector, [target], None):
                 return selector
             # 第一条"作用域内唯一、文档内不唯一"的选择器 → 拿它当新前缀，
             # 并把作用域收进它选中的那个元素，下一轮继续往外找
@@ -853,7 +990,11 @@ def locator_for(nodes: list[dom_match.DomNode], target: dom_match.DomNode) -> st
 # ---------------------------------------------------------------------------
 
 
-def candidates_of(nodes: list[dom_match.DomNode], target: dom_match.DomNode) -> list[dict]:
+def candidates_of(
+    nodes: list[dom_match.DomNode],
+    target: dom_match.DomNode,
+    doc: Document | None = None,
+) -> list[dict]:
     """一个元素的多条定位候选，按置信度降序 —— ``locatorCandidates()`` 的复刻。
 
     返回 ``[{"locator", "confidence", "basis", "why"}]``，字段名与前端
@@ -868,10 +1009,11 @@ def candidates_of(nodes: list[dom_match.DomNode], target: dom_match.DomNode) -> 
     3. **算不出来就返回空列表**，绝不造一条假候选 —— 假的会换来一个恒亮的绿勾
        （``docs/dom-regions.md`` §6.4.2）。
     """
+    doc = doc or Document(nodes)
     raw: list[str] = []
 
     # 1) 主定位：库给的（内部按 id → attribute → class → tag → 位置 挑）
-    main = locator_for(nodes, target)
+    main = locator_for(nodes, target, doc)
     # 前端：``if (main && !main.includes(":scope")) raw.push(main)``
     if main and ":scope" not in main:
         raw.append(main)
@@ -916,7 +1058,7 @@ def candidates_of(nodes: list[dom_match.DomNode], target: dom_match.DomNode) -> 
         if OUR_MARK_PATTERN.search(selector):
             continue
         seen.add(selector)
-        if not _test_selector(nodes, selector, [target], None):
+        if not _test_selector(doc, selector, [target], None):
             continue
         score, basis, why = confidence.confidence_of(selector)
         out.append(
@@ -945,7 +1087,9 @@ def text_of(node: dom_match.DomNode, limit: int = 60) -> str:
 
 __all__ = [
     "OUR_MARK_PATTERN",
+    "Document",
     "candidates_of",
+    "evaluate_on",
     "locator_for",
     "text_of",
 ]

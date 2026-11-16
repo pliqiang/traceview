@@ -55,11 +55,54 @@ def _data_root(tmp_path, monkeypatch):
 #   "复算真的读到了页面结构"这条断言永远验不到（它会静默返回空候选）。
 
 
+def _projection(html: list) -> list[dict]:
+    """把 node-array 投成**视图形状**的 ``elements[]``（带 ``sel``）。
+
+    ★ 为什么要投一次而不是直接读 node-array：复算的**输入范围**就是冻结视图的
+      ``elements[]``（见 ``compute_partition`` docstring），而不只是节点表。
+      夹具必须同时提供两者，否则"复算遍历视图"这件事验不到 —— 只给节点表时
+      任何实现都能"跑通"，而那正是缺口的形状。
+
+    ``sel`` 用与真实归档同一套写法：多数给 ``#id`` / ``tag.class``，
+    重名的补 ``>> nth=N``（实测真实视图 193 个元素里 124 个是这种形态）。
+    """
+    out: list[dict] = []
+    seen: dict[str, int] = {}
+
+    def walk(node: object, depth: int) -> dict | None:
+        if not isinstance(node, list) or not node or not isinstance(node[0], str):
+            return None
+        tag = str(node[0]).lower()
+        attrs = node[1] if len(node) > 1 and isinstance(node[1], dict) else {}
+        base = f"#{attrs['id']}" if attrs.get("id") else tag
+        if attrs.get("class"):
+            first = str(attrs["class"]).split()[0]
+            base = f"{base}.{first}" if not attrs.get("id") else base
+        count = seen.get(base, 0)
+        seen[base] = count + 1
+        sel = base if count == 0 else f"{base} >> nth={count}"
+        children = [
+            child
+            for child in (walk(item, depth + 1) for item in node[2:])
+            if child is not None
+        ]
+        entry: dict = {"tag": tag, "depth": depth, "sel": sel}
+        if children:
+            entry["children"] = children
+        return entry
+
+    root = walk(html, 0)
+    if root is not None:
+        out.append(root)
+    return out
+
+
 def _write_archive(archive_key: str, html: list, *, created: str = "2026-01-01T00:00:00Z") -> None:
     """写一份**可被复算路径读取**的最小归档。
 
     node-array 形状 ``[tag, attrs, ...children]``，与 ``load_snapshot['html']`` 相同。
-    这里直接用 view.json.gz 承载它 —— 复算路径读的就是它（见下面 ``_stub``）。
+    除了 ``node_array``，还写 ``elements``（视图投影）—— 复算的**范围**由它决定
+    （见 :func:`_projection` 的说明）。
     """
     layout.archive_dir(archive_key).mkdir(parents=True, exist_ok=True)
     layout.archive_manifest(archive_key).write_text(
@@ -86,7 +129,7 @@ def _write_archive(archive_key: str, html: list, *, created: str = "2026-01-01T0
                 {
                     "viewport": {"w": 1000, "h": 800},
                     "total_elements": 4,
-                    "elements": [],
+                    "elements": _projection(html),
                     # ★ 复算实际读的是这个键（见下面的 _stub 说明）
                     "node_array": html,
                 },
@@ -179,37 +222,93 @@ def _save_locator(page_key: str, selector: str, region_id: str = "r1") -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_compute_uses_frozen_view_and_produces_frontend_identical_candidates(stub_tree):
-    """复算在节点表上算出候选，且与前端生成器同源。"""
+def test_compute_covers_view_elements_not_only_saved_locators(stub_tree):
+    """★ 复算覆盖的是**冻结视图里的页面元素**，不是 ``locators.json`` 里的标注。
+
+    这条断言是本模块最要紧的判断（见 ``compute_partition`` docstring）：
+
+    - 用户问的是「**页面元素**有没有候选」，而 ``get_page`` 的 ``elements[]``
+      才是调用方会拿来问的东西；
+    - 实测 6 个真实页面的 ``locators.json`` 全是 0 条（数据重建后人工标注丢了），
+      按"只算已保存定位"复算，``by_selector`` **必然恒为空** —— 功能在任何真实
+      数据上都是死的；
+    - 概念上也不该绑：候选是"这个元素有哪几种独立写法"，与"人有没有把它存成
+      定位"无关。人正是**看着候选**才决定要不要保存。
+
+    ★ 所以这个夹具**故意不写任何 locators.json 条目**，仍然要有候选。
+    """
+    services_pages.ensure_meta(PAGE_KEY, HOST, PATTERN)
+    _write_archive(ARCHIVE_A, SIMPLE_HTML)
+
+    part = services_candidates.compute_partition(PAGE_KEY, ARCHIVE_A)
+    assert part["source"] == "recompute"
+    assert part["by_selector"], "视图里有元素就必须有候选（不能依赖 locators.json）"
+    # 键是视图的 sel（与 get_page 的 elements[].sel 是同一个字符串），
+    # 不是 stableSelector() 的产物 —— 两条键并存是刻意的（见 compute_partition）。
+    keys = list(part["by_selector"])
+    assert any(key.startswith("#panel") or "panel" in key for key in keys), keys
+    entry = part["by_selector"][keys[0]]
+    assert entry["tag"]
+    assert all(0 <= item["confidence"] <= 100 for item in entry["candidates"])
+    assert all(item["basis"] for item in entry["candidates"])
+
+
+def test_compute_includes_elements_without_saved_locator(stub_tree):
+    """同一个归档：写过 locators 的元素与没写过的元素**都能**拿到候选。
+
+    ★ 这条防的是"又变成只遍历 locators.json"这种回退。
+    """
     services_pages.ensure_meta(PAGE_KEY, HOST, PATTERN)
     _write_archive(ARCHIVE_A, SIMPLE_HTML)
     _save_locator(PAGE_KEY, "#panel > a")
 
     part = services_candidates.compute_partition(PAGE_KEY, ARCHIVE_A)
-    assert part["source"] == "recompute"
-    assert "#panel > a" in part["by_selector"]
-    entry = part["by_selector"]["#panel > a"]
-    assert entry["tag"] == "a"
-    # 候选里必须有一条真正能选中它（这条页面里 a.link 的唯一写法）
-    locators = [item["locator"] for item in entry["candidates"]]
-    assert any("a" in item for item in locators), locators
-    # ★ 打分来自 confidence（与前端同一套规则），不是这里另算的
-    assert all(0 <= item["confidence"] <= 100 for item in entry["candidates"])
-    assert all(item["basis"] for item in entry["candidates"])
+    keys = set(part["by_selector"])
+    # 视图里 a 与 span 两个元素都该出现（与 locators.json 无关）
+    assert len(keys) >= 2, keys
+    tags = {entry["tag"] for entry in part["by_selector"].values()}
+    assert {"a", "span"} <= tags, tags
 
 
-def test_compute_skips_elements_not_in_this_snapshot(stub_tree):
-    """★ **元素求不到 → 该 selector 不出现，绝不造候选。**
+def test_compute_skips_view_elements_that_cannot_be_resolved(stub_tree):
+    """★ **视图里有、但求不到节点的元素 → 不出现，绝不造候选。**
 
     这是 ``docs/dom-regions.md`` §6.4.2 的唯一硬规则：造一条假候选会换来一个
     恒亮的绿勾，比"没有候选"糟得多。
+
+    构造：视图里放一个 ``sel`` 指向页面里不存在的元素。复算必须**跳过它**，
+    而其余元素照常出结果 —— 一个坏键不能让整份分区变空。
+    """
+    services_pages.ensure_meta(PAGE_KEY, HOST, PATTERN)
+    _write_archive(ARCHIVE_A, SIMPLE_HTML)
+    # 往视图里塞一个求不到的 sel（模拟"别的快照的元素"）
+    path = layout.archive_view_json(ARCHIVE_A)
+    payload = json.loads(gzip.decompress(path.read_bytes()))
+    payload["elements"].append({"tag": "a", "depth": 2, "sel": "#not-in-this-page"})
+    with gzip.open(path, "wt", encoding="utf-8") as fh:
+        fh.write(json.dumps(payload, ensure_ascii=False))
+    # 同时让 stub 仍能建树
+    payload["node_array"] = SIMPLE_HTML
+    with gzip.open(path, "wt", encoding="utf-8") as fh:
+        fh.write(json.dumps(payload, ensure_ascii=False))
+
+    part = services_candidates.compute_partition(PAGE_KEY, ARCHIVE_A)
+    assert "#not-in-this-page" not in part["by_selector"], "求不到的键不能出现"
+    assert part["by_selector"], "其余元素照常出结果"
+
+
+def test_compute_skips_saved_locator_missing_from_view(stub_tree):
+    """``locators.json`` 里有、但视图里没有的元素**不影响**复算。
+
+    ★ 复算范围是视图，不是 locators —— 反过来也一样：locators 里有一条
+      求不到的元素，不该让整份分区为空。
     """
     services_pages.ensure_meta(PAGE_KEY, HOST, PATTERN)
     _write_archive(ARCHIVE_A, SIMPLE_HTML)
     _save_locator(PAGE_KEY, "#not-in-this-page")
 
     part = services_candidates.compute_partition(PAGE_KEY, ARCHIVE_A)
-    assert part["by_selector"] == {}, "求不到的元素不能出现在结果里"
+    assert part["by_selector"], "locators 里一条坏键不能拖垮整份复算"
 
 
 def test_compute_returns_empty_when_archive_has_no_view(stub_tree):
@@ -298,10 +397,28 @@ def test_ensure_caches_empty_result_too(stub_tree):
 
     ★ 空分区与"没有分区"在读侧是两个分支（前者停止复算、后者触发复算），
       所以"算过且为空"必须真的落一个空分区，而不是不写。
+
+    ★ 这里用**空视图**构造空结果（视图里一个元素都没有）：这正是"归档坏了/空的"
+      那种形态，而它必须被缓存下来，否则每次 GET 都要重建一次树。
     """
     services_pages.ensure_meta(PAGE_KEY, HOST, PATTERN)
-    _write_archive(ARCHIVE_A, SIMPLE_HTML)
-    # 没有任何标注 → 复算结果必为空
+    layout.archive_dir(ARCHIVE_A).mkdir(parents=True, exist_ok=True)
+    layout.archive_manifest(ARCHIVE_A).write_text(
+        json.dumps(
+            {
+                "archive_key": ARCHIVE_A,
+                "label": ARCHIVE_A,
+                "host": HOST,
+                "path_pattern": PATTERN,
+                "created_at": "2026-01-01T00:00:00Z",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    with gzip.open(layout.archive_view_json(ARCHIVE_A), "wt", encoding="utf-8") as fh:
+        fh.write(json.dumps({"viewport": {"w": 1000, "h": 800}, "elements": []}))
+
     first = services_candidates.ensure_candidates(PAGE_KEY, ARCHIVE_A)
     assert first["source"] == "recompute"
     assert first["partition"]["by_selector"] == {}
