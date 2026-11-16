@@ -719,6 +719,60 @@ export function Pages() {
   ]);
 
   /**
+   * 单条 AI 分析的上下文（v3 层级③）。
+   *
+   * ★ 与上面的整块「AI 生成」是**两条独立的路径**：
+   *   - 整块：一次分析这块的全部草稿，产出「每个元素一条」。
+   *   - 单条：只分析详情栏这一条，可反复点（`v3 §12.4`：
+   *     「单元素（层级③）可重复生成，追求更高稳定性」）。
+   *
+   * ★ 身份 selector 取 `staged.selector ?? locator.selector`：草稿和已保存行
+   *   用的是同一个值（`stableSelector()` 的结果），所以配得上、也不用分支。
+   *
+   * ★ 没有 `focused`（没选中块）时给 `null` —— 后端 `region_id` 必填，
+   *   而且证据组装要按块取几何。与其编一个空 region，不如让按钮不出现。
+   */
+  const aiAnalyzeDetail = useMemo(() => {
+    const identitySel = stagedItem?.selector ?? activeLocator?.selector ?? "";
+    if (!pageKey || !selectedKey || !focused || !identitySel) return null;
+    /*
+      ★ 候选只在**草稿**上有（`StagedLocator.locator_candidates`）。
+        已保存行的候选是现算的（`savedCandidates`），但那条路径已经给
+        `candidates` 传过一份了，这里不重复取 —— 单条分析的价值是"让 AI
+        重新走一遍"，不是"把前端候选再给一遍"。
+    */
+    const cands = (stagedItem?.locator_candidates ?? [])
+      .filter((c) => c.locator && c.basis !== "template")
+      .slice(0, 8)
+      .map((c) => ({ selector: c.locator, basis: c.basis, why: c.why ?? "" }));
+    return {
+      pageKey,
+      archiveKey: selectedKey,
+      regionId: focused.id,
+      identitySel,
+      tag: stagedItem?.tag ?? activeLocator?.tag ?? "",
+      text: stagedItem?.text ?? activeLocator?.text ?? "",
+      candidates: cands,
+      /**
+       * 分析完刷新候选：单条结果也落 `ai_suggestions.json`，
+       * 所以和整块生成走同一个失效入口。
+       */
+      onDone: () => {
+        void aiSuggestions.refetch();
+        void locatorsQuery.refetch();
+      },
+    };
+  }, [
+    pageKey,
+    selectedKey,
+    focused,
+    stagedItem,
+    activeLocator,
+    aiSuggestions,
+    locatorsQuery,
+  ]);
+
+  /**
    * 已保存行的候选：**按当前这份快照现算**，不落盘。
    *
    * ★ 为什么现算而不是存下来：`locators.json` 里只有身份 selector
@@ -2776,6 +2830,7 @@ export function Pages() {
                       onTemplateProbe={handleTemplateProbe}
                       onSuggestTemplate={handleSuggestTemplate}
                       aiCandidates={aiCandidatesForDetail}
+                      aiAnalyze={aiAnalyzeDetail}
                     />
                   </DockedPanel>
                 ) : !cmpKey && focused && showDetail ? (
@@ -2805,6 +2860,7 @@ export function Pages() {
                       onTemplateProbe={handleTemplateProbe}
                       onSuggestTemplate={handleSuggestTemplate}
                       aiCandidates={aiCandidatesForDetail}
+                      aiAnalyze={aiAnalyzeDetail}
                     />
                   </MovablePanel>
                 ) : null}

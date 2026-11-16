@@ -98,6 +98,13 @@ class SuggestRegionBody(BaseModel):
     no_image: bool = False
     model: str = Field(default="", max_length=128)
     elements: list[ElementIn] = Field(min_length=1, max_length=MAX_ELEMENTS)
+    #: 落盘分区子键。空 = 整块分析（层级①），`"one"` = 单元素分析（层级③）。
+    #:
+    #: ★ 单元素分析必须与整块**分开落盘**：分区键是 `archive_key:region_id`，
+    #:   而 `write_partition` 是整份覆盖 —— 同键时 1 条结果会盖掉整块的 N 条，
+    #:   且没有任何报错。加了子键后两者并存。
+    #: ★ 不拼进 `region_id`：那个值要拿去做 `read_region` 严格匹配，会 404。
+    store_suffix: str = Field(default="", max_length=8)
 
     @model_validator(mode="after")
     def _keys_unique(self) -> SuggestRegionBody:
@@ -216,15 +223,18 @@ def _ai_enabled_cached() -> tuple[bool, str]:
 
 @router.post("/suggest/region")
 def post_suggest_region(body: SuggestRegionBody):
-    """层级① 生成（T5-12）。"""
+    """层级① 生成（T5-12）；带 ``store_suffix`` 时是层级③ 单元素分析。"""
     _safe(body.page_key, "页面")
     _safe(body.archive_key, "归档")
     _safe(body.region_id, "块")
+    if body.store_suffix:
+        _safe(body.store_suffix, "落盘子键")
     payload = [el.model_dump() for el in body.elements]
     try:
         return suggest.suggest_region(
             body.page_key, body.archive_key, body.region_id, payload,
             model=body.model, no_image=body.no_image,
+            store_suffix=body.store_suffix,
         )
     except AIError as exc:
         return _error(exc)

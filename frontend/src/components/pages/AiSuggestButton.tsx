@@ -1,4 +1,4 @@
-import { useCallback, useMemo } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { Loader2, Sparkles } from "lucide-react";
 
 import { ApiError } from "@/lib/api/client";
@@ -11,6 +11,10 @@ import type {
 } from "@/lib/api/types";
 import type { StagedLocator } from "@/components/pages/LocatorListPanel";
 import { confidenceOf } from "@/lib/locator";
+import {
+  AiRequestInspector,
+  type AiRequestSnapshot,
+} from "@/components/pages/AiRequestInspector";
 
 /**
  * 「AI 生成」——让模型为这块里的每个草稿元素生成定位候选。
@@ -280,20 +284,44 @@ export function AiSuggestButton({
     [regionId],
   );
 
+  /**
+   * ★ 请求 / 响应快照：让人能看见「到底发生了什么」。
+   *
+   * 页面上只显示「26 个中 0 个生成候选」这种摘要，但人想知道**为什么** 0 个 ——
+   * 是模型没给、还是给了但校验不过、还是请求本身有问题。这些答案全在响应体的
+   * `trace` / `rejected` / `unverified_items` 里。
+   *
+   * `open` 的默认值：**失败时自动展开**（那次点击人一定想知道原因），
+   * 成功时只留一个「详情」入口（成功是高频路径，自动弹窗会打断流程）。
+   */
+  const [snapshot, setSnapshot] = useState<AiRequestSnapshot | null>(null);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+
   const run = () => {
     if (blocked || suggest.isPending) return;
-    suggest.mutate(
-      {
-        page_key: pageKey,
-        archive_key: archiveKey,
-        region_id: regionId,
-        elements: buildPayload(pending),
+    const body = {
+      page_key: pageKey,
+      archive_key: archiveKey,
+      region_id: regionId,
+      elements: buildPayload(pending),
+    };
+    setSnapshot({ at: new Date().toISOString(), request: body, response: null, error: null });
+    setInspectorOpen(false);
+    suggest.mutate(body, {
+      onSuccess: (r) => {
+        setSnapshot((s) => (s ? { ...s, response: r } : s));
+        // 失败态（stop_reason=error）自动展开；max_turns 有成果，不打扰
+        if (r.stop_reason === "error") setInspectorOpen(true);
+        onDone?.(r);
       },
-      {
-        onSuccess: (r) => onDone?.(r),
-        onError: () => onDone?.(null),
+      onError: (e) => {
+        setSnapshot((s) =>
+          s ? { ...s, error: e instanceof Error ? e.message : String(e) } : s,
+        );
+        setInspectorOpen(true);
+        onDone?.(null);
       },
-    );
+    });
   };
 
   const summary = suggest.data ? summarizeSuggestResponse(suggest.data) : null;
@@ -330,6 +358,23 @@ export function AiSuggestButton({
         )}
         {suggest.isPending ? "分析中…" : "AI 生成"}
       </button>
+
+      {/*
+        ★ 「详情」不是常驻按钮：只有**发过一次请求**之后才有内容可看。
+          放在生成按钮旁边，是因为人产生「为什么是这个结果」的疑问时，
+          视线就在这一个按钮上。
+      */}
+      {snapshot ? (
+        <button
+          type="button"
+          data-tv-ai-inspect="1"
+          onClick={() => setInspectorOpen(true)}
+          className="shrink-0 rounded border border-border px-1 text-2xs leading-none text-muted-foreground hover:bg-accent hover:text-foreground"
+          title="查看上一次 AI 请求与响应（含每轮 trace、失败原因）"
+        >
+          详情
+        </button>
+      ) : null}
 
       {/*
         ★ `@container` 没必要：这里只用一条 `truncate` + `title` 兜住长文本，
@@ -380,6 +425,16 @@ export function AiSuggestButton({
           {blocked.reason}
         </span>
       ) : null}
+
+      {/*
+        ★ 弹窗挂在最后：它是 fixed 定位，DOM 顺序不影响布局；
+          放在末尾让人读代码时先看到「按钮 + 摘要」，再看「诊断面板」。
+      */}
+      <AiRequestInspector
+        open={inspectorOpen}
+        snapshot={snapshot}
+        onClose={() => setInspectorOpen(false)}
+      />
     </div>
   );
 }

@@ -1248,6 +1248,15 @@ export interface AiSuggestRegionBody {
   region_id: string;
   no_image?: boolean;
   model?: string;
+  /**
+   * 落盘分区子键（可选）。
+   *
+   * ★ 单元素分析（v3 层级③）用 `"one"`，与整块分析分开落盘：
+   *   分区键是 `archive_key:region_id`，而 `write_partition` 是**整份覆盖** ——
+   *   同键时 1 条结果会盖掉整块的 N 条，且没有任何报错。
+   * ★ 不要把它拼进 `region_id`：那个值要拿去做 `read_region` 严格匹配，会 404。
+   */
+  store_suffix?: string;
   /** 1..300（`routes_ai.MAX_ELEMENTS`）。 */
   elements: AiElementIn[];
 }

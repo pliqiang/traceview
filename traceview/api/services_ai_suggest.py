@@ -629,6 +629,7 @@ def suggest_region(
     provider: ToolProvider | None = None,
     max_turns: int = MAX_TURNS,
     batch_size: int = BATCH_SIZE,
+    store_suffix: str = "",
 ) -> dict:
     """层级① 的完整流程（T5-9）。
 
@@ -646,6 +647,14 @@ def suggest_region(
       重复 key 会让 ``identity`` 字典后写覆盖先写（只剩 1 个条目），
       而 ``requested = len(elements)`` 仍算 2 —— 等式当场破，且**看不出**
       是"用户传重了"还是"后端丢了"。
+
+    ★ ``store_suffix``：**落盘分区**的子键，不影响 ``region_id`` 的语义。
+      层级③ 单元素分析（v3 §12.4）用它把自己的结果与整块分析分开：分区键是
+      ``f"{archive_key}:{region_id}"``，而 ``write_partition`` 是「整份覆盖」，
+      单条分析若与整块同键，会用 1 条结果盖掉整块的 N 条，且**没有任何报错**。
+      传 ``"one"`` → 分区键 ``f"{archive_key}:{region_id}@one"``。
+      ``region_id`` 本身仍原样用于 ``read_region`` 与证据组装 —— 这两件事
+      必须指向**真实的块**，不能加后缀（``read_region`` 是严格匹配）。
     """
     _require_unique_keys(elements)
     ref, manifest = evidence_mod.resolve_archive_context(page_key, archive_key)
@@ -695,7 +704,7 @@ def suggest_region(
         region_id=region_id, elements=elements, warnings=warnings, model=model,
     )
     _persist(response, page_key=page_key, archive_key=archive_key,
-             region_id=region_id, model=model)
+             region_id=region_id, model=model, store_suffix=store_suffix)
     return response
 
 
@@ -1085,11 +1094,17 @@ def _persist(
     archive_key: str,
     region_id: str,
     model: str,
+    store_suffix: str = "",
 ) -> None:
     """落盘该 region 的分区（T5-9 第 8 步 / 口径见模块头）。
 
     ★ 分区键用 ``f"{archive_key}:{region_id}"``：同一归档第二个 region 的写
       不能整份覆盖第一个（``write_partition`` 的"同归档二次覆盖"是既有行为）。
+
+    ★ ``store_suffix`` 追加在 region_id 之后（``r-left@one``）。层级③ 单元素
+      分析靠它避开整块的分区 —— 否则 1 条会盖掉 N 条（见 ``suggest_region``
+      的同名说明）。``response["region_id"]`` 仍写**原值**，前端看到的块 id
+      不变；只有存储键带后缀。
     """
     usage = response.get("usage") or {}
     part = {
@@ -1119,16 +1134,33 @@ def _persist(
         "missing": list(response.get("missing") or []),
         "warnings": list(response.get("warnings") or []),
     }
-    store.write_partition(page_key, partition_key(archive_key, region_id), part)
+    store.write_partition(
+        page_key,
+        partition_key(archive_key, region_id, suffix=store_suffix),
+        part,
+    )
+    # ★ 回填真实的存储键：`_assemble` 拿不到 `store_suffix`（它是持久化参数，
+    #   不参与组装），但响应里那个字段必须**指向真正写入的位置** ——
+    #   否则前端拿它去 `GET /api/ai/suggestions` 回查时会找不到自己刚写的分区。
+    response["partition_key"] = partition_key(
+        archive_key, region_id, suffix=store_suffix
+    )
 
 
-def partition_key(archive_key: str, region_id: str) -> str:
+def partition_key(archive_key: str, region_id: str, *, suffix: str = "") -> str:
     """分区键：``archive_key:region_id``（口径见模块头）。
 
     ★ 单独一个函数而不是各处 ``f"{a}:{b}"``：口径一旦变化（比如改成
       ``archive_key`` 纯键），改一处就够；也让测试能直接断言这个形状。
+
+    ★ ``suffix`` 只用于层级③ 单元素分析：分区键变成
+      ``archive_key:region_id@one``，与整块那份（``archive_key:region_id``）
+      并存而不互相覆盖。**默认空**，所以整块分析的键形状一个字都没变。
+      ⚠️ 别再往 ``region_id`` 里拼后缀 —— 那个值要拿去做 ``read_region``
+      严格匹配，加了后缀会 404。
     """
-    return f"{archive_key}{store.PARTITION_SEP}{region_id}"
+    base = f"{archive_key}{store.PARTITION_SEP}{region_id}"
+    return f"{base}@{suffix}" if suffix else base
 
 
 def _chunks(items: list[dict], size: int) -> Any:

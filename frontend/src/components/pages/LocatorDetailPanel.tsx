@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, Eye, EyeOff, Loader2, Pencil, Trash2, X } from "lucide-react";
 
 import type {
+  AiSuggestResponse,
   AiSuggestionItem,
   PageElement,
   RegionKind,
@@ -15,6 +16,7 @@ import type { ProbeResult } from "@/lib/preview/target-outline";
 import { GrowTextarea } from "@/components/ui/grow-textarea";
 import { PanelShell } from "@/components/ui/panel";
 import { REGION_COLOR, REGION_LABEL } from "@/lib/regions";
+import { AiAnalyzeOneButton } from "@/components/pages/AiAnalyzeOneButton";
 import { aiStatusBadge, mergeCandidates, type MergedCandidate } from "@/lib/ai-candidates";
 import {
   composeTemplate,
@@ -1185,6 +1187,7 @@ export function LocatorDetailPanel({
   onSuggestTemplate,
   onClose,
   aiCandidates,
+  aiAnalyze,
 }: {
   locator: PageElement | null;
   /**
@@ -1267,6 +1270,30 @@ export function LocatorDetailPanel({
    *   所以它们本来就能放在一起比 —— 见 `lib/ai-candidates.ts`。
    */
   aiCandidates?: AiSuggestionItem[] | null;
+  /**
+   * 单条 AI 分析的上下文（v3 层级③）。
+   *
+   * ★ 与 `AiSuggestButton`（层级① 整块）分工不同：
+   *   - 整块：一次分析这一块的全部草稿，产出「每个元素一条」。
+   *   - 单条：只分析**当前详情栏这一条**，可反复点（`v3 §12.4`：
+   *     「单元素（层级③）可重复生成，追求更高稳定性」）。
+   * ★ 可选：不给 = 不渲染「AI 识别」按钮，行为与引入之前逐字一致。
+   */
+  aiAnalyze?: {
+    pageKey: string;
+    archiveKey: string;
+    regionId: string;
+    /** 这条定位的身份 selector（草稿用 `staged.selector`，已保存用 `locator.selector`）。 */
+    identitySel: string;
+    tag?: string;
+    text?: string;
+    candidates?: Record<string, unknown>[];
+    /** 额外禁用（例如模板表达式还没成立）。 */
+    disabled?: boolean;
+    disabledReason?: string;
+    /** 分析结束（成功或失败）都调一次，让调用方刷新候选。 */
+    onDone?: (r: AiSuggestResponse | null) => void;
+  } | null;
 }) {
   const [name, setName] = useState("");
   const [desc, setDesc] = useState("");
@@ -1632,6 +1659,37 @@ export function LocatorDetailPanel({
               )}
               {saving ? "保存中…" : "保存"}
             </button>
+
+            {/*
+              ★ 单条 AI 分析（v3 层级③）：只分析**这一条**，可反复点。
+                放在保存按钮**右侧**：保存是这条定位的主动作（写出资产），
+                AI 识别是辅助动作（换个写法试试）。
+              ★ `aiAnalyze` 不给时这块整个消失，既有调用点行为逐字不变。
+            */}
+            {aiAnalyze ? (
+              <AiAnalyzeOneButton
+                pageKey={aiAnalyze.pageKey}
+                archiveKey={aiAnalyze.archiveKey}
+                regionId={aiAnalyze.regionId}
+                input={{
+                  identitySel: aiAnalyze.identitySel,
+                  tag: aiAnalyze.tag,
+                  text: aiAnalyze.text,
+                  candidates: aiAnalyze.candidates,
+                }}
+                disabled={aiAnalyze.disabled || tplInvalid || saving}
+                disabledReason={
+                  aiAnalyze.disabled
+                    ? aiAnalyze.disabledReason
+                    : tplInvalid
+                      ? "模板表达式还不成立，先按提示改好"
+                      : saving
+                        ? "正在保存，稍候"
+                        : undefined
+                }
+                onDone={aiAnalyze.onDone}
+              />
+            ) : null}
             <span className="flex-1" />
             <span className="text-2xs text-faint-foreground">
               {name.trim() ? "未保存" : "需要填名字"}
@@ -1863,6 +1921,31 @@ export function LocatorDetailPanel({
               )}
               {saving ? "保存中…" : "保存"}
             </button>
+            {/* 单条 AI 分析（v3 层级③）—— 已保存行的形态，与草稿行同一组件 */}
+            {aiAnalyze ? (
+              <AiAnalyzeOneButton
+                pageKey={aiAnalyze.pageKey}
+                archiveKey={aiAnalyze.archiveKey}
+                regionId={aiAnalyze.regionId}
+                input={{
+                  identitySel: aiAnalyze.identitySel,
+                  tag: aiAnalyze.tag,
+                  text: aiAnalyze.text,
+                  candidates: aiAnalyze.candidates,
+                }}
+                disabled={aiAnalyze.disabled || tplInvalid || saving}
+                disabledReason={
+                  aiAnalyze.disabled
+                    ? aiAnalyze.disabledReason
+                    : tplInvalid
+                      ? "模板表达式还不成立，先按提示改好"
+                      : saving
+                        ? "正在保存，稍候"
+                        : undefined
+                }
+                onDone={aiAnalyze.onDone}
+              />
+            ) : null}
             {onDelete ? (
               <button
                 type="button"
