@@ -286,8 +286,28 @@ function LocatorCandidates({
             {PROBE_LABEL[pr.state].text}
           </span>
         ) : null}
-        {on ? <Check className="h-2.5 w-2.5 shrink-0 text-primary" /> : null}
       </span>
+      {/*
+        ★ 选中对勾**绝对定位到右上角**（用户要求），不再作为 flex 子项排队。
+
+          原来它在徽章行末尾，是一个 10px 的 flex 项 + 4px gap —— 等于从
+          本该给徽章和文字的空间里硬切走 14px，而这 14px 在 296px 的面板里
+          正好够再放一个短徽章。移到角落之后：
+          · 徽章行少一个占位项，`multi` 时更容易一行放完；
+          · 「有没有选中」变成**位置信号**（右上角），扫视时不必读到行尾；
+          · 边框 + 背景已经表达了选中（`border-primary/60 bg-primary/10`），
+            对勾是强化，不是唯一依据 —— 所以脱出文档流不会丢失信息。
+
+        ★ 模板行**不画**这个对勾：它的右上角被「删除」按钮占着
+          （见上面模板分支的注释：那个位置是特意留给删除的）。
+          两者都往右上角挤会叠在一起，而模板行的选中已有边框表达。
+      */}
+      {on && !isTpl ? (
+        <Check
+          data-tv-candidate-check="1"
+          className="pointer-events-none absolute right-1 top-1 h-2.5 w-2.5 text-primary"
+        />
+      ) : null}
       {/*
         ★ `why` 单独占一行（原来是塞在徽章行末尾用 `truncate` 截断）。
           面板只有 296px 宽，一行里先排「70 / AI / 唯一命中」三个徽章之后，
@@ -523,7 +543,8 @@ function LocatorCandidates({
                         : c.why
                 }
                 className={
-                  "block w-full rounded border px-1.5 py-1 text-left transition-colors " +
+                  // ★ `relative` 是给右上角对勾用的定位上下文（`absolute` 需要它）。
+                  "relative block w-full rounded border px-1.5 py-1 text-left transition-colors " +
                   (on
                     ? "border-primary/60 bg-primary/10"
                     : "border-border bg-background/40 hover:bg-accent/60") +
