@@ -194,7 +194,15 @@ function LocatorCandidates({
     const aiBadge = ai ? aiStatusBadge(ai) : null;
     return (
     <>
-      <span className="flex items-center gap-1">
+      {/*
+        ★ `flex-wrap`：面板宽度固定 296px，而「置信度 + AI + 状态徽章」
+          在 `multi` 时会出现「70 / AI / 命中 12 个」三个 —— 不允许换行时
+          它们会被压成互相贴住的一串（徽章之间没有间隙就分不清哪个是哪个）。
+          允许换行后，放不下就整体下沉一行，而不是挤在末尾截断。
+        ★ `gap-y-0.5` 给换行后的行间留一点呼吸；`gap-x-1` 保证同行的徽章
+          之间**始终有间隙**（这正是原来缺的那一档）。
+      */}
+      <span className="flex flex-wrap items-center gap-x-1 gap-y-0.5">
         {/*
           置信度用三位数字（不是图标条）：这个面板很窄，
           条状图在这里只能表达 3 档，反而丢失信息。
@@ -214,8 +222,8 @@ function LocatorCandidates({
           {c.confidence}
         </span>
         {/*
-          ★ AI 徽章必须在 `why` **前面**：它是最短的身份标记，
-            挤在后面会被 `truncate` 的 why 顶掉。
+          ★ AI 徽章在 `why` **前面**：它是最短的身份标记，也是判断
+            "这条从哪来"的唯一依据。`why` 现在单独占下一行，不会再挤它。
           ★ 只给形状、不写"AI 生成"四个字：面板窄，且下面还有状态徽章。
             `title` 里给完整的 `ai_why`（模型原话），那才是要读的内容。
         */}
@@ -252,9 +260,6 @@ function LocatorCandidates({
             {aiBadge.text}
           </span>
         ) : null}
-        <span className="min-w-0 flex-1 truncate text-[10px] text-faint-foreground">
-          {c.why}
-        </span>
         {/*
           模板那一行不显示 CSS 探针结论：探针验的是"这条 CSS 能不能
           唯一命中这个元素"，而模板的命运由它自己的「验证」按钮决定
@@ -283,6 +288,23 @@ function LocatorCandidates({
         ) : null}
         {on ? <Check className="h-2.5 w-2.5 shrink-0 text-primary" /> : null}
       </span>
+      {/*
+        ★ `why` 单独占一行（原来是塞在徽章行末尾用 `truncate` 截断）。
+          面板只有 296px 宽，一行里先排「70 / AI / 唯一命中」三个徽章之后，
+          剩下给 `why` 的空间不到 100px —— 那句模型原话（"目标 span 自身
+          无属性，唯一可选…"）只能露出几个字，等于没写。
+          换行后 `why` 拿到整行宽度，两行文字读得完，比一行全截断有用。
+        ★ 用 `leading-snug` 而不是 `truncate`：这里是**要读**的说明，
+          不是可以一眼扫过的标签。真长到 3 行也照实展开，不藏。
+      */}
+      {c.why ? (
+        <span
+          data-tv-candidate-why="1"
+          className="mt-0.5 block text-[10px] leading-snug text-faint-foreground"
+        >
+          {c.why}
+        </span>
+      ) : null}
       {showExpression ? (
         <span className="mono mt-0.5 block break-all text-[10px] leading-relaxed text-foreground/90 select-all">
           {/* ★ 模板行显示的是**表达式**，不是它的稳定标识（标识是内部用的）。 */}
