@@ -1,0 +1,647 @@
+{
+ "fixture": "candidates-fixture.html",
+ "generator": "css-selector-generator@3.9.4 via frontend/src/lib/locator.ts",
+ "note": "由 scripts/gen_candidates_truth.py 生成。**不要手改** —— 它是 tests/test_candidates_parity.py 的真值，改了就等于把契约改成'Python 说了算'，那条测试就失去意义了。",
+ "elements": [
+  {
+   "index": 0,
+   "selector": "html",
+   "tag": "html",
+   "text": "候选对拍夹具 唯一 id 唯一 class 提交订单 列表 重名 1 重名 2 甲 乙 无锚点一 无锚点二 无锚点三 选",
+   "candidates": [
+    {
+     "locator": "[lang]",
+     "confidence": 70,
+     "basis": "class",
+     "why": "唯一 class"
+    }
+   ]
+  },
+  {
+   "index": 1,
+   "selector": "head",
+   "tag": "head",
+   "text": "候选对拍夹具",
+   "candidates": [
+    {
+     "locator": "head",
+     "confidence": 45,
+     "basis": "class",
+     "why": "唯一 class，只有标签名"
+    }
+   ]
+  },
+  {
+   "index": 2,
+   "selector": "meta",
+   "tag": "meta",
+   "text": "",
+   "candidates": [
+    {
+     "locator": "[charset]",
+     "confidence": 70,
+     "basis": "class",
+     "why": "唯一 class"
+    }
+   ]
+  },
+  {
+   "index": 3,
+   "selector": "title",
+   "tag": "title",
+   "text": "候选对拍夹具",
+   "candidates": [
+    {
+     "locator": "title",
+     "confidence": 45,
+     "basis": "class",
+     "why": "唯一 class，只有标签名"
+    }
+   ]
+  },
+  {
+   "index": 4,
+   "selector": "body",
+   "tag": "body",
+   "text": "唯一 id 唯一 class 提交订单 列表 重名 1 重名 2 甲 乙 无锚点一 无锚点二 无锚点三 选中项 emot",
+   "candidates": [
+    {
+     "locator": "body",
+     "confidence": 45,
+     "basis": "class",
+     "why": "唯一 class，只有标签名"
+    }
+   ]
+  },
+  {
+   "index": 5,
+   "selector": "#uniq-id",
+   "tag": "div",
+   "text": "唯一 id",
+   "candidates": [
+    {
+     "locator": "#uniq-id",
+     "confidence": 90,
+     "basis": "id",
+     "why": "唯一 id"
+    },
+    {
+     "locator": "div.box",
+     "confidence": 70,
+     "basis": "class",
+     "why": "唯一 class"
+    }
+   ]
+  },
+  {
+   "index": 6,
+   "selector": "div.solo-card",
+   "tag": "div",
+   "text": "唯一 class",
+   "candidates": [
+    {
+     "locator": ".solo-card",
+     "confidence": 70,
+     "basis": "class",
+     "why": "唯一 class"
+    },
+    {
+     "locator": "div.solo-card",
+     "confidence": 70,
+     "basis": "class",
+     "why": "唯一 class"
+    }
+   ]
+  },
+  {
+   "index": 7,
+   "selector": "button.btn.btn-primary",
+   "tag": "button",
+   "text": "提交订单",
+   "candidates": [
+    {
+     "locator": "[data-testid=\"submit-order\"]",
+     "confidence": 95,
+     "basis": "testHook",
+     "why": "测试钩子"
+    },
+    {
+     "locator": "[data-testid]",
+     "confidence": 70,
+     "basis": "class",
+     "why": "唯一 class"
+    },
+    {
+     "locator": "button.btn",
+     "confidence": 70,
+     "basis": "class",
+     "why": "唯一 class"
+    }
+   ]
+  },
+  {
+   "index": 8,
+   "selector": "a.nav-link",
+   "tag": "a",
+   "text": "列表",
+   "candidates": [
+    {
+     "locator": "[href]",
+     "confidence": 70,
+     "basis": "class",
+     "why": "唯一 class"
+    },
+    {
+     "locator": "a.nav-link",
+     "confidence": 70,
+     "basis": "class",
+     "why": "唯一 class"
+    }
+   ]
+  },
+  {
+   "index": 9,
+   "selector": "body:nth-of-type(1) > div:nth-of-type(3)",
+   "tag": "div",
+   "text": "重名 1",
+   "candidates": [
+    {
+     "locator": "body > div:nth-of-type(3)",
+     "confidence": 25,
+     "basis": "positional",
+     "why": "只能靠位置"
+    }
+   ]
+  },
+  {
+   "index": 10,
+   "selector": "div:nth-of-type(4)",
+   "tag": "div",
+   "text": "重名 2",
+   "candidates": [
+    {
+     "locator": "div:nth-of-type(4)",
+     "confidence": 25,
+     "basis": "positional",
+     "why": "只能靠位置"
+    }
+   ]
+  },
+  {
+   "index": 11,
+   "selector": "#parent-with-id",
+   "tag": "div",
+   "text": "甲 乙 无锚点一 无锚点二 无锚点三",
+   "candidates": [
+    {
+     "locator": "#parent-with-id",
+     "confidence": 90,
+     "basis": "id",
+     "why": "唯一 id"
+    }
+   ]
+  },
+  {
+   "index": 12,
+   "selector": "div:nth-of-type(5) > span:nth-of-type(1)",
+   "tag": "span",
+   "text": "甲",
+   "candidates": [
+    {
+     "locator": "#parent-with-id span:nth-of-type(1)",
+     "confidence": 90,
+     "basis": "id",
+     "why": "唯一 id"
+    }
+   ]
+  },
+  {
+   "index": 13,
+   "selector": "span:nth-of-type(2)",
+   "tag": "span",
+   "text": "乙",
+   "candidates": [
+    {
+     "locator": "span:nth-of-type(2)",
+     "confidence": 25,
+     "basis": "positional",
+     "why": "只能靠位置"
+    }
+   ]
+  },
+  {
+   "index": 14,
+   "selector": "div:nth-of-type(5) > div:nth-of-type(1)",
+   "tag": "div",
+   "text": "无锚点一",
+   "candidates": [
+    {
+     "locator": "div:nth-child(3)",
+     "confidence": 25,
+     "basis": "positional",
+     "why": "只能靠位置"
+    }
+   ]
+  },
+  {
+   "index": 15,
+   "selector": "div:nth-of-type(5) > div:nth-of-type(2)",
+   "tag": "div",
+   "text": "无锚点二",
+   "candidates": [
+    {
+     "locator": "div:nth-child(4)",
+     "confidence": 25,
+     "basis": "positional",
+     "why": "只能靠位置"
+    }
+   ]
+  },
+  {
+   "index": 16,
+   "selector": "div:nth-of-type(5) > div:nth-of-type(3)",
+   "tag": "div",
+   "text": "无锚点三",
+   "candidates": [
+    {
+     "locator": "#parent-with-id div:nth-of-type(3)",
+     "confidence": 90,
+     "basis": "id",
+     "why": "唯一 id"
+    }
+   ]
+  },
+  {
+   "index": 17,
+   "selector": "ul.menu",
+   "tag": "ul",
+   "text": "选中项 emotion 类名 序号类名 正常项",
+   "candidates": [
+    {
+     "locator": ".menu",
+     "confidence": 70,
+     "basis": "class",
+     "why": "唯一 class"
+    },
+    {
+     "locator": "ul.menu",
+     "confidence": 70,
+     "basis": "class",
+     "why": "唯一 class"
+    }
+   ]
+  },
+  {
+   "index": 18,
+   "selector": "li.active",
+   "tag": "li",
+   "text": "选中项",
+   "candidates": [
+    {
+     "locator": "li:nth-of-type(1)",
+     "confidence": 25,
+     "basis": "positional",
+     "why": "只能靠位置"
+    }
+   ]
+  },
+  {
+   "index": 19,
+   "selector": "li.css-1a2b3c",
+   "tag": "li",
+   "text": "emotion 类名",
+   "candidates": [
+    {
+     "locator": "li:nth-of-type(2)",
+     "confidence": 25,
+     "basis": "positional",
+     "why": "只能靠位置"
+    }
+   ]
+  },
+  {
+   "index": 20,
+   "selector": "li.row-1234",
+   "tag": "li",
+   "text": "序号类名",
+   "candidates": [
+    {
+     "locator": "li:nth-of-type(3)",
+     "confidence": 25,
+     "basis": "positional",
+     "why": "只能靠位置"
+    }
+   ]
+  },
+  {
+   "index": 21,
+   "selector": "li.list-item",
+   "tag": "li",
+   "text": "正常项",
+   "candidates": [
+    {
+     "locator": ".list-item",
+     "confidence": 70,
+     "basis": "class",
+     "why": "唯一 class"
+    },
+    {
+     "locator": "li.list-item",
+     "confidence": 70,
+     "basis": "class",
+     "why": "唯一 class"
+    }
+   ]
+  },
+  {
+   "index": 22,
+   "selector": "div.active-menu",
+   "tag": "div",
+   "text": "状态菜单",
+   "candidates": [
+    {
+     "locator": "div:nth-of-type(6)",
+     "confidence": 25,
+     "basis": "positional",
+     "why": "只能靠位置"
+    }
+   ]
+  },
+  {
+   "index": 23,
+   "selector": "div:nth-of-type(7)",
+   "tag": "div",
+   "text": "被描框的元素",
+   "candidates": [
+    {
+     "locator": "div:nth-of-type(7)",
+     "confidence": 25,
+     "basis": "positional",
+     "why": "只能靠位置"
+    }
+   ]
+  },
+  {
+   "index": 24,
+   "selector": "section.l1",
+   "tag": "section",
+   "text": "深层目标",
+   "candidates": [
+    {
+     "locator": ".l1",
+     "confidence": 70,
+     "basis": "class",
+     "why": "唯一 class"
+    },
+    {
+     "locator": "section.l1",
+     "confidence": 70,
+     "basis": "class",
+     "why": "唯一 class"
+    }
+   ]
+  },
+  {
+   "index": 25,
+   "selector": "div.l2",
+   "tag": "div",
+   "text": "深层目标",
+   "candidates": [
+    {
+     "locator": ".l2",
+     "confidence": 70,
+     "basis": "class",
+     "why": "唯一 class"
+    },
+    {
+     "locator": "div.l2",
+     "confidence": 70,
+     "basis": "class",
+     "why": "唯一 class"
+    }
+   ]
+  },
+  {
+   "index": 26,
+   "selector": "div.l3",
+   "tag": "div",
+   "text": "深层目标",
+   "candidates": [
+    {
+     "locator": ".l3",
+     "confidence": 70,
+     "basis": "class",
+     "why": "唯一 class"
+    },
+    {
+     "locator": "div.l3",
+     "confidence": 70,
+     "basis": "class",
+     "why": "唯一 class"
+    },
+    {
+     "locator": ".l2 div",
+     "confidence": 60,
+     "basis": "scoped",
+     "why": "祖先作用域"
+    }
+   ]
+  },
+  {
+   "index": 27,
+   "selector": "span.deep-target",
+   "tag": "span",
+   "text": "深层目标",
+   "candidates": [
+    {
+     "locator": ".deep-target",
+     "confidence": 70,
+     "basis": "class",
+     "why": "唯一 class"
+    },
+    {
+     "locator": "span.deep-target",
+     "confidence": 70,
+     "basis": "class",
+     "why": "唯一 class"
+    },
+    {
+     "locator": ".l3 span",
+     "confidence": 60,
+     "basis": "scoped",
+     "why": "祖先作用域"
+    }
+   ]
+  },
+  {
+   "index": 28,
+   "selector": "div.sidebar-panel",
+   "tag": "div",
+   "text": "侧栏链接",
+   "candidates": [
+    {
+     "locator": ".sidebar-panel",
+     "confidence": 70,
+     "basis": "class",
+     "why": "唯一 class"
+    },
+    {
+     "locator": "div.sidebar-panel",
+     "confidence": 70,
+     "basis": "class",
+     "why": "唯一 class"
+    }
+   ]
+  },
+  {
+   "index": 29,
+   "selector": "div:nth-of-type(8) > a:nth-of-type(1)",
+   "tag": "a",
+   "text": "侧栏链接",
+   "candidates": [
+    {
+     "locator": ".sidebar-panel a",
+     "confidence": 60,
+     "basis": "scoped",
+     "why": "祖先作用域"
+    },
+    {
+     "locator": "a:nth-child(1)",
+     "confidence": 25,
+     "basis": "positional",
+     "why": "只能靠位置"
+    }
+   ]
+  },
+  {
+   "index": 30,
+   "selector": "div.has\\:colon",
+   "tag": "div",
+   "text": "冒号类名",
+   "candidates": [
+    {
+     "locator": ".has\\:colon",
+     "confidence": 70,
+     "basis": "class",
+     "why": "唯一 class"
+    },
+    {
+     "locator": "div.has\\:colon",
+     "confidence": 70,
+     "basis": "class",
+     "why": "唯一 class"
+    }
+   ]
+  },
+  {
+   "index": 31,
+   "selector": "div.has.space",
+   "tag": "div",
+   "text": "（class 属性本身会被拆成两个 token）",
+   "candidates": [
+    {
+     "locator": ".has",
+     "confidence": 70,
+     "basis": "class",
+     "why": "唯一 class"
+    },
+    {
+     "locator": "div.has",
+     "confidence": 70,
+     "basis": "class",
+     "why": "唯一 class"
+    }
+   ]
+  },
+  {
+   "index": 32,
+   "selector": "div.this-is-a-very-long-class-name-that-should-trigger-the-length-penalty-rule-xx",
+   "tag": "div",
+   "text": "长类名",
+   "candidates": [
+    {
+     "locator": ".this-is-a-very-long-class-name-that-should-trigger-the-length-penalty-rule-xx",
+     "confidence": 60,
+     "basis": "class",
+     "why": "唯一 class，偏长（78 字符）"
+    },
+    {
+     "locator": "div.this-is-a-very-long-class-name-that-should-trigger-the-length-penalty-rule-xx",
+     "confidence": 60,
+     "basis": "class",
+     "why": "唯一 class，偏长（81 字符）"
+    }
+   ]
+  },
+  {
+   "index": 33,
+   "selector": "input",
+   "tag": "input",
+   "text": "",
+   "candidates": [
+    {
+     "locator": "[type]",
+     "confidence": 70,
+     "basis": "class",
+     "why": "唯一 class"
+    }
+   ]
+  },
+  {
+   "index": 34,
+   "selector": "div:nth-of-type(12)",
+   "tag": "div",
+   "text": "最底层",
+   "candidates": [
+    {
+     "locator": "div:nth-of-type(12)",
+     "confidence": 25,
+     "basis": "positional",
+     "why": "只能靠位置"
+    }
+   ]
+  },
+  {
+   "index": 35,
+   "selector": "div:nth-of-type(12) > div:nth-of-type(1)",
+   "tag": "div",
+   "text": "最底层",
+   "candidates": [
+    {
+     "locator": "div:nth-of-type(12) > div",
+     "confidence": 25,
+     "basis": "positional",
+     "why": "只能靠位置"
+    }
+   ]
+  },
+  {
+   "index": 36,
+   "selector": "div:nth-of-type(12) > div:nth-of-type(1) > div:nth-of-type(1)",
+   "tag": "div",
+   "text": "最底层",
+   "candidates": [
+    {
+     "locator": "div:nth-of-type(12) > div div",
+     "confidence": 20,
+     "basis": "positional",
+     "why": "只能靠位置，后代 3 层"
+    }
+   ]
+  },
+  {
+   "index": 37,
+   "selector": "body:nth-of-type(1) > span:nth-of-type(1)",
+   "tag": "span",
+   "text": "引号值",
+   "candidates": [
+    {
+     "locator": "[title='带\\\"引号\\\"的值']",
+     "confidence": 80,
+     "basis": "attribute",
+     "why": "受控属性"
+    }
+   ]
+  }
+ ]
+}

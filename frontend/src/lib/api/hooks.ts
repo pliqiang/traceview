@@ -40,6 +40,16 @@ export const keys = {
   pageLiveness: (pageKey: string, archiveKey: string, regionId: string) =>
     ["page-liveness", pageKey, archiveKey, regionId] as const,
   page: (pageKey: string, archiveKey: string) => ["page", pageKey, archiveKey] as const,
+  /**
+   * 定位候选（非正式层）。
+   *
+   * ★ key 里带 `archiveKey`：候选是"这一屏上这个元素的写法"，换一屏就是另一组；
+   *   只带 pageKey 会让切快照后读到上一屏的候选 —— 看起来完全正常，只是全错。
+   * `archiveKey` 为空是"分区索引"这个查询，与"某份快照的候选"是两件事，
+   * 所以空串也进 key（而不是当成"随便一份"）。
+   */
+  pageCandidates: (pageKey: string, archiveKey: string) =>
+    ["page-candidates", pageKey, archiveKey] as const,
   /** 跨快照对比。两侧都在 key 里：调换基准就是另一个查询。 */
   pageDiff: (pageKey: string, left: string, right: string) =>
     ["page-diff", pageKey, left, right] as const,
@@ -448,6 +458,41 @@ export function useBackfillFingerprints() {
       void qc.invalidateQueries({ queryKey: ["page-liveness", v.pageKey] });
       void qc.invalidateQueries({ queryKey: keys.pageElements(v.pageKey) });
     },
+  });
+}
+
+/**
+ * 上报一批定位候选（采集成功后调用）。
+ *
+ * ★ **不失效任何缓存**：候选只有 MCP 侧的 `get_locator_candidates` 在读，
+ *   本界面不消费它（已保存行的候选仍是按当前快照现算的 `savedCandidates`）。
+ *   为一个没人看的缓存去 invalidate `pageElements` 会让每次保存多打一次
+ *   几 KB 的请求，而结果没有使用者。
+ *
+ * ★ **失败不重试**：后端在没有落盘数据时会复算兜底，所以"这次上报丢了"
+ *   不是数据丢失，只是"下次读要走复算"。重试会在网络抖动时给保存路径拖尾。
+ */
+export function usePutCandidates() {
+  return useMutation({
+    mutationFn: (v: {
+      pageKey: string;
+      body: import("./types").CandidatesPutBody;
+    }) => api.pageCandidatesPut(v.pageKey, v.body),
+  });
+}
+
+/**
+ * 读某份快照的定位候选（分区索引 / 完整分区）。
+ *
+ * `staleTime` 给 5 秒（与 `useAiSuggestions` 同一口径）：候选只在采集上报后变，
+ * 而那个动作自己就在写。给 0 会让每次切块都重拉一遍几十 KB 的 JSON。
+ */
+export function usePageCandidates(pageKey: string, archiveKey = "") {
+  return useQuery({
+    queryKey: keys.pageCandidates(pageKey, archiveKey),
+    queryFn: () => api.pageCandidates(pageKey, archiveKey),
+    enabled: pageKey !== "",
+    staleTime: 5_000,
   });
 }
 

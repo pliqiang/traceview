@@ -62,6 +62,15 @@ _JS_WS = "\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufe
 _WS = re.compile(f"[{_JS_WS}]+")
 _JS_TRIM = re.compile(f"^[{_JS_WS}]+|[{_JS_WS}]+$")
 
+#: ``_JS_WS`` 的**公开**别名。
+#:
+#: ★ 存在的唯一理由：``view/candidates.py`` 复刻 ``locatorCandidates()`` 时也需要
+#:   一模一样的 JS trim / split 语义（``locator.ts`` 里两处 ``.trim()`` 与
+#:   ``split(/\s+/)``）。让它 import 私有名 ``_JS_WS`` 等于把"私有"当摆设，
+#:   而抄一份字符集合过去会让两处慢慢漂移 —— 那正是本模块模块头第 2 条
+#:   花 5 行篇幅记下来的坑。所以导出别名，不复制常量。
+JS_WS = _JS_WS
+
 #: 测试钩子：应用**显式**留下的语义值（``data-auto="createFile"``）。
 #: 实测本仓库归档里 ``data-auto`` 有 123 处、134 个值，改版时最不容易动。
 #: ★ 必须带 ``=``：``[data-auto]`` 这种"有这个属性"不构成锚点（见模块 docstring）。

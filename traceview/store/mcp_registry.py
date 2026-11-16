@@ -67,6 +67,12 @@ SEED_TOOL_TIERS: dict[str, str] = {
     # 跨快照对比：只读，但响应里带走整页逐块的左右框与 delta，比 get_page 大一截，
     # 而且只有"真的在查回归"的人需要。归全档，与 get_step_context（前后差异）同类。
     "compare_snapshots": "full",
+    # 定位候选：只读、只花 token，与 list_pages / get_page 同级。
+    # ★ 它**会**在非正式层（candidates.json）写回复算结果，但那不改变任何正式
+    #   数据（locators.json 一行不写）。判据是"最坏情况是什么"：读数类工具最坏
+    #   是多花 token，写盘类（trace_upload / annotate_element）最坏是多花磁盘和
+    #   CPU 或者改掉人的标注 —— 这条属于前者。
+    "get_locator_candidates": "read",
 }
 
 #: 默认身份的档位。给到全档是因为默认 token 只在回环用（方便自动化），

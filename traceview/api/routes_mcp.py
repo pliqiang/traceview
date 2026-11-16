@@ -835,6 +835,143 @@ def _get_region_screenshot(args: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 工具 13：get_locator_candidates（定位候选）
+# ---------------------------------------------------------------------------
+
+
+#: ``limit`` 的默认与上限。
+#:
+#: ★ 默认 40 与 ``list_network_requests`` 同一口径：一个元素通常 1–6 条候选，
+#:   40 条 ≈ 十来个元素，够 AI 判断"这批里哪条能拿去用"，又不会一次吃掉几千 token。
+#:   上限 200 是硬闸：``MAX_ELEMENTS_PER_PUT = 512`` 意味着真实分区可能有几百个
+#:   元素，全给会把上下文挤爆。
+_CANDIDATES_LIMIT_DEFAULT = 40
+_CANDIDATES_LIMIT_MAX = 200
+
+
+def _best_candidate(candidates: list[dict]) -> dict | None:
+    """置信度最高的一条，方便调用方直接取用。
+
+    ★ 不在响应里**替调用方选**（例如只回 best 不回列表）：候选的意义就在于
+      "同一个元素有几种互相独立的写法，失效条件不同"。只给一条等于把
+      "挑选"这个判断藏起来，而挑错的代价是拿一条用不了的定位去写脚本。
+
+    ★ 同分取**列表里靠前**的那条（不重新排序）：列表本身已按 confidence 降序
+      且稳定，再排一次只会让"列表第一条"与 ``best`` 不同 —— 那种不一致最难解释。
+    """
+    if not candidates:
+        return None
+    best = candidates[0]
+    for item in candidates[1:]:
+        if item.get("confidence", 0) > best.get("confidence", 0):
+            best = item
+    return best
+
+
+def _get_locator_candidates(args: dict) -> dict:
+    """一个页面在某份快照上的**元素定位候选**（前端同名生成器的服务端版本）。
+
+    ★ 这是**只读**工具：只读 ``candidates.json`` 与它复算所需的两份既有文件
+      （``locators.json`` 的 selector 列表、归档冻结视图），**不写任何东西**
+      —— 除了"磁盘上没有候选时把复算结果写回候选层"。那一写落在非正式层
+      （``candidates.json``），不会改 ``locators.json``、不改 ``get_page`` 的
+      任何响应形状，所以档位定 ``read``（只花 token，与 ``list_pages``/
+      ``get_page`` 同级）。
+
+    ★ ``selectors`` 留空 = 该归档全部。给了一组 selector 时就只回这些 ——
+      调用方通常从 ``get_page`` / ``annotate_element`` 拿到具体某几条，
+      全量返回会让 AI 在一堆自己没问的元素里找。
+    """
+    page_key = _opt_str(args, "page_key")
+    if not page_key:
+        raise _bad("page_key", "string（必填，取自 list_pages）")
+    archive_key = _opt_str(args, "archive_key")
+    selectors_raw = args.get("selectors")
+    if selectors_raw is None:
+        selectors: list[str] = []
+    elif isinstance(selectors_raw, list):
+        selectors = [item for item in selectors_raw if isinstance(item, str) and item]
+    else:
+        raise _bad("selectors", "array<string>")
+    limit = max(0, min(_opt_int(args, "limit", _CANDIDATES_LIMIT_DEFAULT), _CANDIDATES_LIMIT_MAX))
+
+    from traceview.api import services_candidates, services_pages
+
+    # 页面必须存在（不自动创建：候选不属于一个不存在的页面）
+    services_pages.read_meta(page_key)
+
+    # ★ ``archive_key`` 留空时**明确**挑这一页最新的归档，而不是把空串往下传：
+    #   候选是"这一屏上这个元素的写法"，空串会让下层无从判断该读哪一份分区。
+    if not archive_key:
+        keys = services_candidates.page_archive_keys(page_key)
+        if not keys:
+            return {
+                "page_key": page_key,
+                "archive_key": "",
+                "source": "none",
+                "generated_at": "",
+                "returned": 0,
+                "total": 0,
+                "elements": [],
+                "why": "no_archive",
+                "detail": "这一页还没有任何归档，没有可复算候选的快照",
+            }
+        archive_key = keys[-1]
+
+    result = services_candidates.ensure_candidates(page_key, archive_key)
+    part = result["partition"]
+    by_selector = part.get("by_selector") or {}
+
+    # ★ 保序：``by_selector`` 的键顺序就是"写入时的顺序"，而那就是前端采集/复算
+    #   时元素的文档序。用 ``sorted()`` 会把它变成字典序 —— 调用方按顺序读
+    #   "页面从上到下的元素"这件事会静默失效。
+    wanted = selectors or list(by_selector)
+    elements: list[dict] = []
+    missing: list[str] = []
+    for selector in wanted:
+        entry = by_selector.get(selector)
+        if not isinstance(entry, dict):
+            # ★ 元素求不到 / 没上报过 → **不在 elements 里出现**，但要在 ``missing``
+            #   里如实说出来。静默跳过会让调用方以为"我问的 selector 都算过了"。
+            missing.append(selector)
+            continue
+        candidates = entry.get("candidates") or []
+        item: dict = {
+            "selector": selector,
+            "tag": entry.get("tag") or "",
+            "text": entry.get("text") or "",
+            "candidates": candidates,
+        }
+        best = _best_candidate(candidates)
+        if best is not None:
+            item["best"] = best
+        elements.append(item)
+
+    total = len(wanted) if selectors else len(by_selector)
+    out: dict = {
+        "page_key": page_key,
+        "archive_key": archive_key,
+        "source": result["source"],
+        "generated_at": part.get("generated_at") or "",
+        "returned": min(len(elements), limit),
+        "total": total,
+        "elements": elements[:limit],
+    }
+    if missing:
+        out["missing"] = missing[:50]
+        out["missing_count"] = len(missing)
+    if not by_selector:
+        # ★ 说得清"为什么一个都没有"：这与"元素在这一屏求不到"是两件事。
+        out["why"] = "no_view" if not services_candidates.view_available(archive_key) else "no_elements"
+        out["detail"] = (
+            "这份归档没有冻结视图（view.json.gz），无法复算候选"
+            if not services_candidates.view_available(archive_key)
+            else "这一屏上这条标注的元素都求不到，因此没有候选（**不会造候选**）"
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
 # 工具清单
 # ---------------------------------------------------------------------------
 
@@ -1095,6 +1232,31 @@ _SCHEMA_REGION_SHOT = {
     "required": ["page_key", "region_id"],
 }
 
+_SCHEMA_LOCATOR_CANDIDATES = {
+    "type": "object",
+    "properties": {
+        "page_key": {"type": "string", "description": "页面标识，取自 list_pages"},
+        "archive_key": {
+            "type": "string",
+            "description": "看哪份快照的候选；留空取该页最新归档",
+        },
+        "selectors": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": (
+                "只回这些身份 selector（取自 get_page / annotate_element 的落盘值）；"
+                "留空 = 该归档全部"
+            ),
+        },
+        "limit": {
+            "type": "integer",
+            "default": _CANDIDATES_LIMIT_DEFAULT,
+            "description": f"最多返回多少个元素（上限 {_CANDIDATES_LIMIT_MAX}）",
+        },
+    },
+    "required": ["page_key"],
+}
+
 _SPECS: list[dict] = [
     {
         "name": "list_steps",
@@ -1263,6 +1425,25 @@ _SPECS: list[dict] = [
             "一侧没有几何时状态是 one_side —— 那是「这块这一屏没标框」，不是「新增/删除块」。"
         ),
         "inputSchema": _SCHEMA_COMPARE,
+    },
+    {
+        "name": "get_locator_candidates",
+        "title": "元素的定位候选",
+        "fn": _get_locator_candidates,
+        "description": (
+            "回答「这个元素还有哪些写法能选中它」——每个元素给一组**来源不同**的"
+            "定位候选（标准 CSS），每条带 confidence（0–100）、basis（靠什么成立："
+            "测试钩子/唯一 id/受控属性/唯一 class/祖先作用域/只能靠位置）与 why。"
+            "候选来自前端生成器 locatorCandidates()：采集时会落盘到非正式层"
+            "（pages/{page_key}/candidates.json），没落过盘就在冻结视图上复算 —— "
+            "source 字段说是哪一种（cached / recompute）。"
+            "每条元素带 best = 置信度最高那条，方便直接取用。"
+            "★ selectors 留空 = 该归档全部；给一组就按序只回这些，"
+            "求不到的 selector 会进 missing（**绝不会造一条假候选**）。"
+            "★ 这是只读工具：不改 locators.json、不改 get_page 的响应形状。"
+            "代价与 list_pages/get_page 同级（只花 token），所以归只读档。"
+        ),
+        "inputSchema": _SCHEMA_LOCATOR_CANDIDATES,
     },
 ]
 

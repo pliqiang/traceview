@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh">
+<head><meta charset="utf-8"><title>候选对拍夹具</title></head>
+<body>
+<!--
+  对拍夹具：每个区块对应 `css-selector-generator` 的一条**分支**，
+  不是随意的页面。生成真值的方式见 scripts/gen-candidates-truth.mjs。
+
+  ★ 区块标题就写"这一块在验什么"，改夹具时请保留这层对应关系 ——
+    否则下次有人删掉一个看起来"没用"的 div，就会静默少掉一条分支的覆盖。
+-->
+
+<!-- ① 唯一 id：库的第一组组合 ["id"] 直接命中 -->
+<div id="uniq-id" class="box">唯一 id</div>
+
+<!-- ② 唯一 class：没有 id，靠 class 唯一 -->
+<div class="solo-card">唯一 class</div>
+
+<!-- ③ 测试钩子：库可能先用属性，但候选里必须有 [data-testid=...] -->
+<button data-testid="submit-order" class="btn btn-primary">提交订单</button>
+
+<!-- ④ 受控属性：href / title 这类"指向哪"的属性 -->
+<a href="/v/list/42" title="列表页" class="nav-link">列表</a>
+
+<!-- ⑤ 重名 id：id 不唯一时库**完全不产生** id 片段（推测点，必须验） -->
+<div id="dup-id">重名 1</div>
+<div id="dup-id">重名 2</div>
+
+<!-- ⑥ 无任何锚点的 div，父级有 id：只有 :nth-child 能救（推测点，必须验） -->
+<div id="parent-with-id">
+  <span>甲</span>
+  <span>乙</span>
+  <div>无锚点一</div>
+  <div>无锚点二</div>
+  <div>无锚点三</div>
+</div>
+
+<!-- ⑦ 动态类名黑名单：.active / .css-abc123 / .item-1234 都必须被挡掉 -->
+<ul class="menu">
+  <li class="active">选中项</li>
+  <li class="css-1a2b3c">emotion 类名</li>
+  <li class="row-1234">序号类名</li>
+  <li class="list-item">正常项</li>
+</ul>
+
+<!-- ⑧ 状态词边界：active-menu 由自己挡，不该被 active 挡（(?![-\w]) 语义） -->
+<div class="active-menu">状态菜单</div>
+
+<!-- ⑨ 我们自己注入的标记：候选里**绝不能**出现 data-tv-loc / tvr- -->
+<div data-tv-loc="7" class="tvr-outline">被描框的元素</div>
+
+<!-- ⑩ 深层嵌套：后代层数惩罚会生效（depth > 2） -->
+<section class="l1"><div class="l2"><div class="l3"><span class="deep-target">深层目标</span></div></div></section>
+
+<!-- ⑪ 父级无 id、有唯一 class：走 `.parent-class tag` 兜底 -->
+<div class="sidebar-panel">
+  <a>侧栏链接</a>
+</div>
+
+<!-- ⑫ 带特殊字符的 class：CSS.escape 的用武之地 -->
+<div class="has:colon">冒号类名</div>
+<div class="has space">（class 属性本身会被拆成两个 token）</div>
+
+<!-- ⑬ 超长 class 名：长度惩罚 > 60 字符会生效 -->
+<div class="this-is-a-very-long-class-name-that-should-trigger-the-length-penalty-rule-xx">长类名</div>
+
+<!-- ⑭ data 属性但非测试钩子：走 attribute 那一支 -->
+<input type="text" name="fileName" value="a.txt" placeholder="文件名">
+
+<!-- ⑮ 完全裸的 div（父级也只有裸 div）：只能靠 tag + nth -->
+<div><div><div>最底层</div></div></div>
+
+<!-- ⑯ 选择器里带引号的属性值（属性式候选的值转义） -->
+<span title='带"引号"的值'>引号值</span>
+
+</body>
+</html>

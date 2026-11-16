@@ -184,6 +184,37 @@ def page_suggestions(page_key: str) -> Path:
     return page_dir(page_key) / "ai_suggestions.json"
 
 
+def page_candidates(page_key: str) -> Path:
+    """定位候选的**非正式层**（``locator-candidates/1``）。
+
+    与同目录另外三份文件的分工：
+
+    - ``page_locators``（``locators.json``）是**正式保存**的定位：人点保存才写，
+      是"这个元素怎么找"的权威答案；
+    - ``page_suggestions``（``ai_suggestions.json``）是**模型**给的待审候选；
+    - 本函数指向的 ``candidates.json`` 是**前端生成器**给的一批候选
+      （``locatorCandidates()`` 的产物）：采集那一刻就算好了、人还没挑选，
+      所以同样属于"非正式"。
+
+    ★ 为什么独立成一个文件、而不是塞进 ``regions.json``
+    ====================================================
+    ``regions.json`` 的写路径是**整体替换**（``PUT /regions`` 一次写完整份
+    ``regions[]``，见 ``services_regions.save_regions``）。把候选挂在块或元素
+    下面，任何一次"改块名 + 保存"都会整份覆盖，候选跟着一起消失 —— 而那次
+    保存跟候选毫无关系。独立文件才可能与正式层各写各的。
+
+    ★ 也不能塞进 ``locators.json``：那是另一个阶段的事（改它的形状要动存储
+      契约 + 向后兼容 + 后端测试，见 ``docs/locator-strategy-review.md`` §7）。
+      本层刻意对 ``locators.json`` **只读不写**。
+
+    ★ 为什么不像 ``ai_suggestions.json`` 那样按 ``archive_key:region_id`` 细分：
+      候选是**元素级**的（一个元素的几种独立写法），它描述的是"这个元素怎么找"，
+      与"属于哪一块"无关；而且生成时手上就有元素，按块细分只会引入一个
+      聚合问题（同一元素在两个块里被各算一次）。分区粒度到归档为止。
+    """
+    return page_dir(page_key) / "candidates.json"
+
+
 def archive_resources_dir(archive_key: str) -> Path:
     return archive_dir(archive_key) / "resources"
 

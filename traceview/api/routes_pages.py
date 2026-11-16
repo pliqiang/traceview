@@ -47,6 +47,8 @@ from pydantic import BaseModel, Field, model_validator
 from starlette.status import HTTP_304_NOT_MODIFIED
 
 from traceview.api import (
+    services_candidates,
+    services_candidates_store,
     services_diff,
     services_liveness,
     services_locators,
@@ -709,6 +711,134 @@ def delete_element(page_key: str, locator_id: str):
     _page(page_key)
     _safe(locator_id, "标注")
     return services_locators.delete_locator(page_key, locator_id)
+
+
+# ---------------------------------------------------------------------------
+# 定位候选（非正式层：`pages/{page_key}/candidates.json`）
+# ---------------------------------------------------------------------------
+#
+# 这两个端点是**采集路径的附加上报**，不是保存路径的一部分：
+# 前端在 `locators.json` 写成功之后才调 POST，失败只 warn（`Pages.tsx` 那边
+# 明确不阻断保存）。所以这里刻意**不做任何"顺手写入正式层"的事** ——
+# 本组端点对 `locators.json` / `regions.json` 一行都不会写。
+
+
+class CandidateBody(BaseModel):
+    """一条候选。
+
+    ★ 四个字段与前端 ``LocatorCandidate``（``locator.ts`` :103）同名同序。
+      ``confidence`` 就是前端的分数（0–100），不是另一个概念。
+    """
+
+    locator: str = Field(min_length=1, max_length=500)
+    confidence: int = Field(ge=0, le=100)
+    basis: str = Field(min_length=1, max_length=32)
+    why: str = Field(default="", max_length=200)
+
+
+class CandidateElementBody(BaseModel):
+    """一个元素（按**身份 selector** 索引）的候选集合。
+
+    ★ ``selector`` 是**身份 selector**（``stableSelector()`` 的结果），不是候选里
+      的任何一条 —— 它与 ``locators.json`` 里那条标注的 ``selector`` 是同一个
+      字符串，这正是"采集前后能配上"的唯一依据（见
+      ``services_candidates_store`` 模块头）。
+
+    ★ ``tag`` / ``text`` 只是给人看的路标，允许为空：读侧拿它们显示"这条候选
+      属于哪个元素"，真正的键是 selector。
+    """
+
+    selector: str = Field(min_length=1, max_length=500)
+    tag: str = Field(default="", max_length=32)
+    text: str = Field(default="", max_length=200)
+    candidates: list[CandidateBody] = Field(default_factory=list, max_length=16)
+
+
+class CandidatesPutBody(BaseModel):
+    """前端采集后上报的一批候选。
+
+    ★ ``archive_key`` **必填**：候选是"这一屏上这个元素的几种写法"，换一屏就是
+      另一组。给它默认值会让"在任何快照上采集都写到同一个分区"，而那正是
+      ``docs/ai-locator-v3-plan.md`` §5.4 说的"跨快照复用不够格"。
+    """
+
+    archive_key: str = Field(min_length=1, max_length=128)
+    #: ``collect``（前端上报）| ``recompute``（服务端复算）。
+    #: 这里只接受 ``collect``：复算那条路由由服务端自己写，不该由客户端伪造。
+    source: str = Field(default="collect")
+    elements: list[CandidateElementBody] = Field(default_factory=list, max_length=512)
+
+
+@router.post("/pages/{page_key}/candidates")
+def post_page_candidates(page_key: str, body: CandidatesPutBody):
+    """上报一批候选（前端采集后调用）。**不触碰任何正式层**。
+
+    ★ 为什么允许 ``elements`` 为空：一次采集可能被"全是重复元素"整批丢掉
+      （``Pages.tsx`` 的 ``fresh.length === 0`` 分支），那时没有新元素要上报，
+      但**不该**因此报错 —— 上报是尽力而为的附加动作，不是一次事务。
+
+    ★ 为什么 ``source`` 只收 ``collect``：见 :class:`CandidatesPutBody` 的说明。
+      ``recompute`` 是服务端的结论，客户端没有资格声明。
+    """
+    _page(page_key)
+    _safe(body.archive_key, "归档")
+    if body.source != "collect":
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "bad_arguments",
+                "argument": "source",
+                "expect": "collect（recompute 由服务端自己写）",
+            },
+        )
+    elements = [item.model_dump() for item in body.elements]
+    part = services_candidates_store.clean_partition(
+        page_key, body.archive_key, "collect", elements
+    )
+    data = services_candidates_store.write_partition(page_key, body.archive_key, part)
+    return {
+        "page_key": page_key,
+        "archive_key": body.archive_key,
+        "source": "collect",
+        "stored": len(part["by_selector"]),
+        "revision": data.get("revision"),
+        "saved_at": data.get("saved_at"),
+    }
+
+
+@router.get("/pages/{page_key}/candidates")
+def get_page_candidates(page_key: str, archive_key: str = ""):
+    """读候选。
+
+    - 给 ``archive_key``：返回该归档的完整分区 + ``source``（``cached``/``recompute``）。
+    - 不给：返回**分区索引**（每行一条元数据，不含候选全文）。
+
+    ★ 不给 ``archive_key`` 时不"猜最新归档"：候选是"这一屏上这个元素的写法"，
+      猜一个会让调用方拿到一批与自己问的快照无关的候选，而且看起来完全正常。
+      索引里列出哪些归档有候选，让调用方自己挑。
+
+    ★ ``source`` 字段必须回给前端/调用方：``cached`` 可能是上次复算的结果，
+      也可能是人当时上报的那份（``partition.source`` 说明是哪一种）。
+      两者在"保存前后候选不一样"的追问里是两个不同答案。
+    """
+    _page(page_key)
+    if not archive_key:
+        return {
+            "page_key": page_key,
+            "archive_key": "",
+            "partitions": services_candidates_store.archive_index(page_key),
+        }
+    _safe(archive_key, "归档")
+    result = services_candidates.ensure_candidates(page_key, archive_key)
+    part = result["partition"]
+    return {
+        "page_key": page_key,
+        "archive_key": archive_key,
+        "source": result["source"],
+        "generated_at": part.get("generated_at") or "",
+        "partition_source": part.get("source") or "",
+        "by_selector": part.get("by_selector") or {},
+    }
 
 
 # ---------------------------------------------------------------------------

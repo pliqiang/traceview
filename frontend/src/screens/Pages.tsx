@@ -41,6 +41,7 @@ import {
   usePageRegions,
   usePageTree,
   usePatchElement,
+  usePutCandidates,
   useSavePageRegions,
 } from "@/lib/api/hooks";
 import { AiSuggestButton } from "@/components/pages/AiSuggestButton";
@@ -582,7 +583,66 @@ export function Pages() {
   const collect = useCollectElements();
   const patchLocator = usePatchElement();
   const removeLocator = useDeleteElement();
+  const putCandidates = usePutCandidates();
   const allLocators = locatorsQuery.data?.locators ?? [];
+
+  /**
+   * 把这条草稿的候选**上报到非正式层**（`pages/{pk}/candidates.json`）。
+   *
+   * ★ 为什么在这里上报而不是在「采集」那个动作里：采集只把元素放进草稿列表
+   *   （`staged`），**没有落盘**；上报的键是身份 selector，而那时这条还没有
+   *   任何正式数据与之对应。放在保存成功之后，"已保存的每一条都能读到它的
+   *   候选"这个不变量才成立（后端复算兜底也是按 `locators.json` 挑元素的）。
+   *
+   * ★ **失败不阻断保存**：`locators.json` 在这一步之前已经写成功了。为了
+   *   一次附加上报把"保存失败"显示给用户，等于让人以为他的定位没存进去 ——
+   *   而那是我能制造的最严重的误报。所以只 warn（`console.warn`），
+   *   后续由后端复算兜底（`services_candidates.ensure_candidates`）。
+   *
+   * ★ **不 await**：保存已经完成，界面该立刻回到"已保存"状态。等一个附加
+   *   上报会让保存按钮多转几百毫秒，而那个等待换不来任何可见结果。
+   */
+  const reportCandidates = (
+    item: StagedLocator,
+    archiveKey: string,
+  ) => {
+    if (!pageKey || !archiveKey) return;
+    const cands = (item.locator_candidates ?? []).filter(
+      // ★ 模板候选（basis="template"）不上报：它不是"一条 CSS"，求值方式也不同
+      //   （要按变量绑定后逐实例验）。混进来会让读侧把它当普通定位展示，
+      //   而人点它拿不到一条可移植选择器。
+      (c) => c.locator && c.basis !== "template",
+    );
+    if (!cands.length) return;
+    putCandidates.mutate(
+      {
+        pageKey,
+        body: {
+          archive_key: archiveKey,
+          source: "collect",
+          elements: [
+            {
+              selector: item.selector,
+              tag: item.tag,
+              text: item.text,
+              candidates: cands.slice(0, 16).map((c) => ({
+                locator: c.locator,
+                confidence: c.confidence,
+                basis: c.basis,
+                why: c.why ?? "",
+              })),
+            },
+          ],
+        },
+      },
+      {
+        onError: (e) => {
+          // 只 warn：保存已经成功了，见上面那条注释
+          console.warn("定位候选上报失败（不影响已保存的定位）", e);
+        },
+      },
+    );
+  };
 
   /**
    * 定位失效检测。
@@ -1630,6 +1690,16 @@ export function Pages() {
               },
             });
           }
+          /*
+            ★ 候选上报排在**两处写入都成功之后**（collect + PATCH）。
+              放在 collect 之后、PATCH 之前也"能用"，但那时的语义是
+              "还没改成最终形态就先报候选" —— 而 PATCH 可能失败（名字超长之类），
+              那时库里没有这条标注，候选却有了，就成了一条没人认领的数据。
+              排最后只有一种结果：要么两处都成、候选也报上；要么标注没进去、
+              候选也没报（读侧会复算）。
+            ★ 不 await：见 `reportCandidates` 的说明（保存已完成，不让人多等）。
+          */
+          reportCandidates(item, selected.manifest.archive_key);
           setStaged((prev) => prev.filter((s) => s.selector !== item.selector));
           setStagedActive(null);
           /**

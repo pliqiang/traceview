@@ -462,6 +462,35 @@ export const api = {
       },
     ),
 
+  /**
+   * 上报一批定位候选（**非正式层**，采集成功后调用）。
+   *
+   * ★ 它**不会**碰 `locators.json`：候选是"这个元素还有哪些写法"，与"已保存的
+   *   那条定位"是两层数据（后端 `services_candidates_store` 模块头写明理由）。
+   * ★ 调用方**必须**容忍它失败：`locators.json` 在这一步之前已经写成功了，
+   *   为了一次附加上报把"保存失败"显示给用户是错的（`Pages.tsx` 那边只 warn）。
+   *   后端也有兜底：没有落过盘的归档，读侧会在冻结视图上复算。
+   */
+  pageCandidatesPut: (pageKey: string, body: import("./types").CandidatesPutBody) =>
+    request<import("./types").CandidatesPutResult>(`/api/pages/${pageKey}/candidates`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+
+  /**
+   * 读某份快照的定位候选。
+   *
+   * `archiveKey` 留空 = 只拿分区索引（哪些快照有候选），**不猜最新归档** ——
+   * 候选是"这一屏上这个元素的写法"，猜一个会拿到与所问快照无关的一批。
+   */
+  pageCandidates: (pageKey: string, archiveKey = "") => {
+    const q = archiveKey ? `?archive_key=${encodeURIComponent(archiveKey)}` : "";
+    return request<
+      import("./types").CandidatesPartition & { partitions?: unknown[] }
+    >(`/api/pages/${pageKey}/candidates${q}`);
+  },
+
   /** 改一条标注的人填字段（只传要改的那几个）。 */
   pageElementPatch: (pageKey: string, id: string, body: import("./types").ElementPatch) =>
     request<import("./types").PageElements>(`/api/pages/${pageKey}/elements/${id}`, {

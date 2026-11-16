@@ -122,8 +122,16 @@ def test_read_token_lists_only_read_tools(client, read_token):
                        headers={**HEADERS, "Authorization": f"Bearer {read_token}"}).status_code == 200
     result = _rpc(client, read_token, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     names = [t["name"] for t in result["result"]["tools"]]
-    # 只读档 = "看清楚"的最小集合：步骤 / 视图 / 页面目录 / 页面画像 / 切块元素
-    assert names == ["list_steps", "get_view", "list_pages", "get_page"]
+    # 只读档 = "看清楚"的最小集合：步骤 / 视图 / 页面目录 / 页面画像 / 切块元素 /
+    # 定位候选。最后一条与 get_page 同级：只读、只花 token，是"这个元素还有哪些
+    # 写法"的最小回答（见 store/mcp_registry.SEED_TOOL_TIERS）。
+    assert names == [
+        "list_steps",
+        "get_view",
+        "list_pages",
+        "get_page",
+        "get_locator_candidates",
+    ]
 
 
 def test_full_token_lists_all_tools(client, full_token):
@@ -135,8 +143,9 @@ def test_full_token_lists_all_tools(client, full_token):
         "list_network_requests", "get_network_request", "trace_upload",
         "list_pages", "get_page",
         "annotate_element", "get_region_screenshot", "compare_snapshots",
+        "get_locator_candidates",
     }
-    assert len(names) == 12
+    assert len(names) == 13
 
 
 # ---------------------------------------------------------------------------
@@ -358,7 +367,8 @@ def test_tier_change_takes_effect_without_restart(client, read_token):
         client, read_token, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"}
     )["result"]["tools"]]
     assert "list_steps" not in after
-    assert after == ["get_view", "list_pages", "get_page"]
+    # 只读档剩下的：视图 / 页面目录 / 页面画像 / 定位候选（后者与 get_page 同级）
+    assert after == ["get_view", "list_pages", "get_page", "get_locator_candidates"]
 
 
 # ---------------------------------------------------------------------------

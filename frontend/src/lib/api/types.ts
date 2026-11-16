@@ -702,6 +702,80 @@ export interface CollectResult extends PageElements {
   before: number;
 }
 
+// ---------------------------------------------------------------------------
+// 定位候选（非正式层：`pages/{page_key}/candidates.json`）
+// ---------------------------------------------------------------------------
+//
+// ★ 为什么要有这组类型：候选**不再只活在内存里**。采集那一刻算出来的
+//   `locatorCandidates()` 结果会上报落盘，之后已保存行也能读到同一批候选 ——
+//   而在此之前，已保存行的候选是"按当前快照现算"的（`Pages.tsx` 的
+//   `savedCandidates`），元素一旦不在这一屏就什么都看不见。
+//
+// ★ 字段名与 `lib/locator.ts` 的 `LocatorCandidate` **逐字一致**（`locator` /
+//   `confidence` / `basis` / `why`）。这里重复声明而不是 import 那个接口，
+//   是因为那个接口属于"浏览器里现算"的领域类型，而这一组是**线上契约**
+//   （后端 `CandidateBody` 与之逐字段对应）—— 两者可以独立演进，但字段名
+//   必须相同，否则同一批数据在两条路径上会变成两种形状。
+
+/** 一条定位候选的线上形状（= `LocatorCandidate`）。 */
+export interface CandidateItem {
+  locator: string;
+  confidence: number;
+  basis: string;
+  why: string;
+}
+
+/** 上报里的一项：一个元素（按**身份 selector** 索引）的候选集合。 */
+export interface CandidateElement {
+  /**
+   * 身份 selector（`stableSelector()` 的结果）。
+   *
+   * ★ 它与 `locators.json` 里那条标注的 `selector` 是**同一个字符串**，所以
+   *   "采集前算的候选"和"保存后读到的候选"能配上，不需要靠文本或位置去猜。
+   */
+  selector: string;
+  tag: string;
+  text: string;
+  candidates: CandidateItem[];
+}
+
+export interface CandidatesPutBody {
+  /** 这批候选属于哪一份快照。必填：换一屏就是另一组候选。 */
+  archive_key: string;
+  /** 只有 `collect`（前端上报）；`recompute` 由服务端自己写。 */
+  source?: "collect";
+  elements: CandidateElement[];
+}
+
+export interface CandidatesPutResult {
+  page_key: string;
+  archive_key: string;
+  source: string;
+  /** 这次真的写进了多少个元素（去重后的条数）。 */
+  stored: number;
+  revision: number;
+  saved_at: string;
+}
+
+/** `GET /api/pages/{pk}/candidates?archive_key=` 的响应。 */
+export interface CandidatesPartition {
+  page_key: string;
+  archive_key: string;
+  /**
+   * `cached`（磁盘上有）| `recompute`（这次现算并写回）。
+   *
+   * ★ 要能区分：`cached` 可能是前端上报的那份（人当时看到的），也可能是上次
+   *   复算的；`partition_source` 进一步说明是 `collect` 还是 `recompute`。
+   */
+  source: string;
+  generated_at: string;
+  partition_source: string;
+  by_selector: Record<
+    string,
+    { tag: string; text: string; candidates: CandidateItem[] }
+  >;
+}
+
 /**
  * 一条定位在一份快照上的**检测结论**。
  *
