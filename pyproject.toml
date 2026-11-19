@@ -1,0 +1,55 @@
+[project]
+name = "traceview"
+version = "0.1.0"
+description = "Playwright trace 解析、切块标注与 AI 定位"
+#: 与 `python --version` 实测一致（miniconda 3.13.5）。
+#: ★ 不写 `>=3.14`：`uv run` 在没有 pyproject 时默认抓 3.14，而项目所有测试
+#:   历来跑在 3.13 上。固定到 3.13 让"本地绿的"与"CI 绿的"是同一件事。
+requires-python = ">=3.13,<3.14"
+
+#: 运行期依赖（从 `traceview/` 的 AST 扫描得出，逐个确认过确实被 import）。
+#: ★ 用 `>=` 而不是 `==`：这是应用不是库，锁版本交给 `uv.lock`，
+#:   写死等于每次升级都要改两份。
+dependencies = [
+    "fastapi>=0.138",
+    "starlette>=1.3",
+    "uvicorn>=0.49",
+    "pydantic>=2.12",
+    "httpx>=0.28",
+    "lxml>=5.4",
+    "cssselect>=1.3",
+    "pillow>=12.0",
+    "playwright>=1.56",
+    "mcp>=2.1",
+    "python-multipart>=0.0.32",
+]
+
+[project.optional-dependencies]
+#: 测试与质量门禁。这里**必须**固定 ruff 的精确版本 ——
+#: 同一份代码在不同 ruff 版本下报的数量不同（实测 344 vs 348），
+#: 而"新增文件 0 违规"这条门禁只有在版本固定的前提下才有意义。
+dev = [
+    "pytest>=9.0",
+    "mypy>=1.13",
+    "ruff==0.17.5",
+]
+
+[tool.uv]
+#: 不把项目本身装成包：它是一个应用，`pythonpath=.`（见 pytest.ini）
+#: 已经让 `import traceview` 可用。装成 editable 会多一层 finder，
+#: 并在 `uv sync` 时触发构建后端解析 —— 对本项目没有收益。
+package = false
+
+[tool.ruff]
+#: ★ 与 `ruff.toml` 的关系：`ruff.toml` 是**权威配置**（规则集、排除、行宽）。
+#:   这里不重复写一遍，否则两处会漂移，而"哪份生效"取决于 ruff 的查找顺序
+#:   （`ruff.toml` 优先于 `pyproject.toml` 的 `[tool.ruff]`）。
+#:   本节只留一个 `line-length` 让 IDE/编辑器在没读到 `ruff.toml` 时也不至于
+#:   用 88 去标红 —— 但如果两处不一致，以 `ruff.toml` 为准。
+line-length = 120
+
+[tool.mypy]
+#: 与 README / 门禁命令一致：`mypy traceview --ignore-missing-imports`。
+ignore_missing_imports = true
+#: ★ 不开启 strict：存量 18 个 error 是明确豁免的基线（见 progress.md），
+#:   开 strict 会让数字从 18 跳到几百，"有没有新增"这个判据当场失效。

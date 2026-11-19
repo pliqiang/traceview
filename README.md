@@ -43,6 +43,9 @@ rebuild/
 ```bash
 cd rebuild
 
+# 首次：建 .venv 并装依赖（含测试与质量门禁）
+uv sync --python 3.13 --extra dev
+
 # 测试（纯单元，无 DB / 无 zip 依赖）
 uv run pytest -q
 
@@ -55,6 +58,30 @@ uv run python -m traceview.parse ../V2/traces/uploads/<xxx>.zip
 # 起服务（9411，与旧系统 9400 不冲突）
 uv run uvicorn traceview.app:app --port 9411
 ```
+
+> **为什么必须 `uv sync` 一次**：`pyproject.toml` 固定了 `ruff==0.17.5` 与
+> `requires-python = ">=3.13,<3.14"`。没有这一步，`uv run` 会退回**系统
+> Python**（实测是 conda 的 3.13.5），于是"本机绿的"和"CI 绿的"可能不是同一套
+> 依赖。ruff 尤其致命：同一份代码在不同版本下报的数量不同（实测 0.15.5 报 348、
+> 0.17.5 报 342），而"新增文件 0 违规"这条门禁只有在版本固定的前提下才成立。
+
+### 质量门禁
+
+```bash
+# 新增/改动的文件必须 0 违规（这是本项目的口径，不是"全仓 0 违规"）
+uv run ruff check <本次改动的文件>
+
+# 基线固定的两条
+uv run mypy traceview          # 18 errors = 基线，不许涨
+uv run pytest -q               # 不许比基线少
+
+cd frontend && npx tsc --noEmit && npm run build
+```
+
+`ruff check .` 会**永远红**（存量 342 项，长期豁免）——那是基线不是回归。
+判断"有没有新增"请用 `git worktree` 在改动前的 commit 上跑同一条命令，**比差值**，
+不要把绝对数字写进任何文档（它会随依赖升级而变）。
+
 
 数据根默认落在 `rebuild/traceview_data/`，可用 `TRACE_DATA_ROOT` 覆盖。
 

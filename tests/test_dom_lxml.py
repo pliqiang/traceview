@@ -323,9 +323,33 @@ def test_css_returns_empty_list_when_nothing_matches(small_tree: DomTree) -> Non
 
 
 def test_css_returns_none_for_bad_syntax(small_tree: DomTree) -> None:
-    """契约：语法不支持 → ``None``。"""
-    for selector in ("div[", "div:", "]", "div[title=t i]"):
+    """契约：语法不支持 → ``None``。
+
+    ★ 用例里**不要放** ``div[title=t i]``：它在 `cssselect` 1.3 上抛
+      ``SelectorSyntaxError``（→ ``None``），但在 1.6 上被当作合法的
+      标识符序列、返回 ``[]``（实测；同类里只有这一个被放宽，
+      ``div[title=a b]`` / ``div[1]`` / ``div[title=]`` 仍然报错）。
+      把依赖上游宽松度的写法钉在这里，会让"升级 cssselect"变成"测试红"，
+      而代码的契约（``None`` = 语法不支持）**一个字都没变**。
+    """
+    for selector in ("div[", "div:", "]", "div[title=a b]", "div..x"):
         assert small_tree.css(selector) is None, selector
+
+
+def test_css_known_upstream_drift(small_tree: DomTree) -> None:
+    """记录一处**上游**行为漂移，不当作契约。
+
+    ``cssselect`` 1.3 → 1.6 之间，``div[title=t i]`` 从"语法错误"变成
+    "合法但命中 0"。含义不同（前者是「写法不成立」，后者是「找不到」），
+    而 AI 工具会把这两种判成不同的 ``status``（``invalid_syntax`` vs ``miss``），
+    模型收到的下一步动作也不同。
+
+    ★ 这条**不 assert 具体行为**：断言任一侧都会在下一次升级时红。
+      它的价值是把这件事记在测试文件里 —— 有人发现"同一份 selector 在不同
+      机器上给出不同 status"时，能在这里找到答案。
+    """
+    got = small_tree.css("div[title=t i]")
+    assert got is None or got == [], f"意外行为: {got!r}"
 
 
 def test_xpath_returns_list_or_none(small_tree: DomTree) -> None:

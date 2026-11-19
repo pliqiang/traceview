@@ -30,3 +30,8 @@ _m.txt
 _probe_*.png
 scripts/_probe_*.png
 scripts/_tpl_ui.png
+
+# 虚拟环境（uv sync 生成，≈200MB，按机器/平台不同）
+# ★ 必须忽略：uv sync --extra dev 会在 rebuild/.venv 下装 53 个包，
+#   误提交会让仓库涨几百 MB，而它对别人毫无用处（各人自己 sync 一次即可）。
+.venv/
