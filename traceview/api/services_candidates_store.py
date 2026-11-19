@@ -283,6 +283,17 @@ def clean_partition(
             "candidates": clean_candidates(
                 item.get("candidates"), f"elements[{index}]"
             ),
+            # ★ **每条元素**记下它来自哪条路（``collect`` / ``recompute``）。
+            #
+            # 为什么不能只靠分区级的 ``source``：分区会把两条路**合并**
+            # （``write_partition(merge=True)`` 让前端上报并入已有分区）。
+            # 合并后 ``source`` 只能记"最后一次写入来自哪条路"，于是同一分区里
+            # 早先那条元素的来源就丢了 —— 而 P3 要回答的正是"这一条是哪来的"。
+            #
+            # ★ 这是**非正式层**的新增字段，不影响 ``locators.json``，
+            #   也不影响 ``get_page``；老文件里没有它 → 读侧按"未知"处理
+            #   （不猜，见 ``normalize_partition``）。
+            "source": source,
         }
 
     return {
@@ -461,6 +472,14 @@ def normalize_partition(part: Any) -> dict | None:
             "tag": entry.get("tag") if isinstance(entry.get("tag"), str) else "",
             "text": entry.get("text") if isinstance(entry.get("text"), str) else "",
             "candidates": rows,
+            # ★ 元素级来源（``collect`` / ``recompute``）。没写过的老文件 →
+            #   空串，表示"这条记录的来源未知"。**不按分区 source 回填**：
+            #   合并过的分区里，分区 source 只能代表最后一次写入，
+            #   用它回填会把早先那条错标成后来的来源 —— 那比"未知"更糟，
+            #   因为调用方无法从"错标"里看出来。
+            "source": entry.get("source")
+            if isinstance(entry.get("source"), str) and entry.get("source") in SOURCES
+            else "",
         }
 
     return {

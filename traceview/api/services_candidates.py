@@ -246,24 +246,70 @@ def ensure_candidates(page_key: str, archive_key: str) -> dict:
     ★ ``archive_key`` 为空时**不猜**"最新归档"：候选是"这一屏上这个元素的写法"，
       换一屏就是另一组。猜一个会让调用方拿到一批与自己问的快照无关的候选，
       而且看起来完全正常。路由层负责把"留空"翻译成一个明确的 key。
+
+    ★ 并发：**双重检查 + per-archive 复算锁**（这是实测修过的缺陷）
+    ===============================================================
+    原实现是"读缓存 → 没有就算 → 写回"，**计算过程无锁**。6 个线程同时读同一
+    未缓存归档时，6 个都发现缓存为空，于是**各算一遍**：单次 1.86 秒 × 6 线程
+    互相争抢 GIL → 实测总耗时 **11.2 秒**（`write_partition` 里的 `page_lock`
+    只保护写入，不保护计算 —— 这就是 cache stampede）。
+
+    现在的顺序：
+
+    1. **快路径**：先不加锁读一次缓存。命中就直接返回（绝大多数调用走这条，
+       零额外开销，也不会有锁竞争）。
+    2. **慢路径**：取 ``compute_lock(page_key, archive_key)``，然后**再读一次**
+       缓存（双重检查）。若已经被别的线程填好 → 直接返回 ``source="cached"``。
+    3. 仍然没有才真算，算完写回。
+
+    ★ 第 2 步的"再读一次"是**整个修复的关键**，不是冗余：只在锁外读一次的话，
+      等锁的 N-1 个线程依次拿到锁后仍然各自计算（它们手里的判断来自进锁**之前**），
+      于是从"同时算"变成"排队算"—— 单次耗时不变、总耗时也不变，而更糟
+      （本来能并行等待，现在串行占着 CPU）。
+
+    ★ 锁粒度是 ``(page_key, archive_key)`` 而不是整页：复算一份 193 元素的归档
+      要 1.9 秒，同页其它归档的读取不该被它阻塞（见 ``locks.compute_lock``）。
+    """
+    cached = _read_cached(page_key, archive_key)
+    if cached is not None:
+        return cached
+
+    # ★ 慢路径：只有真需要算的线程才付锁的代价
+    from traceview.api import locks
+
+    with locks.compute_lock(page_key, archive_key):
+        # ★ 双重检查：等锁期间别人可能已经算完并写回了。没有这一次重读，
+        #   这里就会变成"排队各算一遍"（见 docstring 最后一段）。
+        cached = _read_cached(page_key, archive_key)
+        if cached is not None:
+            return cached
+
+        computed = compute_partition(page_key, archive_key)
+        # ★ 写回就算"这个归档算过了"，即使是空分区 —— 否则每次读都会重算一遍
+        #   （一页 75 条标注 ≈ 几秒），而"这个归档里的元素都不在这一屏"是稳定结论。
+        store.write_partition(page_key, archive_key, computed)
+        return {"partition": computed, "source": "recompute", "bad_partition": False}
+
+
+def _read_cached(page_key: str, archive_key: str) -> dict | None:
+    """读磁盘上那份分区并归一；没有 → ``None``。
+
+    ★ 抽出来是为了让"快路径"和"双重检查"用**同一段判据**。两处各写一遍
+      必然出现"快路径认为是缓存命中、锁内却认为没有"这类分歧 —— 那种分歧
+      只会在并发下暴露，而且表现为"锁没生效"，极难查。
     """
     raw = store.read_candidates(page_key)["by_archive"].get(archive_key)
-    if raw is not None:
-        usable = store.partition_is_usable(raw)
-        part = store.normalize_partition(raw)
-        return {
-            "partition": part or {"generated_at": "", "source": "", "by_selector": {}},
-            "source": "cached",
-            # 只有"分区在、但结构坏了"才算 bad；分区是 dict 且 by_selector 是
-            # dict 时即便某几条被丢弃也不算（那是局部降级，不是整体结构错）
-            "bad_partition": not usable,
-        }
-
-    computed = compute_partition(page_key, archive_key)
-    # ★ 写回就算"这个归档算过了"，即使是空分区 —— 否则每次读都会重算一遍
-    #   （一页 75 条标注 ≈ 几秒），而"这个归档里的元素都不在这一屏"是稳定结论。
-    store.write_partition(page_key, archive_key, computed)
-    return {"partition": computed, "source": "recompute", "bad_partition": False}
+    if raw is None:
+        return None
+    usable = store.partition_is_usable(raw)
+    part = store.normalize_partition(raw)
+    return {
+        "partition": part or {"generated_at": "", "source": "", "by_selector": {}},
+        "source": "cached",
+        # 只有"分区在、但结构坏了"才算 bad；分区是 dict 且 by_selector 是
+        # dict 时即便某几条被丢弃也不算（那是局部降级，不是整体结构错）
+        "bad_partition": not usable,
+    }
 
 
 def page_archive_keys(page_key: str) -> list[str]:

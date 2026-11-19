@@ -848,6 +848,15 @@ def _get_region_screenshot(args: dict) -> dict:
 _CANDIDATES_LIMIT_DEFAULT = 40
 _CANDIDATES_LIMIT_MAX = 200
 
+#: ``selectors`` 一次最多点名多少个（用满时与 ``_CANDIDATES_LIMIT_MAX`` 同量级）。
+#:
+#: ★ 为什么点名也必须有闸：点名**忽略** ``limit``（见 ``_get_locator_candidates``
+#:   的说明），如果 selectors 本身不设上限，"忽略 limit"就等于把
+#:   ``_CANDIDATES_LIMIT_MAX`` 这道硬闸整个绕过去了 —— 调用方传 5000 个
+#:   selector 就能拿到 5000 个元素，而那道闸存在的理由（别挤爆上下文）依然成立。
+#:   所以闸住"一次能问多少"，而不是"能回多少"。
+_CANDIDATES_SELECTORS_MAX = 200
+
 
 def _best_candidate(candidates: list[dict]) -> dict | None:
     """置信度最高的一条，方便调用方直接取用。
@@ -891,6 +900,11 @@ def _get_locator_candidates(args: dict) -> dict:
         selectors: list[str] = []
     elif isinstance(selectors_raw, list):
         selectors = [item for item in selectors_raw if isinstance(item, str) and item]
+        if len(selectors) > _CANDIDATES_SELECTORS_MAX:
+            # ★ 超了**明确报错**而不是静默截断：静默截断正是这个工具原本的
+            #   缺陷形状（P2）。报错让调用方自己决定"分两批问"，
+            #   而它一次能问多少是有上限的这件事必须可见。
+            raise _bad("selectors", f"array<string>（最多 {_CANDIDATES_SELECTORS_MAX} 个）")
     else:
         raise _bad("selectors", "array<string>")
     limit = max(0, min(_opt_int(args, "limit", _CANDIDATES_LIMIT_DEFAULT), _CANDIDATES_LIMIT_MAX))
@@ -951,20 +965,64 @@ def _get_locator_candidates(args: dict) -> dict:
             "text": entry.get("text") or "",
             "candidates": candidates,
         }
+        # ★ P3：这一条来自哪条路 —— ``collect``（前端上报）/ ``recompute``
+        #   （服务端复算）/ 空串（老文件没记，来源未知）。
+        #
+        # 为什么需要它：两套键并存是**刻意的**（``docs/locator-candidates.md``
+        # §2.2），代价是同一个元素可能同时以两种键存在，各带一批候选，而
+        # ``best`` 可能不同。调用方查到哪条取决于它手上的键来自哪里
+        # （``locators.json`` → collect 键；``get_page`` 的 ``sel`` → recompute 键）。
+        # 没有这个字段时，它无法判断"我拿到的这条是浏览器当时算的，还是服务端
+        # 刚算的" —— 而两者不一致时该信哪个是它自己要做的判断。
+        #
+        # ★ 用元素级 ``source``（写入时记的），**不用分区级** ``source``：
+        #   分区是合并的，分区 source 只代表最后一次写入。
+        key_kind = entry.get("source") or ""
+        if key_kind:
+            item["key_kind"] = key_kind
         best = _best_candidate(candidates)
         if best is not None:
             item["best"] = best
         elements.append(item)
 
     total = len(wanted) if selectors else len(by_selector)
+
+    # ★ P2：``limit`` 只在**没有点名**时生效。
+    #
+    # 为什么点名时忽略 limit（而不是把被截掉的塞进 missing）
+    # ====================================================
+    # 缺陷形状（实测）：``selectors`` 给 2 个、``limit=1`` →
+    # ``returned=1``、``missing=None``。第二个元素**既没返回、也没进 missing**，
+    # 调用方看到 "returned=1, missing=None" 会认为"我只问到一个存在的元素"，
+    # 于是以为那个元素没有候选 —— 而它其实有。模型会转而猜或放弃。
+    #
+    # 两条路里选"忽略 limit"：
+    # - ``limit`` 的本意是"别挤爆上下文"（``MAX_ELEMENTS_PER_PUT = 512`` 意味着一页
+    #   可能有几百个元素）。而**点名是数量可控的**：调用方自己列的清单，
+    #   且现在有 ``_CANDIDATES_SELECTORS_MAX`` 这道闸兜住，上限与 limit 的上限同量级。
+    #   所以"点名"场景下没有需要防的膨胀。
+    # - 复用 ``missing`` 表达"截断"会**污染它的语义**：``missing`` 现在专指
+    #   "这个 selector 求不到"（元素不在这一屏 / 没上报过）。把"求得到但没返回"
+    #   混进去，调用方就分不清"没有候选"和"有候选但这次没给我"—— 而这两者的
+    #   下一步动作完全相反（前者该重采，后者该调大 limit）。
+    # - 加 ``truncated`` 字段也不如直接不截断：调用方为了拿到已经点名要的东西，
+    #   还得再发一次请求，而那次请求的结果与第一次拼起来才是完整答案。
+    #
+    # 不点名时照旧截断：那时调用方没有明确清单，"前 N 个"是它唯一能预期的语义。
+    #
+    # ★ 写成三元表达式（ruff SIM108 的建议）：这里两个分支都只是选一个值，
+    #   没有副作用，用 if/else 块反而把"两个分支语义对等"这件事写散了 ——
+    #   而这正是本条修复的要点（点名 vs 不点名只是选取规则不同，不是两种流程）。
+    page = elements if selectors else elements[:limit]
+
     out: dict = {
         "page_key": page_key,
         "archive_key": archive_key,
         "source": result["source"],
         "generated_at": part.get("generated_at") or "",
-        "returned": min(len(elements), limit),
+        "returned": len(page),
         "total": total,
-        "elements": elements[:limit],
+        "elements": page,
     }
     if missing:
         out["missing"] = missing[:50]

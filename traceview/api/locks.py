@@ -77,6 +77,64 @@ def reset_locks() -> None:
     """
     with _LOCKS_GUARD:
         _LOCKS.clear()
+        _COMPUTE_LOCKS.clear()
 
 
-__all__ = ["page_lock", "reset_locks"]
+# ---------------------------------------------------------------------------
+# per-archive 的**复算**锁（与上面的写锁是两件事）
+# ---------------------------------------------------------------------------
+
+#: ``(page_key, archive_key)`` → 复算锁。
+#:
+#: ★ 为什么不能复用 :func:`page_lock`：那把锁是"整页资产互斥"的写锁，
+#:   粒度到页。复算一页里**某一个**归档要 1.9 秒（193 元素），而同一页常有
+#:   多个归档 —— 用页锁会让"读归档 A 的候选"阻塞"读归档 B 的候选"，
+#:   两者毫无关系。复算是纯计算，没有跨归档共享状态，粒度到归档才对。
+#:
+#: ★ 为什么复算需要锁（实测的真实缺陷）
+#: =====================================
+#: ``ensure_candidates`` 原来是"读缓存 → 没有就算 → 写回"，**计算过程无锁**：
+#:
+#:     6 线程同时读同一未缓存归档 → 6 次全量复算 → 总耗时 11.2 秒
+#:     （单次 1.86 秒；6 个线程各算一遍、互相争抢 GIL）
+#:
+#: ``write_partition`` 内部的 ``page_lock`` 只保护**写入**，不保护计算。
+#: 这就是"缓存击穿"（cache stampede）：N 个并发请求同时发现缓存为空，
+#: 于是都去算同一份东西。
+#:
+#: ★ 这是进程内锁：多 worker 部署下每个 worker 仍会各算一次。
+#:   与 :func:`page_lock` 同一条边界（见模块头最后一段）—— 跨进程的正确解是
+#:   换存储（共享缓存 / 分布式锁），不是在这里加一层文件锁。而且这里的代价
+#:   比写冲突小得多：多算几次只是慢，不会丢数据。
+_COMPUTE_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+
+#: 造复算锁的守卫。理由与 ``_LOCKS_GUARD`` 完全相同（两个线程同时第一次
+#: 见到同一个归档时，没有它就会造出两把不同的锁，于是"同一归档只算一次"
+#: 当场失效 —— 而且只在那一次并发里失效）。
+_COMPUTE_LOCKS_GUARD = threading.Lock()
+
+
+def compute_lock(page_key: str, archive_key: str) -> threading.Lock:
+    """取 ``(page_key, archive_key)`` 那把**复算**锁。
+
+    ★ 是 ``Lock`` 不是 ``RLock``：复算路径里没有嵌套二次取锁的调用链
+      （``compute_partition`` 只读视图，不回头调 ``ensure_candidates``）。
+      用 ``Lock`` 能让"意外嵌套"立刻表现为死锁而不是悄悄重入 —— 但既然
+      没有嵌套，两者行为一致；选 ``Lock`` 是因为它表达的约束更强。
+
+    ★ 使用方式必须是「**双重检查**」，不是"整段包起来"：
+      ``ensure_candidates`` 在拿锁**之前**先读过一次缓存（快路径，零开销），
+      拿到锁**之后**必须**再读一次** —— 否则等锁的那 N-1 个线程依次进去后
+      仍然各自算一遍，只是从"同时算"变成"排队算"，总耗时不变而更糟
+      （前面的人算完，后面的人还是不算缓存就开算）。
+    """
+    key = (page_key, archive_key)
+    with _COMPUTE_LOCKS_GUARD:
+        lock = _COMPUTE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _COMPUTE_LOCKS[key] = lock
+        return lock
+
+
+__all__ = ["compute_lock", "page_lock", "reset_locks"]
