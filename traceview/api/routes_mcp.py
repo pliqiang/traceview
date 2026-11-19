@@ -895,11 +895,49 @@ def _get_locator_candidates(args: dict) -> dict:
     if not page_key:
         raise _bad("page_key", "string（必填，取自 list_pages）")
     archive_key = _opt_str(args, "archive_key")
+
+    # ---------------------------------------------------------------------
+    # ``selectors`` 的三种状态必须**分开**（F3/F5 就是混在一起的后果）
+    # ---------------------------------------------------------------------
+    # - **没传**（``None`` / 键不存在）→ 不点名，回该归档全部；
+    # - **显式空清单**（``[]``）→ 调用方说"我要这 0 个"，就该回 0 个。
+    #   旧实现把 ``[]`` 当成"不点名"（``wanted = selectors or list(by_selector)``
+    #   的 ``or`` 让空列表落到右边），于是调用方要 0 个、拿到 40 个；
+    # - **点名**（非空清单）→ 只回这些。
+    #
+    # ★ 这个三态**不能**用 ``selectors or ...`` 表达：``or`` 把"空"和"没给"
+    #   当成同一件事，而那正是 F3/F5 两条缺陷的共同根因。
     selectors_raw = args.get("selectors")
+    named = selectors_raw is not None  # 是否**显式给了** selectors（含空清单）
     if selectors_raw is None:
         selectors: list[str] = []
     elif isinstance(selectors_raw, list):
-        selectors = [item for item in selectors_raw if isinstance(item, str) and item]
+        # ★ 非字符串/空串**明确报错**，不静默过滤（F3）。
+        #
+        # 旧实现是 ``[x for x in raw if isinstance(x, str) and x]`` —— 300 个 dict
+        # 过滤后就成了空列表，于是 ``selectors or list(by_selector)`` 退化成
+        # **回全量**：调用方问的是 300 个自己给的东西，拿回的是 40 个它没问的元素。
+        # 这与 P2 立的"不许静默改写调用方意图"是同一条原则 —— P2 那一侧做对了，
+        # 这里漏了。
+        bad_items = [
+            index
+            for index, item in enumerate(selectors_raw)
+            if not isinstance(item, str) or not item
+        ]
+        if bad_items:
+            raise _bad(
+                "selectors",
+                f"array<string>（第 {bad_items[0]} 项不是非空字符串；"
+                f"共 {len(bad_items)} 项非法）",
+            )
+        # ★ **保序去重**（F1）：上限的意义是"别把响应撑爆"，而去重前数条数
+        #   会让"同一个 selector 重复 200 次"通过检查、最后撑出 200 条一样的元素
+        #   （实测 111.5 KB vs 9.9 KB）。去重后只是 1 个元素，本来就该只回 1 条。
+        #   ``dict.fromkeys`` 保序，而顺序语义是"页面从上到下"（不能换成 set）。
+        #
+        #   ★ 去重必须在下限检查**之前**：否则光是"重复 200 次"就能拒绝一个
+        #     实际只有 1 个问题的请求，那等于用错误的方式挡住了错误的输入。
+        selectors = list(dict.fromkeys(selectors_raw))
         if len(selectors) > _CANDIDATES_SELECTORS_MAX:
             # ★ 超了**明确报错**而不是静默截断：静默截断正是这个工具原本的
             #   缺陷形状（P2）。报错让调用方自己决定"分两批问"，
@@ -948,7 +986,11 @@ def _get_locator_candidates(args: dict) -> dict:
     # ★ 保序：``by_selector`` 的键顺序就是"写入时的顺序"，而那就是前端采集/复算
     #   时元素的文档序。用 ``sorted()`` 会把它变成字典序 —— 调用方按顺序读
     #   "页面从上到下的元素"这件事会静默失效。
-    wanted = selectors or list(by_selector)
+    #
+    # ★ 用 ``named`` 而不是 ``selectors or ...``：后者把"显式空清单"与"没传"
+    #   当成同一件事（F5：调用方要 0 个、拿到 40 个）。三态的判据在函数开头
+    #   已经算好，这里只消费它。
+    wanted = selectors if named else list(by_selector)
     elements: list[dict] = []
     missing: list[str] = []
     for selector in wanted:
@@ -985,7 +1027,9 @@ def _get_locator_candidates(args: dict) -> dict:
             item["best"] = best
         elements.append(item)
 
-    total = len(wanted) if selectors else len(by_selector)
+    # ★ 用 ``named`` 而非 ``selectors``：显式空清单时 ``total`` 应当是 0
+    #   （"你问了 0 个"），而不是整份分区的条数。
+    total = len(wanted) if named else len(by_selector)
 
     # ★ P2：``limit`` 只在**没有点名**时生效。
     #
@@ -1013,7 +1057,7 @@ def _get_locator_candidates(args: dict) -> dict:
     # ★ 写成三元表达式（ruff SIM108 的建议）：这里两个分支都只是选一个值，
     #   没有副作用，用 if/else 块反而把"两个分支语义对等"这件事写散了 ——
     #   而这正是本条修复的要点（点名 vs 不点名只是选取规则不同，不是两种流程）。
-    page = elements if selectors else elements[:limit]
+    page = elements if named else elements[:limit]
 
     out: dict = {
         "page_key": page_key,
@@ -1025,7 +1069,18 @@ def _get_locator_candidates(args: dict) -> dict:
         "elements": page,
     }
     if missing:
-        out["missing"] = missing[:50]
+        # ★ **回全量**，不截断（F2）。
+        #
+        # 原来只回前 50 条但 ``missing_count`` 给全量，于是点名 130 个
+        # （50 存在 + 80 不存在）时，有 30 个 selector **既不在 elements 也不在
+        # missing 列表**里。这本身不算静默丢失（``missing_count`` 说得出总数，
+        # 调用方手上有清单也能算差集），但"清单被截一半、计数却是全量"是两个
+        # 口径混在一起，调用方要自己推。
+        #
+        # 现在能放心回全量：``selectors`` 有 ``_CANDIDATES_SELECTORS_MAX = 200``
+        # 兜住，所以最多 200 条字符串，体积可控。而"回全量"让 ``missing``
+        # 与 ``missing_count`` 严格一致 —— 一个口径，不用推。
+        out["missing"] = missing
         out["missing_count"] = len(missing)
     if bad_partition:
         # ★ 优先于下面的 no_view / no_elements：先告诉调用方"数据本身坏了"，

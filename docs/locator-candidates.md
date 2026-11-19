@@ -96,11 +96,28 @@ pages/{page_key}/candidates.json    候选的非正式层（by_archive → by_se
 
 为了能分辨，`get_locator_candidates` 的每条元素带 `key_kind`：
 
-| `key_kind` | 含义 | 键的形态 |
+| `key_kind` | 含义 | **来源 / 写入路径** |
 |---|---|---|
-| `collect` | 前端采集时浏览器里真实算出来的 | `stableSelector()`，与 `locators.json` 同串 |
-| `recompute` | 服务端在当前归档上算出来的 | 冻结视图的 `elements[].sel`，与 `get_page` 同串 |
+| `collect` | 前端采集时浏览器里真实算出来的 | 走 `POST /api/pages/{pk}/candidates` 上报写入 |
+| `recompute` | 服务端在当前归档上算出来的 | 走 `GET /api/.../candidates` 或 MCP 工具的复算回写 |
 | （缺省/空） | 老文件没记来源 | —— |
+
+> **`key_kind` 记的是「写入路径」，不是「键的形态」。** 这两者在实践中通常
+> 重合，但**不是**同一件事，别按前者去推后者。
+>
+> - **实践约定（通常成立）**：`collect` 的键是 `stableSelector()` 的结果、
+>   与 `locators.json` 的 `selector` 同串；`recompute` 的键是冻结视图的
+>   `elements[].sel`、与 `get_page` / `get_view` 同串。
+> - **什么情况下不重合**：`source` 由**写入方**声明，不由键的字符串形态推断。
+>   如果一个 view-sel 形态的键（例如 `#first-loading`）走了 `collect` 上报路径，
+>   它的 `key_kind` 就是 `collect` —— 尽管它看起来像 `recompute` 键。
+>   `#first-loading` 这种"没有空格/引号/属性"的简单 id 在两套生成器下**恰好
+>   产出同一个字符串**，所以这条路径是可达的（实测反例）。
+>
+> ★ 因此：**要判断键属于哪套，看的是它从哪得到**（`locators.json` → collect 键；
+> `get_page` 的 `sel` → recompute 键），而不是看 `key_kind`。
+> `key_kind` 回答的是"这条记录是谁写的"，那对判断可信度有用（浏览器当时算的 vs
+> 服务端现在算的），但对判断键的形态没帮助。
 
 > 为什么 `key_kind` 用**元素级**来源而不是分区级 `source`：分区是合并的
 > （前端上报会并入已有分区），分区 `source` 只代表**最后一次写入**，
