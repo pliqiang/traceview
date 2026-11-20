@@ -34,13 +34,29 @@ from fastapi import HTTPException
 
 from traceview.api import services_locators, services_regions
 from traceview.api.locks import page_lock
+
+# ★ ``SHOT_VERSION`` 的**唯一来源**是 :mod:`traceview.api.services_shot`
+#   （那里有完整语义注释：「渲染器升级 → SHOT_VERSION 变 → 全部失效并重出，
+#   不做"永远有效的假缓存"」）。这里 import 而不是再定义一份。
+#
+# 为什么必须单一来源：这个值参与截图**缓存键**
+# ``hash8 = sha1(box|viewport|scroll|SHOT_VERSION)[:8]``。两份各自定义时，
+# 改一处忘另一处会让同一个框算出两个缓存键 —— 或者更糟：**该失效的没失效**
+# （旧渲染器出的图被当成今天这套会产出的东西，那是一个会说谎的缓存）。
+#
+# ★ 这个 import 不会成环：``services_shot`` 只依赖 ``traceview.store.layout``，
+#   **不** import ``services_pages``（全仓只有 ``tests/test_shot.py`` 引用它）。
+#   而 :mod:`traceview.api.locks` 当初搬出去，正是因为 ``services_locators`` /
+#   ``services_regions`` 会反过来用 ``services_pages`` —— 那才是真环。
+#
+# ★ 保留 ``services_pages.SHOT_VERSION`` 这个**对外名字**（在 ``__all__`` 里）：
+#   按这个名字引用的地方不该因为"实现搬家"而断掉。
+from traceview.api.services_shot import SHOT_VERSION
 from traceview.model import NotFound
 from traceview.parse.network import split_page_url
 from traceview.store import layout
 
 PAGES_VERSION = "page/1"
-
-SHOT_VERSION = "shot/1"
 
 #: 同一页面的读改写串行化。**实现已搬到** :mod:`traceview.api.locks`
 #: —— ``services_pages`` 顶层反向 import 了 ``services_locators`` /

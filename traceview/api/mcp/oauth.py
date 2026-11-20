@@ -271,7 +271,27 @@ class TraceOAuthProvider(OAuthAuthorizationServerProvider):
     # -- 校验 / 撤销 --------------------------------------------------------
 
     async def load_access_token(self, token: str) -> AccessToken | None:
-        """Bearer 校验。**这里同时认默认身份**，所以两套凭据只有一条路径。"""
+        """Bearer 校验。**这里同时认默认身份**，所以两套凭据只有一条路径。
+
+        ★ ``resource`` 必须填（``self._resource``）：它是
+          ``AuthSettings.validate_token_resource=True`` 的**前提**。库会拿它
+          与 ``resource_server_url`` 比对，不填就等于"这个 token 不知道是
+          给谁的" → 一律拒绝（实测：不填时默认身份、自动生成、OAuth 签发的
+          token **全部 401**，12 个 MCP 测试同时红）。
+
+        ★ 为什么可以无条件填成本服务的 endpoint：本服务同时是 AS 和 RS
+          （``TraceOAuthProvider`` 既发 token 又在这里校验），单实例部署下
+          audience 恒等于自己 —— 不存在"签给别人"的 token。这与
+          ``validate_token_resource=True`` 的语义完全一致，不是绕过它。
+
+        ★ 为什么不是干脆传 ``validate_token_resource=False``：那会让
+          "别的 resource 的 token"被接受。现在不存在这种 token，但把"不校验"
+          写成显式配置，等于给未来的误用留了一个看起来合理的选项。
+          正确的做法是"校验 + 诚实地填上真实 audience"，也就是这里。
+        """
+        # ★ 三个分支都带 ``resource``：漏掉任何一个，那条路径就会 401。
+        #   抽成一个常量避免写三遍时漏一处（这正是本函数的错误曾经的样子）。
+        resource = self.settings.mcp_endpoint
         if self.settings.mcp_default_token and mcp_registry.matches_default_token(
             token, preferred=self.settings.mcp_default_token
         ):
@@ -279,6 +299,7 @@ class TraceOAuthProvider(OAuthAuthorizationServerProvider):
                 token=token,
                 client_id=DEFAULT_CLIENT_ID,
                 scopes=mcp_registry.default_token_scopes(preferred=self.settings.mcp_default_token),
+                resource=resource,
             )
         if mcp_registry.matches_default_token(token):
             # 库里那条自动生成的（环境变量没配时）
@@ -286,6 +307,7 @@ class TraceOAuthProvider(OAuthAuthorizationServerProvider):
                 token=token,
                 client_id=DEFAULT_CLIENT_ID,
                 scopes=mcp_registry.default_token_scopes(),
+                resource=resource,
             )
         row = oauth_store.load_token(token)
         if row is None or row["kind"] != "access":
@@ -295,6 +317,7 @@ class TraceOAuthProvider(OAuthAuthorizationServerProvider):
             client_id=row["client_id"],
             scopes=row["scopes"],
             expires_at=row["expires_at"],
+            resource=resource,
         )
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
@@ -492,6 +515,29 @@ def _build(settings: Settings) -> McpApp:
             issuer_url=settings.mcp_public_url,
             resource_server_url=settings.mcp_endpoint,
             required_scopes=None,
+            # ★ 显式打开 audience 校验，**不依赖库的默认值**。
+            #
+            # ★★ 这个开关**不是**"当前不改变行为"，它要求
+            #    ``load_access_token`` 返回的 ``AccessToken.resource`` 非空
+            #    （否则库拿什么与 ``resource_server_url`` 比？）。实测：
+            #    只加这一行、不给 AccessToken 填 ``resource``，
+            #    **全部 token 都 401** —— 12 个 MCP 测试同时红
+            #    （默认身份 / 自动生成 / OAuth 签发三条路径全中）。
+            #    所以本开关与 ``load_access_token`` 里的 ``resource=`` 是
+            #    **一对**，改一个必须改另一个。
+            #
+            # 为什么要显式写（而不是留着 None）：
+            # 1. ``mcp`` 3.0 会把这个默认值改成 True。不显式写的话，升级当天会
+            #    **突然开始拒绝 token**，现象是"所有请求 401"，而很难第一时间
+            #    联想到是这个字段的默认值变了。显式写死让升级前后行为一致
+            #    （且因为上面那条配套已就位，现在就是真校验，不是空转）。
+            # 2. 将来若有第二个服务共用这套 token，缺口就成真 —— 那时本行已经
+            #    在校验，不需要再"发现"一次。
+            #
+            # ★ 为什么不是 False：False 会让"别的 resource 的 token"被接受。
+            #   现在不存在这种 token，但把"不安全"写成显式配置，等于给未来的
+            #   误用留了一个看起来合理的选项。
+            validate_token_resource=True,
             client_registration_options=ClientRegistrationOptions(
                 enabled=True,
                 # ★ 故意为 None：档位在数据库里，静态列表必然漂移
