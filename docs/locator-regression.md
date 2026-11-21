@@ -151,9 +151,10 @@ findIn                    找不到就递归进子 iframe
 | `services_locator_verify` 单测 | **21/21** |
 | `GET /locator-verify` HTTP 层（含真实 DOM 端到端） | **8/8** |
 | MCP `verify_locators`（含与 HTTP 逐字段一致） | **4/4** |
+| **前后端判定一致性对照**（`test_locator_verify_parity.py`） | **28/28** |
 | `tsc --noEmit` | 0 |
 | `npm run build` | 成功 |
-| `pytest` | 1456 passed / 62 skipped |
+| `pytest` | 1485 passed / 62 skipped |
 
 四态边界那批断言覆盖了：`hit` / `multi` / `miss` / `invalid`、`nth` 越界（必须 miss）、XPath、跨帧递归、`internal:control=enter-frame`、空串、非法语法。
 
@@ -230,3 +231,34 @@ XPath —— 实测 `//div` 会被当成 CSS tag 解析后返回 **0 个**，于
 
 所以这一期两边共存，靠 `test_verify_locators_matches_http` 那类断言钉住
 "同一份输入必须给同一份输出"。真要合并时，应当**整份替换**而不是并存。
+
+### 12.5 两份实现的一致性怎么保证
+
+**有一份对照测试**：`tests/test_locator_verify_parity.py`。
+
+它把同一批 selector 用**同一份 DOM** 在两边各跑一遍，逐条比 `state` 与
+`count`。前端那半是真浏览器里跑（Playwright 打开页面，把
+`parsePlaywrightSelector` + `countIn` + 判定按 TS 源码 1:1 搬进 `evaluate`），
+不是用 Python 重写一遍 —— 重写等于多一份要维护的副本，漂移的目标会从
+"TS vs Python" 变成 "TS vs 重述版 Python"。
+
+**它真的能抓回归**（实测）：把本轮的两个修复回退掉，28 条里红了 27 条。
+
+审查时发现并修掉的**真实不一致**：
+
+| 差异 | 修法 |
+|---|---|
+| `nth` 越界时后端 `count` 是 0，前端是"越界前总数" | 新增 `TreeCache.resolve_count` 带出总数 |
+| 后端不认 `css=` 前缀 → `css=#uniq` 被当 CSS 求值失败 → 误报 `miss` | `_split_nth` 补 `css=` 剥离 |
+
+**刻意保留的不一致**（写在测试的 `KNOWN_DIFF` 里，防下一个人当 bug 再"修"一遍）：
+
+| selector | 为什么不统一 |
+|---|---|
+| `div[[` | 前端有语法预检 → `invalid`；后端 `dom_match` 内部吞掉解析失败 → `miss`。两边都是**既有行为**，为一条畸形写法改 418 行无测试的实现不划算 |
+| `(/html/body/div)[1]` | 合法 XPath，后端 lxml 能求值（`hit`）；前端预检在浏览器 XPath 实现上抛错 → `invalid`。**后端更正确**，但真实数据里从未出现 |
+| `div >> internal:control=enter-frame >> span` | 跨帧：前端递归进 iframe，后端没有跨帧求值器 → `invalid`。这是**能力差异** |
+| `div >> nth=0 >> span` | 合法 Playwright 链，后端只消费末尾 `nth`，多段链一律 `invalid`。真实数据里没有这种写法 |
+
+改任一边时，`test_known_diffs_are_documented_not_bugs` 会强制你解释新增的差异
+（数量上限 + 原因长度下限），不让清单悄悄变长。

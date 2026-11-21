@@ -230,13 +230,13 @@ def verify(
     for item in rows_in:
         sel = item["selector"]
         if base_ready:
-            base_status, base_nodes = base_cache.resolve(base_archive, sel)
+            base_status, base_hits, _ = base_cache.resolve_count(base_archive, sel)
         else:
-            base_status, base_nodes = "unsupported", []
+            base_status, base_hits = "unsupported", 0
         if head_ready:
-            head_status, head_nodes = head_cache.resolve(head_archive, sel)
+            head_status, head_hits, _ = head_cache.resolve_count(head_archive, sel)
         else:
-            head_status, head_nodes = "unsupported", []
+            head_status, head_hits = "unsupported", 0
 
         base_state = _to_state(base_status)
         head_state = _to_state(head_status)
@@ -248,8 +248,11 @@ def verify(
                 "text": item["text"],
                 "base": base_state,
                 "head": head_state,
-                "base_hits": len(base_nodes),
-                "head_hits": len(head_nodes),
+                # ★ 与前端 `verifyLocators` 的 `count` **同义**：`nth` 越界时给的是
+                #   「越界前有多少个」，不是 0。界面上"元素从 3 个变成 2 个"这句话
+                #   就靠这个数（见 `TreeCache.resolve_count` 的注释）。
+                "base_hits": base_hits,
+                "head_hits": head_hits,
                 "verdict": _verdict(base_state, head_state),
             }
         )

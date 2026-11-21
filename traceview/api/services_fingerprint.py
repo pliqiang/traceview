@@ -90,6 +90,13 @@ def _split_nth(selector: str) -> tuple[str, str, int | None] | None:
     low = expr.lower()
     if low.startswith("xpath="):
         return "xpath", expr[6:], nth
+    if low.startswith("css="):
+        # ``css=`` 是 Playwright 的显式 CSS 前缀（与 ``xpath=`` 对称）。
+        # ★ 不剥会把 ``css=#uniq`` 整串交给 CSS 求值器，而它不是合法 CSS →
+        #   求值失败 → 报 ``miss``。那是个**静默错误**：一个完全合法的写法
+        #   被判成"元素没了"。前端 ``parsePlaywrightSelector`` 一直有这一步，
+        #   后端这次才补齐（见 tests/test_locator_verify_parity.py）。
+        return "css", expr[4:], nth
     if expr.startswith(("//", "(/", "..")):
         return "xpath", expr, nth
     if low.startswith(("count(", "boolean(", "string(", "number(", "concat(", "normalize-space(")):
@@ -274,6 +281,57 @@ class TreeCache:
             # 两者都该报 miss —— 越界说明元素个数变了，那正是要报的结论。
             return "miss", []
         return ("hit" if len(hits) == 1 else "multi"), hits
+
+    def resolve_count(
+        self, archive_key: str, selector: str
+    ) -> tuple[str, int, list[dom_match.DomNode]]:
+        """求值并**同时给出「越界前有多少个」**——``(status, count, nodes)``。
+
+        与 :meth:`resolve` 的区别只有 ``nth`` 越界那一种情况：
+
+        ====================  ==================  ======================
+        情况                   ``resolve``          ``resolve_count``
+        ====================  ==================  ======================
+        ``nth`` 在范围内       ``hit, [node]``      ``hit, 1, [node]``
+        ``nth`` 越界           ``miss, []``         ``miss, N, []``
+        无 ``nth``、命中 N 个   ``multi, nodes``     ``multi, N, nodes``
+        ====================  ==================  ======================
+
+        ★ 为什么要多这一个方法：界面要能说「元素从 3 个变成 2 个」，
+          而 ``resolve`` 的 ``(status, nodes)`` 契约下越界时 ``nodes`` 是空，
+          那个 N 就丢了 —— 用户只看到"找不到"，看不到"少了一个"。
+          前端 ``verifyLocators`` 一直带着这个 N（``count`` 字段）。
+
+        ★ 为什么不改 ``resolve`` 的返回值：它有 4 个调用方（``liveness`` /
+          指纹补算 / ``build``），改签名等于动一个被 30+ 测试锁着的契约。
+          新增方法把差异**限制在需要它的地方**。
+        """
+        status, nodes = self.resolve(archive_key, selector)
+        if status != "miss":
+            return status, len(nodes), nodes
+
+        # miss：要区分「nth 越界」与「本来就没有」——只有前者能给出总数
+        split = _split_nth(selector)
+        if split is None:
+            return "miss", 0, []
+        engine, expr, nth = split
+        if nth is None:
+            return "miss", 0, []
+        total = self._count_all(archive_key, engine, expr)
+        return "miss", total, []
+
+    def _count_all(self, archive_key: str, engine: str, expr: str) -> int:
+        """``expr`` 在该归档上一共有多少个命中（忽略 ``nth``）。"""
+        if engine == "xpath":
+            tree = self._dom_tree(archive_key)
+            if tree is None:
+                return 0
+            hits = tree.xpath(expr)
+            return len(hits) if hits else 0
+        hits = dom_match.match_dom_css_all(
+            expr, self._raw[archive_key], nodes=self._trees[archive_key]
+        )
+        return len(hits) if hits else 0
 
     def _resolve_xpath(
         self, archive_key: str, expr: str, nth: int | None
