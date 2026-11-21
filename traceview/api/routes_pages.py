@@ -51,6 +51,7 @@ from traceview.api import (
     services_candidates_store,
     services_diff,
     services_liveness,
+    services_locator_verify,
     services_locators,
     services_materialize,
     services_pages,
@@ -310,6 +311,60 @@ def get_page_diff(page_key: str, left: str, right: str):
     _safe(left, "归档")
     _safe(right, "归档")
     return services_diff.compare(page_key, left, right)
+
+
+@router.get("/pages/{page_key}/locator-verify")
+def get_locator_verify(
+    page_key: str,
+    base: str,
+    head: str,
+    source: str = "both",
+    limit: int = 1000,
+):
+    """把**旧屏**的定位拿到**新屏**上验证还匹配得上吗。
+
+    ``base`` 是基准（"改造前"），``head`` 是后来（"改造后"）。两个都必填，
+    理由与 ``/diff`` 完全相同：给默认值必然要猜一个方向，而看反了不报错。
+
+    ``source``：``saved``（只看已保存定位）/ ``collected``（只看采集候选）/
+    ``both``（默认，已保存在前）。
+
+    ★ 与 ``/liveness`` 的分工：那个回答"在**这一屏**上还指得准吗"（只读已保存
+      定位、比对指纹、四态是 ok/gone/ambiguous/mismatch/unsupported）。
+      本接口回答"**换了一屏**还匹配吗"，要把定位在**两份**快照上各求一次，
+      说出**转移**（ok/regressed/recovered/changed/invalid）。
+      两个问题、两套输入、两种失败模式 —— 合并会让 ``status`` 字段的含义
+      取决于调用方式。
+
+    ★ ``GET`` 而不是 ``POST``：纯只读、可缓存，与 ``/diff`` 同口径。
+      这个接口不写任何东西。
+
+    ★ 返回体的 ``limits`` 必须一并读：本接口**只从旧屏取定位**，
+      新屏新增的元素不在范围内 —— 跳过它会以为"四态是完整判断"。
+    """
+    _page(page_key)
+    _safe(base, "归档")
+    _safe(head, "归档")
+    if base == head:
+        # 同一份快照自己比自己，每一条都会是 ok —— 那不是结论，是没做事。
+        # 与 ``/diff`` 一样在入口挡住，别让它产出一份看起来正常的空转结果。
+        raise HTTPException(
+            status_code=422, detail="base 与 head 是同一份快照，无法对比"
+        )
+    if source not in services_locator_verify.VALID_SOURCES:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "source_invalid",
+                "got": source,
+                "valid": list(services_locator_verify.VALID_SOURCES),
+            },
+        )
+    if limit <= 0:
+        raise HTTPException(status_code=422, detail="limit 必须大于 0")
+    return services_locator_verify.verify(
+        page_key, base, head, source=source, limit=limit
+    )
 
 
 # ---------------------------------------------------------------------------

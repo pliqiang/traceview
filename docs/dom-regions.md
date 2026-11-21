@@ -1312,6 +1312,14 @@ grid/flex/web font 支持不全 —— 出来的 diff 会撒谎。
 > **后续**：元素级对比**已经做了**，但换了个对象 —— 不配元素、不算几何，
 > 而是把旧屏的**定位**拿到新屏上直接求值（四态：hit/multi/miss/invalid）。
 > 见 `docs/locator-regression.md`。仍然不做元素配对，理由不变（本页 §13 第 1 条）。
+>
+> 落地时顺带修了一个缺口：服务端的 `TreeCache.resolve` 原先把 selector 交给
+> `dom_match.match_dom_css_all`，而它对 Playwright 语法一律返回 `None` ——
+> 于是**带 `>> nth=` 的定位整批报 `unsupported`**（冻结视图 `sel` 里 63.9%
+> 是这种形态）。现在按引擎分流：CSS+nth 走 `view_candidates.evaluate_on`
+> （它本来就实现了 nth），XPath 走 `DomTree.xpath`，跨帧链仍是 `unsupported`。
+> 这一步动的是 `services_liveness` / 指纹补算共用的那一层，所以有 7 条
+> 回归断言钉住"普通 CSS 行为逐字不变、XPath 不许被报成 miss"。
 
 ## 12. 还需要你定的
 

@@ -218,7 +218,7 @@ def test_manifest_lists_tools_with_schema():
         "list_steps", "get_view", "get_step_context", "get_screenshot",
         "list_network_requests", "get_network_request", "trace_upload",
         "list_pages", "get_page", "annotate_element", "get_region_screenshot",
-        "compare_snapshots", "get_locator_candidates",
+        "compare_snapshots", "get_locator_candidates", "verify_locators",
     ]
     for tool in d["tools"]:
         schema = tool["inputSchema"]

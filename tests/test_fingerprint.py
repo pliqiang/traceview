@@ -437,3 +437,145 @@ def test_backfill_reports_still_missing_so_nobody_thinks_it_is_complete(monkeypa
     assert result["filled"] == 1
     assert result["still_missing"] == 1
 
+
+# ---------------------------------------------------------------------------
+# ``>> nth=N``：后端求值器与前端对齐
+# ---------------------------------------------------------------------------
+
+_FAKE_HTML = [
+    "html",
+    {},
+    [
+        "body",
+        {},
+        ["div", {"class": "dup", "id": "d0"}, "a"],
+        ["div", {"class": "dup", "id": "d1"}, "b"],
+        ["div", {"class": "dup", "id": "d2"}, "c"],
+        ["span", {"class": "one"}, "only"],
+        ["a", {"href": "/x"}, "link"],
+    ],
+]
+
+
+def _real_cache() -> object:
+    """一个已经装好 DOM 的 ``TreeCache``（不读盘）。
+
+    ★ 直接填 ``_raw`` / ``_trees`` 而不是 monkeypatch ``load_html_for_archive``：
+      这个缓存类的**契约**就是这两个字典（见它的模块注释），
+      预填等于"这份归档已经读好了"，语义与真实路径完全一致，
+      而且不会绕过 `ready()` 的判断逻辑。
+    """
+    from traceview.api import services_fingerprint as sf
+    from traceview.view import dom_match
+
+    cache = sf.TreeCache()
+    cache._raw["ark"] = _FAKE_HTML  # noqa: SLF001
+    cache._trees["ark"] = dom_match.build_nodes(_FAKE_HTML)  # noqa: SLF001
+    return cache
+
+
+def test_resolve_supports_nth_suffix():
+    """★ ``>> nth=N`` 必须能求值。
+
+    冻结视图里 63.9% 的元素 ``sel`` 是这种形态（实测 424 条里 271 条）。
+    后端原先走 ``dom_match``，它对 Playwright 语法一律返回 ``None`` →
+    整批报 ``unsupported``。而前端早就能求值 —— 同一个系统里同一条 selector
+    前端能判、后端判不了，这个不一致会让"页面级巡检"漏掉大半定位。
+    """
+    from traceview.api import services_fingerprint as sf  # noqa: F401
+
+    cache = _real_cache()
+    status, nodes = cache.resolve("ark", "div.dup >> nth=1")
+    assert status == "hit"
+    assert len(nodes) == 1
+    # nth 是 0-based 第几个：nth=1 → 第二个 div
+    assert nodes[0].attrs.get("id") == "d1"
+
+
+def test_resolve_nth_overflow_is_miss_not_unsupported():
+    """``nth`` 越界 = ``miss``（元素个数变了），**不是** ``unsupported``。
+
+    ★ 这条边界最容易错：越界时若返回 ``unsupported``，界面会说"我们判不了"
+      —— 而真相是"这一屏里元素数量变了"，那正是用户要知道的结论。
+      若返回 ``hit`` 则是更糟的谎报。
+    """
+    cache = _real_cache()
+    status, nodes = cache.resolve("ark", "div.dup >> nth=99")
+    assert status == "miss"
+    assert nodes == []
+
+
+def test_resolve_nth_boundary():
+    """边界两侧都要对：``nth == len-1`` 是 hit，``nth == len`` 是 miss。"""
+    cache = _real_cache()
+    # 3 个 div.dup → 合法下标 0,1,2
+    assert cache.resolve("ark", "div.dup >> nth=2")[0] == "hit"
+    assert cache.resolve("ark", "div.dup >> nth=3")[0] == "miss"
+
+
+def test_resolve_still_reports_unsupported_for_cross_frame():
+    """多段 ``>>`` 链（跨帧）仍然是 ``unsupported``，不许退化。
+
+    ★ 这是"修缺口"时最容易顺手破坏的地方：为了认 ``nth`` 而把整条 ``>>``
+      链都交给一个宽松的求值器，跨帧就会拿前缀去误命中 ——
+      结果是"框到错的元素"并且不报错。
+    """
+    cache = _real_cache()
+    for sel in (
+        "div >> internal:control=enter-frame >> div",
+        "div >> nth=0 >> span",
+        "iframe >> div",
+    ):
+        status, nodes = cache.resolve("ark", sel)
+        assert status == "unsupported", sel
+        assert nodes == []
+
+
+def test_resolve_xpath_is_never_reported_as_miss():
+    """★ XPath 必须走 XPath 求值器，不能被当成 CSS 报 ``miss``。
+
+    这是本次改动最危险的坑：``view_candidates.evaluate_on`` 是认 Nth 的求值器，
+    但它**词法上不拒绝 XPath** —— 实测 ``//div`` 会当成 CSS tag 解析后返回 0 个。
+    若把 ``resolve`` 整体改成 ``evaluate_on``，每条 XPath 定位都会被静默报成
+    "元素找不到了"，而它们其实好好地在那。
+
+    XPath 在真实数据里占 11/64（本轮实测），所以这里必须逐条区分。
+    """
+    cache = _real_cache()
+    status, nodes = cache.resolve("ark", "//div[@class='dup']")
+    assert status == "multi", "XPath 应命中 3 个 div.dup"
+    assert len(nodes) == 3
+
+    # 而"求不了"的 XPath（标量表达式）仍然是 unsupported，不是 miss
+    status, _ = cache.resolve("ark", "count(//div)")
+    assert status == "unsupported"
+
+def test_resolve_xpath_with_nth():
+    """XPath 与 ``nth`` 组合也要对（两种后缀都可能同时出现）。"""
+    cache = _real_cache()
+    status, nodes = cache.resolve("ark", "//div[@class='dup'] >> nth=0")
+    assert status == "hit"
+    assert nodes[0].attrs.get("id") == "d0"
+
+
+def test_resolve_plain_css_unchanged():
+    """不带 ``>>`` 的普通 selector：行为必须与改动前**逐字一致**。
+
+    ★ 这条是"不许退化"的基线。库里现有的每一条 selector 都走这条路，
+      而 ``dom_match`` 有 418 行、几乎没有专门测试 —— 所以改动时只许在旁边
+      加分支，不许替换它。
+
+    ★ 语法非法的 CSS（``div[[``）在 ``dom_match`` 里返回的是**空列表**
+      而不是 ``None``（它内部 ``_parse_step`` 失败就跳过该组），
+      所以既有语义是 ``miss``。这里断言的就是**现状**，不是理想值 ——
+      本次改动不负责改变它，改了会让既有定位的判定整体漂移。
+    """
+    cache = _real_cache()
+    assert cache.resolve("ark", ".one")[0] == "hit"
+    assert cache.resolve("ark", "div.dup")[0] == "multi"
+    assert cache.resolve("ark", "nosuchtag")[0] == "miss"
+    # 语法非法：既有语义就是 miss（保持现状，见 docstring）
+    assert cache.resolve("ark", "div[[")[0] == "miss"
+    # 空串是"求不了"（与"没有"分开）
+    assert cache.resolve("ark", "")[0] == "unsupported"
+

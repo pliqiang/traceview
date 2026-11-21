@@ -384,5 +384,6 @@ def test_existing_tools_unchanged(client, page_with_candidates):
     listing = client.get("/mcp/ai").json()
     names = [item["name"] for item in listing["tools"]]
     assert "get_locator_candidates" in names
-    # 既有 12 个工具一个不少
-    assert len(names) == 13
+    assert "verify_locators" in names
+    # 既有 13 个工具一个不少（本轮新增 verify_locators）
+    assert len(names) == 14

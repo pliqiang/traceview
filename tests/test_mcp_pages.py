@@ -447,3 +447,61 @@ def test_compare_snapshots_requires_both_sides(client, page):
     with pytest.raises(Exception) as err:
         _call("compare_snapshots", {"page_key": PAGE_KEY, "left": page})
     assert "left/right" in str(err.value) or "必填" in str(err.value)
+
+
+# ---------------------------------------------------------------------------
+# verify_locators：MCP 与 HTTP 必须给同一个答案
+# ---------------------------------------------------------------------------
+
+
+def test_verify_locators_matches_http(client, two_archives):
+    """★ MCP 与 HTTP 必须同一个答案。
+
+    两处各写一份四态判定的话，MCP 说"这条定位失效了"、页面上的徽章却是
+    ``✓`` —— 那种分歧最难查：两个界面各说各话，而调用方只能相信它先看到的
+    那个。所以两边都调 ``services_locator_verify.verify``，这里断言逐字段相等。
+    """
+    left, right = two_archives
+    via_mcp = _call(
+        "verify_locators",
+        {"page_key": PAGE_KEY, "base": left, "head": right},
+    )
+    via_http = client.get(
+        f"/api/pages/{PAGE_KEY}/locator-verify", params={"base": left, "head": right}
+    ).json()
+    assert via_mcp == via_http
+
+
+def test_verify_locators_carries_limits(client, two_archives):
+    """做不了的事必须随响应走：MCP 调用方最容易把"只从旧屏取定位"
+    读成"等于元素级全量 diff"。"""
+    left, right = two_archives
+    out = _call("verify_locators", {"page_key": PAGE_KEY, "base": left, "head": right})
+    joined = " ".join(out["limits"])
+    assert "只从旧屏取定位" in joined
+    assert "不判断命中元素是不是当初那一个" in joined
+
+
+def test_verify_locators_requires_both_and_distinct(client, page):
+    """``base`` / ``head`` 都必填，且不能是同一份。
+
+    ★ 同一份自己比自己，每条都会是 ``ok`` —— 那份结果看起来完全正常，
+      调用方会以为"验证过了，没问题"。
+    """
+    with pytest.raises(Exception) as err:
+        _call("verify_locators", {"page_key": PAGE_KEY, "base": page})
+    assert "base/head" in str(err.value) or "必填" in str(err.value)
+
+    with pytest.raises(Exception) as err2:
+        _call("verify_locators", {"page_key": PAGE_KEY, "base": page, "head": page})
+    assert "base/head" in str(err2.value)
+
+
+def test_verify_locators_rejects_bad_source(client, two_archives):
+    left, right = two_archives
+    with pytest.raises(Exception) as err:
+        _call(
+            "verify_locators",
+            {"page_key": PAGE_KEY, "base": left, "head": right, "source": "wat"},
+        )
+    assert "source" in str(err.value)

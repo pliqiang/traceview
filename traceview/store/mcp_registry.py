@@ -73,6 +73,11 @@ SEED_TOOL_TIERS: dict[str, str] = {
     #   是多花 token，写盘类（trace_upload / annotate_element）最坏是多花磁盘和
     #   CPU 或者改掉人的标注 —— 这条属于前者。
     "get_locator_candidates": "read",
+    # 定位跨版本验证：只读（读两份归档 DOM 逐条求值，不写任何东西）。
+    # ★ 与 compare_snapshots 同为"对比"类，但那个归 full 是因为它要读两份
+    #   归档的几何 + 截图；本工具只读 DOM，最坏情况是多花 token 与一次 0.3 秒的
+    #   求值，不改任何正式数据 —— 按"最坏情况是什么"的判据，它属于读数类。
+    "verify_locators": "read",
 }
 
 #: 默认身份的档位。给到全档是因为默认 token 只在回环用（方便自动化），
@@ -110,6 +115,9 @@ TOOL_TIER_MIGRATIONS: dict[int, dict[str, str]] = {
     # 2026-11：`get_locator_candidates`（定位候选）随本功能新增。
     # 它是只读工具（只花 token），与 list_pages / get_page 同级 → read。
     1: {"get_locator_candidates": "read"},
+    # 2026-11：`verify_locators`（定位跨版本验证）随本功能新增。
+    # 只读两份归档 DOM 逐条求值，不写任何数据 → read。
+    2: {"verify_locators": "read"},
 }
 
 

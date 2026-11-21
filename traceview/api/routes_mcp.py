@@ -751,6 +751,53 @@ def _compare_snapshots(args: dict) -> dict:
     return services_diff.compare(page_key, left, right)
 
 
+def _verify_locators(args: dict) -> dict:
+    """把**旧屏**的定位拿到**新屏**上验证还匹配得上吗。
+
+    ★ 直接复用 ``services_locator_verify.verify``（HTTP 的 ``/locator-verify``
+      也调它）：四态判定与转移结论只能有一份实现 —— 否则 MCP 与页面会对
+      "这条定位还准不准"给出不同答案，而那种分歧最难查（两个界面各说各话）。
+
+    ★ 不裁剪 ``limits``：调用方最容易跳过它，然后把「只从旧屏取定位」
+      读成「等于元素级全量 diff」。
+
+    ★ 与 ``compare_snapshots`` 的分工要在描述里说清：那个比**块几何**，
+      这个比**定位能不能匹配**。两者互补，不是替代。
+    """
+    page_key = _opt_str(args, "page_key")
+    base = _opt_str(args, "base")
+    head = _opt_str(args, "head")
+    if not page_key:
+        raise _bad("page_key", "string（必填，取自 list_pages）")
+    if not base or not head:
+        raise _bad(
+            "base/head",
+            "string（两个都必填：base 是基准「改造前」，head 是「改造后」）",
+        )
+    if base == head:
+        raise _bad(
+            "base/head",
+            "两份不同的 archive_key（同一份自己比自己，每条都会是 ok，那不是结论）",
+        )
+    source = _opt_str(args, "source") or "both"
+    if source not in ("saved", "collected", "both"):
+        raise _bad("source", "saved | collected | both（默认 both）")
+    limit = args.get("limit", 1000)
+    try:
+        limit_n = int(limit)
+    except (TypeError, ValueError):
+        raise _bad("limit", "integer（默认 1000，必须大于 0）") from None
+    if limit_n <= 0:
+        raise _bad("limit", "integer（必须大于 0）")
+
+    from traceview.api import services_locator_verify, services_pages
+
+    services_pages.read_meta(page_key)
+    return services_locator_verify.verify(
+        page_key, base, head, source=source, limit=limit_n
+    )
+
+
 def _get_region_screenshot(args: dict) -> dict:
     """取一块区域的真实截图。
 
@@ -1301,6 +1348,34 @@ _SCHEMA_REGION_ELEMENTS = {
     "required": ["page_key", "region_id"],
 }
 
+_SCHEMA_VERIFY_LOCATORS = {
+    "type": "object",
+    "properties": {
+        "page_key": {"type": "string", "description": "页面标识，取自 list_pages"},
+        "base": {
+            "type": "string",
+            "description": "基准快照 archive_key（取自 get_page 的 archives[]）—— 「改造前」那一屏",
+        },
+        "head": {
+            "type": "string",
+            "description": "要验证的目标快照 archive_key —— 「改造后」那一屏",
+        },
+        "source": {
+            "type": "string",
+            "enum": ["saved", "collected", "both"],
+            "description": (
+                "验哪批定位：saved=已保存的（locators.json）／"
+                "collected=采集候选／both=两批都要（默认，已保存在前）"
+            ),
+        },
+        "limit": {
+            "type": "integer",
+            "description": "最多验多少条（默认 1000）；超出会在 summary.truncated 报被截了多少",
+        },
+    },
+    "required": ["page_key", "base", "head"],
+}
+
 _SCHEMA_ANNOTATE = {
     "type": "object",
     "properties": {
@@ -1576,6 +1651,32 @@ _SPECS: list[dict] = [
             "代价与 list_pages/get_page 同级（只花 token），所以归只读档。"
         ),
         "inputSchema": _SCHEMA_LOCATOR_CANDIDATES,
+    },
+    {
+        "name": "verify_locators",
+        "title": "定位跨版本验证",
+        "fn": _verify_locators,
+        "description": (
+            "回答「页面改版后，我存的这些定位还认不认得元素」。"
+            "把**旧屏（base）**的定位拿到**新屏（head）**的 DOM 上各求值一次，"
+            "每条给 base/head 两个状态（hit 唯一命中 / multi 命中多个 / miss 找不到 / "
+            "invalid 求不了）与 verdict：ok（两边都准）/ regressed（旧准新不准，"
+            "**这才是改版导致的失效**）/ recovered / changed / invalid。"
+            "★ 方向固定：只从旧屏取定位。反过来没有意义（新屏的定位在旧屏没有参照物），"
+            "所以 base 与 head 都必填，看反了不会报错、只会得到相反结论。"
+            "★ 判 regressed 之前会先看 base：旧屏本来就 miss 的属于**数据问题**，"
+            "与改版无关 —— 混在一起会让「该修哪些」没有答案。"
+            "★ miss 与 invalid 严格分开：前者是元素真没了，后者是我们没能力判"
+            "（多段 >> 跨帧链、语法非法、归档读不到）。合并会把一次工具故障"
+            "显示成「页面全改版了」。"
+            "★ >> nth=N 支持，且**越界判 miss**（元素个数变了，那正是要报的结论）。"
+            "source 可选 saved / collected / both：采集候选还没被人确认，"
+            "恰恰是最需要提前知道「改版后还认不认」的一批。"
+            "★ 与 compare_snapshots 分工：那个比**块几何**，这个比**定位能不能匹配**。"
+            "两者互补；响应里的 limits 会逐条说明本接口做不到什么。"
+            "代价：要读两份归档 DOM 并逐条求值（实测 29 条 × 2 屏约 0.3 秒）。"
+        ),
+        "inputSchema": _SCHEMA_VERIFY_LOCATORS,
     },
 ]
 

@@ -131,6 +131,7 @@ def test_read_token_lists_only_read_tools(client, read_token):
         "list_pages",
         "get_page",
         "get_locator_candidates",
+        "verify_locators",
     ]
 
 
@@ -143,9 +144,9 @@ def test_full_token_lists_all_tools(client, full_token):
         "list_network_requests", "get_network_request", "trace_upload",
         "list_pages", "get_page",
         "annotate_element", "get_region_screenshot", "compare_snapshots",
-        "get_locator_candidates",
+        "get_locator_candidates", "verify_locators",
     }
-    assert len(names) == 13
+    assert len(names) == 14
 
 
 # ---------------------------------------------------------------------------
@@ -367,8 +368,15 @@ def test_tier_change_takes_effect_without_restart(client, read_token):
         client, read_token, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"}
     )["result"]["tools"]]
     assert "list_steps" not in after
-    # 只读档剩下的：视图 / 页面目录 / 页面画像 / 定位候选（后者与 get_page 同级）
-    assert after == ["get_view", "list_pages", "get_page", "get_locator_candidates"]
+    # 只读档剩下的：视图 / 页面目录 / 页面画像 / 定位候选 / 定位验证
+    # （后两个都与 get_page 同级：只读、只花 token）
+    assert after == [
+        "get_view",
+        "list_pages",
+        "get_page",
+        "get_locator_candidates",
+        "verify_locators",
+    ]
 
 
 # ---------------------------------------------------------------------------

@@ -33,10 +33,68 @@ from __future__ import annotations
 
 import gzip
 import json
+import re
 from typing import Any
 
 from traceview.store import layout
+from traceview.view import candidates as view_candidates
 from traceview.view import dom_match, fingerprint
+
+#: Playwright selector 的 ``>> nth=N`` 后缀（0-based 第几个）。
+_NTH_SUFFIX = re.compile(r"^nth=(\d+)$", re.IGNORECASE)
+
+
+def _split_nth(selector: str) -> tuple[str, str, int | None] | None:
+    """把 ``a >> nth=3`` 拆成 ``(engine, expr, nth)``；拆不了返回 ``None``。
+
+    ``engine`` ∈ ``{"css", "xpath"}``。
+
+    返回 ``None`` 的情形（都是"我们真的求不了"，调用方要报 ``unsupported``）：
+
+    - 剥掉后缀后仍是**多段** ``>>`` 链（``enter-frame`` / ``internal:control`` /
+      ``a >> b``）：跨帧或链式求值没有对应实现；
+    - 空串或只剩空白。
+
+    ★ 只消费**末尾**的 ``nth=N``，与 Playwright 的语义一致
+      （``nth`` 是对最后一次筛选取第 N 个）。
+
+    ★ 不在这里判"是不是合法 CSS/XPath"：那是各引擎自己的事。
+      这里只管**分流**，所以 ``//div`` 会被正确判成 ``xpath`` ——
+      若这里漏判，它会被当成 CSS tag 去求值，静默得到 0 个命中。
+    """
+    text = selector.strip() if isinstance(selector, str) else ""
+    if not text:
+        return None
+    chain = [piece.strip() for piece in text.split(">>") if piece.strip()]
+    if not chain:
+        return None
+    nth: int | None = None
+    suffix = _NTH_SUFFIX.match(chain[-1])
+    if suffix:
+        nth = int(suffix.group(1))
+        chain = chain[:-1]
+    if len(chain) != 1:
+        # 多段链：跨帧 / 组合求值，我们没有实现
+        return None
+    expr = chain[0]
+    if not expr:
+        return None
+    # XPath 判定与 ``dom_lxml.classify_selector`` 同一口径：
+    # 显式 ``xpath=`` 前缀，或以 ``//`` / ``(/`` / ``..`` 开头。
+    #
+    # ★ 还要认 ``count(`` / ``boolean(`` / ``string(`` 这类**函数式 XPath**：
+    #   它们不以 ``//`` 开头，若漏判就会被当成 CSS 交给 ``querySelector``，
+    #   然后得到一个空结果 —— 于是"求不了"被报成"元素没了"。
+    #   这些表达式本身产生标量（``DomTree.xpath`` 对它们返回 ``None``），
+    #   所以判成 xpath 之后仍然会正确地报成 ``unsupported``。
+    low = expr.lower()
+    if low.startswith("xpath="):
+        return "xpath", expr[6:], nth
+    if expr.startswith(("//", "(/", "..")):
+        return "xpath", expr, nth
+    if low.startswith(("count(", "boolean(", "string(", "number(", "concat(", "normalize-space(")):
+        return "xpath", expr, nth
+    return "css", expr, nth
 
 
 def load_html_for_archive(archive_key: str) -> object | None:
@@ -63,7 +121,7 @@ def load_html_for_archive(archive_key: str) -> object | None:
         )
         trace_key = index_db.get_trace(trace_id)["trace_key"]
         return services.load_snapshot(trace_id, trace_key, ref).get("html")
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None
 
 
@@ -109,6 +167,8 @@ class TreeCache:
     def __init__(self) -> None:
         self._raw: dict[str, object] = {}
         self._trees: dict[str, list[dom_match.DomNode] | None] = {}
+        #: XPath 那条路要用的 lxml 树（懒建：CSS 路径不必付这个成本）
+        self._dom_trees: dict[str, object | None] = {}
 
     def ready(self, archive_key: str) -> bool:
         if archive_key not in self._trees:
@@ -137,17 +197,145 @@ class TreeCache:
 
         ★ 四态分开是刻意的。``unsupported`` 与 ``miss`` 混在一起的话，
           "我们没能力判"会被读成"元素消失了"，进而触发一次不该有的修复。
+
+        ``>> nth=N`` 的处理（分三条路，**第一条一行都不许改**）
+        ------------------------------------------------------
+        冻结视图里 63.9% 的元素 ``sel`` 是 ``div.x >> nth=3`` 这种形态
+        （实测 424 条里 271 条），而 ``dom_match`` 对 Playwright 语法一律返回
+        ``None`` → 整批报 ``unsupported``。前端早就能求值，所以同一个系统里
+        同一条 selector 前端能判、后端判不了 —— 页面级巡检因此漏掉大半定位。
+
+        现在按形态分流：
+
+        =========================  ============================  ==========
+        selector 形态               求值器                         越界语义
+        =========================  ============================  ==========
+        无 ``>>``                   ``dom_match.match_dom_css_all``  （原样）
+        ``>> nth=N`` + CSS          ``view_candidates.evaluate_on``  越界 = miss
+        ``>> nth=N`` + XPath        ``dom_tree.xpath`` 后取第 N 个   越界 = miss
+        多段 ``>>``（跨帧/链）      不求值                          unsupported
+        =========================  ============================  ==========
+
+        ★ **第一行是既有路径，一行都不改**：库里现有的每条 selector 都走它，
+          而 ``dom_match`` 有 418 行、几乎没有专门测试 —— 改它等于拿全部
+          既有定位的判定去赌。
+
+        ★ 为什么不直接用 ``evaluate_on`` 一把梭（它确实认 ``nth``）：
+          它**词法上不拒绝 XPath**。实测 ``//div`` 会被当成 CSS tag 解析后
+          返回 **0 个** —— 于是每条 XPath 定位都会被静默报成 ``miss``
+          （"元素没了"），而它们其实好好地在那。XPath 在真实数据里占 11/64，
+          所以引擎必须先分流，再交给各自的求值器。
         """
         if not self.ready(archive_key):
             return "unsupported", []
-        hits = dom_match.match_dom_css_all(
-            selector, self._raw[archive_key], nodes=self._trees[archive_key]
-        )
+
+        text = selector.strip() if isinstance(selector, str) else ""
+        if not text:
+            return "unsupported", []
+
+        # ── 先按**引擎**分流，再看有没有 ``nth`` ──────────────────────
+        #
+        # ★ 顺序必须是「引擎 → nth」，不能是「有没有 >> → ...」。
+        #   实测踩到的坑：``//div[@class='dup']`` 里没有 ``>>``，若先按
+        #   "无 >>" 走 ``dom_match``，它把 XPath 当 CSS 求值后返回**空列表**
+        #   （不是 None）→ 于是每条 XPath 定位都被静默报成 ``miss``
+        #   （"元素没了"），而它们好好地在那。XPath 在真实数据里占 11/64。
+        split = _split_nth(text)
+        if split is None:
+            # 多段链（enter-frame / internal:* / 组合写法）：我们没有求值器。
+            # ★ 不许拿前缀去求 —— 那会命中错元素且不报错。
+            return "unsupported", []
+        engine, expr, nth = split
+
+        if engine == "xpath":
+            return self._resolve_xpath(archive_key, expr, nth)
+
+        # ── CSS：无 nth 走既有实现（一行都不许改）──────────────────────
+        if nth is None:
+            hits = dom_match.match_dom_css_all(
+                expr, self._raw[archive_key], nodes=self._trees[archive_key]
+            )
+            if hits is None:
+                return "unsupported", []
+            if not hits:
+                return "miss", []
+            return ("hit" if len(hits) == 1 else "multi"), hits
+
+        # ── CSS + nth：``evaluate_on`` 是唯一实现 nth 语义的求值器 ──────
+        nodes = self._trees[archive_key] or []
+        try:
+            hits = view_candidates.evaluate_on(nodes, text)
+        except Exception:
+            return "unsupported", []
         if hits is None:
             return "unsupported", []
         if not hits:
+            # 0 个命中：包括「nth 越界」和「本来就没这个元素」。
+            # 两者都该报 miss —— 越界说明元素个数变了，那正是要报的结论。
             return "miss", []
         return ("hit" if len(hits) == 1 else "multi"), hits
+
+    def _resolve_xpath(
+        self, archive_key: str, expr: str, nth: int | None
+    ) -> tuple[str, list[dom_match.DomNode]]:
+        """XPath 求值（``evaluate_on`` 不认 XPath，走 lxml 那条路）。
+
+        ``nth`` 要**自己**取：``DomTree.xpath`` 没有 nth 概念。
+        """
+        tree = self._dom_tree(archive_key)
+        if tree is None:
+            return "unsupported", []
+        hits_all = tree.xpath(expr)
+        if hits_all is None:
+            return "unsupported", []
+        if nth is not None:
+            if not (0 <= nth < len(hits_all)):
+                # 越界 = 元素个数变了 → miss（不是"求不了"）
+                return "miss", []
+            return "hit", [self._wrap(hits_all[nth])]
+        if not hits_all:
+            return "miss", []
+        return ("hit" if len(hits_all) == 1 else "multi"), [
+            self._wrap(n) for n in hits_all
+        ]
+
+    def _dom_tree(self, archive_key: str) -> Any | None:
+        """该归档的 ``DomTree``（XPath 求值用）；建不出来返回 ``None``。
+
+        ★ 返回 ``Any | None`` 而不是 ``object | None``：``DomTree`` 只在方法内部
+          导入（顶层导入会拖慢 app 启动并形成循环），所以这里没法用它的类型。
+          ``object`` 会让调用处 ``tree.xpath(...)`` 直接 type error ——
+          而那正是必须表达的调用契约。
+        ★ 单独缓存：``DomTree`` 是 lxml 树，与 ``DomNode`` 节点表是两套结构，
+          而绝大多数 selector 走 CSS 那条路，不需要为它们付 lxml 建树成本
+          （实测 2529 节点约 55–80 ms）。
+        """
+        if archive_key not in self._dom_trees:
+            raw = self._raw.get(archive_key)
+            try:
+                from traceview.view.dom_lxml import DomTree
+
+                self._dom_trees[archive_key] = (
+                    DomTree.from_node_array(raw) if isinstance(raw, list) and raw else None
+                )
+            except Exception:
+                self._dom_trees[archive_key] = None
+        return self._dom_trees[archive_key]
+
+    @staticmethod
+    def _wrap(el: object) -> dom_match.DomNode:
+        """把 lxml 元素包成 ``DomNode`` 的形状（只要 ``attrs`` 与 ``tag``）。
+
+        ★ 只用于 XPath 那条路，而那条路的调用方目前只读 ``attrs`` / ``tag``
+          （``fingerprint_of``）。给一个**明确的最小包装**，比让 lxml 元素
+          混进 ``list[DomNode]`` 的契约里更安全 —— 后者会在别处炸
+          ``AttributeError``，而错误信息完全指不到这里。
+        """
+        tag = getattr(el, "tag", "") or ""
+        attrs = dict(getattr(el, "attrib", {}) or {})
+        return dom_match.DomNode(
+            tag=str(tag), attrs=attrs, nth_of_type=1, parent=None, raw=[str(tag), attrs]
+        )
 
 
 def build(archive_key: str, selector: str, *, cache: TreeCache | None = None) -> dict | None:

@@ -134,12 +134,11 @@ findIn                    找不到就递归进子 iframe
 
 ## 9. 不做
 
-- 不做 HTTP / MCP 接口（本期只做 Web）
-- 不改后端任何代码
 - 不做元素配对、几何 diff、像素 diff
 - 不做「新屏新增元素」的反向检查（方向固定：旧 → 新）
 - 不改 `locators.json` / `candidates.json` 格式
 - 不做 `wrong_target`（无基准元素输入）
+- 前端**不**改为调 HTTP（见 §12：两套判定会有分叉风险）
 
 ## 10. 验证
 
@@ -148,9 +147,13 @@ findIn                    找不到就递归进子 iframe
 | `verifyLocators` 四态边界（Playwright，`scripts/verify_locator_compare.py`） | **22/22** |
 | 切块页无污染（`data-tvr-verify` 必须为 0） | **7/7** |
 | 对比页真实数据验收（布局/四态/两侧描框） | **8/8** |
+| `TreeCache.resolve` 引擎分流回归 | **7/7** |
+| `services_locator_verify` 单测 | **21/21** |
+| `GET /locator-verify` HTTP 层（含真实 DOM 端到端） | **8/8** |
+| MCP `verify_locators`（含与 HTTP 逐字段一致） | **4/4** |
 | `tsc --noEmit` | 0 |
 | `npm run build` | 成功 |
-| `pytest` | 1417 passed / 62 skipped |
+| `pytest` | 1456 passed / 62 skipped |
 
 四态边界那批断言覆盖了：`hit` / `multi` / `miss` / `invalid`、`nth` 越界（必须 miss）、XPath、跨帧递归、`internal:control=enter-frame`、空串、非法语法。
 
@@ -159,3 +162,71 @@ findIn                    找不到就递归进子 iframe
 - `docs/dom-regions.md` §7.2 —— 元素级 diff 的原始契约（三层），本页只落地了其中一层
 - `docs/locator-candidates.md` —— 候选从哪来、两套键为什么并存
 - `docs/mcp-pages.md` §6.5 —— `compare_snapshots`（块级），与本功能互补
+
+## 12. 服务端：HTTP 与 MCP
+
+Web 端是**纯浏览器**实现（iframe 里真 DOM 求值）。服务端另有一份，因为
+MCP / 外部调用方没有浏览器。
+
+### 12.1 接口
+
+```
+GET /api/pages/{page_key}/locator-verify?base=&head=&source=&limit=
+MCP   verify_locators { page_key, base, head, source?, limit? }
+```
+
+两者调**同一个** `services_locator_verify.verify` —— 有测试断言它们逐字段相等
+（`test_verify_locators_matches_http`）。各写一份的话，MCP 说"这条失效了"、
+页面上的徽章却是 `✓`，而调用方只能相信它先看到的那个。
+
+`source`：`saved`（`locators.json`）/ `collected`（采集候选）/ `both`（默认）。
+
+### 12.2 顺带修掉的缺口：`>> nth=`
+
+服务端原先把 selector 交给 `dom_match.match_dom_css_all`，而它对 Playwright
+语法一律返回 `None` → 整批报 `unsupported`：
+
+```
+冻结视图元素 sel   424 条 → 含 >> 的 271 条（63.9%）
+采集候选           584 条 → 含 >> 的 0 条（100% 纯 CSS）
+已保存定位           0 条 → 含 >> 的 0 条（现库还没标注）
+```
+
+所以缺口对**现状**零影响，但对**将来**每一条带 `nth` 的定位都致命 ——
+前端能判、后端判不了。
+
+修法是在 `TreeCache.resolve` 里**按引擎分流**，而不是换掉求值器：
+
+| 形态 | 求值器 | 越界 |
+|---|---|---|
+| CSS，无 `nth` | `dom_match.match_dom_css_all`（**一行未改**） | — |
+| CSS + `nth=N` | `view_candidates.evaluate_on`（已有实现） | `miss` |
+| XPath（± `nth`） | `DomTree.xpath` 后取第 N 个 | `miss` |
+| 多段 `>>`（跨帧/链） | 不求值 | `unsupported` |
+
+**为什么不能直接用 `evaluate_on` 一把梭**（它确实认 `nth`）：它词法上不拒绝
+XPath —— 实测 `//div` 会被当成 CSS tag 解析后返回 **0 个**，于是每条 XPath
+定位都被静默报成 `miss`（"元素没了"），而它们好好地在那。XPath 在真实数据
+里占 11/64。这条有专门的反向断言
+（`test_resolve_xpath_is_never_reported_as_miss`）。
+
+### 12.3 `verdict` 为什么必须先看 base
+
+只报"新屏上找不到"无法区分两件事：
+
+- 旧屏也找不到 → 这条定位**本来就是坏的**（数据问题，与改版无关）
+- 旧屏找得到、新屏找不到 → **改版导致的失效**（这才是要修的）
+
+实测这两种在真实数据里都存在（旧屏 29 条里有 11 条在新屏变成 `miss`，
+而那 11 条在旧屏全部是 `hit`）。合成一个数就分不出"该修哪些"。
+
+### 12.4 前端为什么不改成调这个接口
+
+前端已有纯浏览器实现，换到 HTTP 会：
+
+1. 引入一次往返（每次翻屏都要等）
+2. 丢掉 `contentDocument` 能看到的东西（渲染后的结构）
+3. **最麻烦的是会变成两套判定** —— 除非同时删掉前端那份，否则总有一天分叉
+
+所以这一期两边共存，靠 `test_verify_locators_matches_http` 那类断言钉住
+"同一份输入必须给同一份输出"。真要合并时，应当**整份替换**而不是并存。
