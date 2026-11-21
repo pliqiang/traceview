@@ -1012,3 +1012,152 @@ function uniqueIn(
   }
   return ambiguous ? "ambiguous" : "none";
 }
+
+// ---------------------------------------------------------------------------
+// 跨屏验证：一条定位在**另一份**文档上还能不能匹配上
+// ---------------------------------------------------------------------------
+
+/**
+ * 一条定位在目标文档上的结论。
+ *
+ * ★ 四态必须分开，**`miss` 与 `invalid` 尤其不能合并**：
+ *   `miss` = 求值成功但一个都没命中（元素真的没了）；
+ *   `invalid` = 我们根本求不了（语法不支持 / 文档读不到）。
+ *   合并的话「我们没能力判」会被读成「元素消失了」，进而触发一次不该有的修复
+ *   —— 这正是 `services_liveness` 里 `STATUS_UNSUPPORTED` 单独一档的同一条理由。
+ */
+export type VerifyState = "hit" | "multi" | "miss" | "invalid";
+
+export interface VerifyResult {
+  /** 被验的那条定位原文。 */
+  locator: string;
+  state: VerifyState;
+  /** 命中个数。`invalid` 恒为 0。 */
+  count: number;
+  /** 仅在 `invalid` 时给出：为什么求不了。 */
+  why?: string;
+}
+
+/**
+ * 把一批定位拿到**另一份文档**上验证是否还能匹配。
+ *
+ * 用途：对比视图里，把左屏（改造前）的定位拿到右屏（改造后）上验一遍。
+ *
+ * ★ 为什么不复用 `probeCandidates`：那个函数的契约是「命中的元素**是否就是**
+ *   当前屏的那个目标元素」，它需要一个同屏基准元素（`identitySelector` 找到的）。
+ *   跨屏验证时目标元素在新屏里**根本不存在**，语义不成立 —— 硬套只会得到
+ *   一片 `none`。这里要回答的是另一个问题：「这个写法在新屏上还能求到元素吗，
+ *   求到几个」。两者共用求值层（`runQuery`），但判定层不同。
+ *
+ * ★ 必须自己递归子帧，不能直接用 `evaluateAll`：后者内部是 `runQuery`，
+ *   而 `runQuery` **只看当前文档**（递归在 `findIn` / `uniqueIn` 里）。
+ *   实测真实归档的定位里大量目标在 iframe 内，不递归会全部误报 `miss`。
+ *   递归规则与 `findIn` 一致：`parsed.inFrame` 为真时**跳过本文档**，
+ *   因为 Playwright 的 `enter-frame` 语义就是"把查找范围换到那个帧"。
+ *
+ * ★ `>> nth=N` 越界判 `miss` 而不是 `hit`/`multi`：越界说明元素个数变了，
+ *   而"元素个数变了"正是这个功能要报出来的变化。
+ *
+ * ★ 不判断可见性：`isVisible` 是 Playwright 的另一个维度，混进来会让
+ *   「DOM 里在、但当时不可见」被报成「没了」。这里只回答 DOM 层面有没有。
+ */
+export function verifyLocators(
+  doc: Document | null,
+  locators: string[],
+): VerifyResult[] {
+  if (!locators.length) return [];
+  if (!doc) {
+    // 文档读不到（iframe 还没 load / 跨源）——**不猜**，如实报求不了。
+    // 若这里退化成 miss，界面会在加载期间闪一片红。
+    return locators.map((locator) => ({
+      locator,
+      state: "invalid" as const,
+      count: 0,
+      why: "读不到归档文档（可能尚未加载完成，或跨源）",
+    }));
+  }
+
+  return locators.map((locator) => verifyOne(doc, locator));
+}
+
+/** 验一条。所有异常都降级成 `invalid`，不抛给调用方。 */
+function verifyOne(doc: Document, locator: string): VerifyResult {
+  const parsed = parsePlaywrightSelector(locator);
+  if (!parsed) {
+    return {
+      locator,
+      state: "invalid",
+      count: 0,
+      why: "这条定位含 Playwright 专有语法，浏览器侧求不了值",
+    };
+  }
+
+  let found: Element[] | null;
+  try {
+    found = countIn(doc, parsed, !parsed.inFrame);
+  } catch (e) {
+    return {
+      locator,
+      state: "invalid",
+      count: 0,
+      why: `求值失败：${(e as Error)?.message ?? String(e)}`,
+    };
+  }
+  // `null` = 语法非法（`runQuery` 内部吞掉了异常，这里用预检区分）
+  if (found === null) {
+    return { locator, state: "invalid", count: 0, why: "选择器语法无效" };
+  }
+
+  if (parsed.nth !== null) {
+    // 越界 = 元素个数变了 → miss（不是"命中了"）
+    if (parsed.nth >= found.length) {
+      return { locator, state: "miss", count: found.length };
+    }
+    return { locator, state: "hit", count: 1 };
+  }
+  if (found.length === 0) return { locator, state: "miss", count: 0 };
+  if (found.length === 1) return { locator, state: "hit", count: 1 };
+  return { locator, state: "multi", count: found.length };
+}
+
+/**
+ * 在文档树里**数**命中，递归进子帧。
+ *
+ * 返回 `null` 表示语法非法（与「0 个」严格区分）。
+ *
+ * 与 `uniqueIn` 的差别只有一处：那个找到第一个就返回，这里要**全部**数出来
+ * （`multi` 要说清命中了几个）。递归顺序与它一致：先本文档（`inFrame` 时跳过），
+ * 再逐个子帧，直到总数为 0 时继续往下找；一旦有命中就**不再进入其他子帧**
+ * —— 真实的 `enter-frame` 链只会命中一个帧，跨帧求和会把"同一份结构出现在
+ * 两个 iframe 里"算成多个，那是虚报。
+ */
+function countIn(
+  doc: Document,
+  parsed: ParsedSelector,
+  includeSelf: boolean,
+): Element[] | null {
+  // 语法预检：`runQuery` 对非法写法是静默返回 []（描框层要的语义），
+  // 而这里必须把「求不了」和「没有」分开 —— 用同一把尺子先做一次预检。
+  try {
+    if (parsed.kind === "xpath") {
+      doc.evaluate(parsed.query, doc, null, XPathResult.ANY_TYPE, null);
+    } else {
+      doc.querySelector(parsed.query);
+    }
+  } catch {
+    return null;
+  }
+
+  if (includeSelf) {
+    const own = runQuery(doc, parsed);
+    if (own.length) return own;
+  }
+  for (const frame of Array.from(doc.querySelectorAll("iframe"))) {
+    const inner = safeDocument(frame);
+    if (!inner) continue;
+    const hit = countIn(inner, parsed, true);
+    if (hit === null) continue;
+    if (hit.length) return hit;
+  }
+  return [];
+}

@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import { AlertTriangle, CircleSlash, Loader2, Plus, ShieldAlert, SquareDashed } from "lucide-react";
 
 import type { LivenessStatus, PageElement, PageLiveness } from "@/lib/api/types";
+import type { VerifyState } from "@/lib/preview/target-outline";
 import { PanelShell, panelRowClass } from "@/components/ui/panel";
 
 /**
@@ -47,6 +48,30 @@ const LIVENESS_VIEW: Record<
     cls: "bg-success/15 text-success",
     badge: "bg-success/20 text-success",
   },
+};
+
+/**
+ * 跨屏匹配结论 → 徽章。
+ *
+ * ★ 符号与 `PROBE_GLYPH`（`lib/preview/target-outline.ts`）保持同一套
+ *   `✓ / ≠ / ✗ / –`：同一个人在同一个界面里不该学两套符号。
+ *
+ * ★ `hit` 也画徽章（不像 `liveness` 的 `ok` 那样省略）：这个面板里
+ *   **默认排序会把 `miss` 顶到最前**，且 `hit` 组默认折叠 —— 展开时
+ *   没有勾会让人以为"这一条没验"。而 `liveness` 的场景里全是正常项时
+ *   每行一个「正常」才是噪音。两者取舍相反，因为列表的组织方式不同。
+ *
+ * ★ `invalid` 用灰色而不是红色：它是"我们求不了"，不是"元素没了"。
+ *   染成红色会被读成定位坏了，进而触发一次不该有的修复。
+ */
+const VERIFY_VIEW: Record<
+  VerifyState,
+  { glyph: string; label: string; cls: string }
+> = {
+  hit: { glyph: "✓", label: "唯一命中", cls: "bg-success/20 text-success" },
+  multi: { glyph: "≠", label: "命中多个", cls: "bg-warning/20 text-warning" },
+  miss: { glyph: "✗", label: "匹配不到", cls: "bg-danger/20 text-danger" },
+  invalid: { glyph: "–", label: "求不了", cls: "bg-accent text-faint-foreground" },
 };
 
 
@@ -292,6 +317,8 @@ export function LocatorListPanel({
   backfillNote,
   orphanCount = 0,
   orphanHint,
+  verify,
+  verifyLoading = false,
   title = "定位",
   emptyHint = "这块还没有定位。点上面的「采集」把区域里的元素收集进来。",
 }: {
@@ -371,6 +398,23 @@ export function LocatorListPanel({
   orphanHint?: string;
   title?: string;
   emptyHint?: string;
+  /**
+   * **跨屏匹配结论**（对比视图专用）。key = 这一行的 `selector`。
+   *
+   * ★ 不传 `undefined` → 一条徽章都不渲染，切块页的 DOM 与现在**逐字节一致**。
+   *   这是硬要求：这个面板是切块页的核心界面，任何为对比视图加的东西都不能
+   *   让它多出一个节点。
+   *
+   * ★ 为什么用 `Record` 而不是数组：行是按 `selector` 认的（`PageElement.id`
+   *   在采集来源里是合成的），用 selector 当键，调用方不必关心 id 从哪来。
+   *
+   * ★ 为什么与 `liveness` 分开渲染而不是合并成一个状态：两者回答的是**不同问题** ——
+   *   `liveness` = "在**这一屏**上还指得准吗"，`verify` = "在**另一屏**上还能匹配吗"。
+   *   合并会导致"左屏 ok、右屏 miss"这种真实情况无法表达。
+   */
+  verify?: Record<string, { state: VerifyState; count: number }>;
+  /** 加载中（右屏 iframe 还没就绪）：显示占位而不是一排"求不了"。 */
+  verifyLoading?: boolean;
 }) {
   const refs = useRef<Map<string, HTMLButtonElement>>(new Map());
 
@@ -685,6 +729,48 @@ export function LocatorListPanel({
                       >
                         模板
                       </span>
+                    ) : null}
+                    {/*
+                      跨屏匹配徽章（对比视图专用）。
+                      ★ 只在调用方传了 `verify` 时渲染 —— 切块页不传，
+                        这一整块不出现，DOM 与改动前一致。
+                      ★ 加载中显示 `…` 而不是「求不了」：右屏 iframe 还没
+                        load 完就报 invalid，会让人以为定位全坏了，
+                        那是我们自己造成的假问题。
+                    */}
+                    {verify ? (
+                      verifyLoading ? (
+                        <span
+                          data-tvr-verify-pending="1"
+                          className="shrink-0 rounded bg-accent px-1 text-[9px] font-semibold leading-4 text-faint-foreground"
+                          title="正在右侧页面里验证"
+                        >
+                          …
+                        </span>
+                      ) : verify[loc.selector] ? (
+                        <span
+                          data-tvr-verify={verify[loc.selector]!.state}
+                          data-tvr-verify-count={verify[loc.selector]!.count}
+                          className={
+                            "shrink-0 rounded px-1 text-[9px] font-semibold leading-4 " +
+                            VERIFY_VIEW[verify[loc.selector]!.state].cls
+                          }
+                          title={
+                            verify[loc.selector]!.state === "multi"
+                              ? `在右侧页面上命中 ${verify[loc.selector]!.count} 个元素，指不准是哪一个`
+                              : verify[loc.selector]!.state === "miss"
+                                ? "在右侧页面上找不到这个元素"
+                                : verify[loc.selector]!.state === "invalid"
+                                  ? "这条定位在浏览器侧求不了值"
+                                  : "在右侧页面上唯一命中"
+                          }
+                        >
+                          {VERIFY_VIEW[verify[loc.selector]!.state].glyph}
+                          {verify[loc.selector]!.state === "multi"
+                            ? `×${verify[loc.selector]!.count}`
+                            : ""}
+                        </span>
+                      ) : null
                     ) : null}
                   </span>
                   <span className="mono block truncate text-[10px] leading-4 text-faint-foreground">

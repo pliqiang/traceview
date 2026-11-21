@@ -35,6 +35,7 @@ import {
   useCreateArchive,
   useDeleteArchive,
   useDeleteElement,
+  usePageCandidates,
   usePageDiff,
   usePageElements,
   usePageLiveness,
@@ -585,6 +586,25 @@ export function Pages() {
   const removeLocator = useDeleteElement();
   const putCandidates = usePutCandidates();
   const allLocators = locatorsQuery.data?.locators ?? [];
+
+  /**
+   * 对比视图里**左屏（旧）那份快照的采集候选**。
+   *
+   * ★ 只在对比态启用（`enabled` 由 `archiveKey` 非空控制）：单块视图不需要
+   *   整个分区的候选全文（几十 KB），拉它纯属浪费。
+   * ★ key 带 `archive_key`：换左屏就是另一批候选，只带 pageKey 会读到上一屏的
+   *   —— 那看起来完全正常，只是全错。
+   */
+  const compareCandidatesQuery = usePageCandidates(pageKey, cmpKey ? selectedKey : "");
+
+  /** 对比视图里选中的定位（按 selector 指认：采集来源的 id 是合成的）。 */
+  const [compareLocatorSel, setCompareLocatorSel] = useState<string | null>(null);
+
+  // 退出对比 / 换屏时清掉选中 —— 否则旧选中项会挂在新屏的列表上，
+  // 表现为"我明明没点，却有一条高亮着"。
+  useEffect(() => {
+    setCompareLocatorSel(null);
+  }, [cmpKey, selectedKey]);
 
   /**
    * 把这条草稿的候选**上报到非正式层**（`pages/{pk}/candidates.json`）。
@@ -2588,6 +2608,18 @@ export function Pages() {
                     rightLabel={
                       siblingArchives.find((a) => a.archive_key === cmpKey)?.label ?? cmpKey
                     }
+                    /*
+                      ★ 定位取自**左屏**（`selectedKey` 是基准/旧那一屏）：
+                        这个功能的语义就是"旧屏的定位在右屏上还匹配吗"，
+                        反过来没有意义（新屏的定位在旧屏上没有参照物）。
+                      ★ `candidates` 可能还没到（首个请求在飞）—— 面板会先只显示
+                        已保存定位，候选到位后自动补上，不需要挡 loading。
+                    */
+                    locators={allLocators}
+                    candidates={compareCandidatesQuery.data}
+                    locatorsLoading={locatorsQuery.isLoading}
+                    onSelectLocator={(l) => setCompareLocatorSel(l ? l.selector : null)}
+                    activeLocatorSelector={compareLocatorSel}
                   />
                 ) : null}
 
