@@ -32,12 +32,14 @@
 from __future__ import annotations
 
 import atexit
+import datetime as dt
 import logging
 import queue
 import sqlite3
 import threading
 import time
-from typing import Any, Iterable
+from collections.abc import Iterable
+from typing import Any
 
 from traceview.store import layout
 
@@ -346,6 +348,269 @@ def _bucket_series(rows: list[dict], since: float, until: float, bucket_s: int) 
     return out
 
 
+def _bucket_series_multi(
+    groups: dict[str | None, list[dict]], since: float, until: float, bucket_s: int
+) -> list[dict]:
+    """``_bucket_series`` 的多序列版：所有序列共用同一组桶起点。"""
+    if bucket_s <= 0:
+        return []
+    start = since - (since % bucket_s)
+    stamps: list[int] = []
+    t = start
+    while t <= until:
+        stamps.append(t)
+        t += bucket_s
+
+    label = "%m-%d %H:%M" if bucket_s >= 3600 else "%H:%M"
+    out: list[dict] = []
+    for name, rows in groups.items():
+        counts = {s: {"calls": 0, "error": 0} for s in stamps}
+        for r in rows:
+            idx = int(r["started_at"] // bucket_s) * bucket_s
+            b = counts.get(idx)
+            if b is None:  # 落在 until 之后的尾部：不属于这张图
+                continue
+            b["calls"] += 1
+            if r["result"] != "success":
+                b["error"] += 1
+        out.append({
+            "tool": name,
+            "points": [
+                {
+                    "t": s,
+                    "label": time.strftime(label, time.localtime(s)),
+                    "calls": counts[s]["calls"],
+                    "error": counts[s]["error"],
+                }
+                for s in stamps
+            ],
+        })
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 日历口径：今日 / 本周 / 本月，以及按天/周/月分桶
+# ---------------------------------------------------------------------------
+
+#: 日历桶的条数上限。366 天一天一桶已经够满；再多就该改用固定桶宽了。
+MAX_CALENDAR_BUCKETS = 400
+
+#: 合法的日历粒度。``auto`` 不在里面——它表示"沿用窗口自带的固定桶宽"。
+CALENDAR_GRAINS = ("day", "week", "month")
+
+#: 「分工具」趋势最多画几个工具。再多就只看得出"哪块最厚"，
+#: 而看不出每个工具的走势；剩下的合并成「其他」并说明。
+SPLIT_TOP = 5
+
+
+def period_bounds(now: float | None = None) -> dict[str, float]:
+    """本地日历的「今日 / 本周 / 本月」起点（epoch 秒）。
+
+    ★ 用**本地时间**而不是 UTC：用户看的是墙上的日历。用 UTC 的话，东八区
+    早上 8 点之前「今日累计」会显示成昨天——一个天天都会出现、且没人会
+    怀疑是程序错的偏差。
+
+    ★ 「本周」从**周一**算（ISO 8601）。用周日会让周一那天看到「本周」
+    包含上一个周日，读起来像多算了一天。
+    """
+    now = now if now is not None else time.time()
+    local = dt.datetime.fromtimestamp(now)
+    today = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    week = today - dt.timedelta(days=today.weekday())
+    month = today.replace(day=1)
+    return {"today": today.timestamp(), "week": week.timestamp(), "month": month.timestamp()}
+
+
+def _grain_start(ts: float, grain: str) -> dt.datetime:
+    """``ts`` 所属日历桶的起点（本地时区）。"""
+    local = dt.datetime.fromtimestamp(ts).replace(hour=0, minute=0, second=0, microsecond=0)
+    if grain == "week":
+        return local - dt.timedelta(days=local.weekday())
+    if grain == "month":
+        return local.replace(day=1)
+    return local
+
+
+def _grain_next(d: dt.datetime, grain: str) -> dt.datetime:
+    """下一桶起点。
+
+    ★ 月桶不能用「+30 天」：2 月会算成 3 月 2 日、7 月会跳过 1 天。
+      「跳到下月 1 日」的唯一稳妥写法是先落到 28 号再加 4 天再取 1 日。
+    ★ 周桶用 +7 天：跨 DST 时"7 个自然日"仍然对，因为它按日历走。
+    """
+    if grain == "week":
+        return d + dt.timedelta(days=7)
+    if grain == "month":
+        return (d.replace(day=28) + dt.timedelta(days=4)).replace(day=1)
+    return d + dt.timedelta(days=1)
+
+
+def _calendar_starts(since: float, until: float, grain: str) -> list[dt.datetime]:
+    """``[since, until]`` 覆盖到的全部日历桶起点（含首尾）。"""
+    d = _grain_start(since, grain)
+    out: list[dt.datetime] = []
+    while d.timestamp() <= until and len(out) < MAX_CALENDAR_BUCKETS:
+        out.append(d)
+        d = _grain_next(d, grain)
+    return out
+
+
+def _calendar_series(rows: list[dict], since: float, until: float, grain: str) -> list[dict]:
+    """按**日历**分桶的调用次数与失败数。
+
+    与 ``_bucket_series`` 的区别是桶边界：那个按固定秒数切（"每 24 小时"），
+    这个按日历切（"每一天"）。两者不能互相替代——固定秒数在跨 DST 的那天
+    会把同一天切成两桶。
+
+    空桶照样补 0，理由与 ``_bucket_series`` 相同：缺口本身就是信息。
+    """
+    return _calendar_series_multi({None: rows}, since, until, grain)[0]["points"]
+
+
+def _bucket_of(ts: float, starts: list[dt.datetime]) -> dt.datetime | None:
+    """``ts`` 落在哪个日历桶（倒序找第一个 ≤ ts 的起点）。"""
+    for d in reversed(starts):
+        if d.timestamp() <= ts:
+            return d
+    return None
+
+
+def _calendar_series_multi(
+    groups: dict[str | None, list[dict]],
+    since: float,
+    until: float,
+    grain: str,
+) -> list[dict]:
+    """一组日历序列，共用同一套桶起点。
+
+    ``groups`` 是「序列名 → 该序列的行」。``None`` 键表示"全部加起来"。
+    所有序列**必须用同一组桶起点**：各自从自己第一条数据起算，会出现
+    "两条线的时间轴不一样"——画在同一张图上就是错位，且看不出来。
+    """
+    starts = _calendar_starts(since, until, grain)
+    if not starts:
+        return []
+
+    stamp_of = [d.timestamp() for d in starts]
+    out: list[dict] = []
+    for name, rows in groups.items():
+        counts = {t: {"calls": 0, "error": 0} for t in stamp_of}
+        lo = stamp_of[0]
+        for r in rows:
+            ts = float(r["started_at"])
+            if ts < lo:
+                continue
+            bucket = _bucket_of(ts, starts)
+            if bucket is None:
+                continue
+            b = counts[bucket.timestamp()]
+            b["calls"] += 1
+            if r["result"] != "success":
+                b["error"] += 1
+        out.append({
+            "tool": name,
+            "points": [
+                {
+                    "t": int(t),
+                    "label": time.strftime("%m-%d", time.localtime(t)),
+                    "calls": counts[t]["calls"],
+                    "error": counts[t]["error"],
+                }
+                for t in stamp_of
+            ],
+        })
+    return out
+
+
+def _period_rows(c: sqlite3.Connection) -> dict[str, int]:
+    """``periods`` 的实现体：复用调用方已开的连接。
+
+    ★ 抽出来是为了让 ``summary()`` 只开一次库。统计接口每 15 秒被打一次，
+    多开一次连接在这个表上要多付一次 200ms 级 busy_timeout 的风险。
+    """
+    bounds = period_bounds()
+    try:
+        total = int(c.execute("SELECT COUNT(*) FROM mcp_calls").fetchone()[0])
+        out = {"total": total}
+        for name in ("today", "week", "month"):
+            out[name] = int(
+                c.execute(
+                    "SELECT COUNT(*) FROM mcp_calls WHERE started_at >= ?",
+                    (bounds[name],),
+                ).fetchone()[0]
+            )
+        return out
+    except sqlite3.Error:
+        return {"total": 0, "today": 0, "week": 0, "month": 0}
+
+
+def _distinct_clients(c: sqlite3.Connection) -> int:
+    """全量出现过的不同 ``client_id`` 个数（**空串不计**）。
+
+    ★ 必须和窗口分开算：``clients.active`` 是"这个窗口里有谁在调"，
+      ``distinct`` 是"历史上总共来过几个客户端"。混用会让页面上
+      「活跃 2 / 总共 2」在窗口缩小时看起来像"客户端都跑了"。
+    """
+    try:
+        return int(
+            c.execute(
+                "SELECT COUNT(DISTINCT client_id) FROM mcp_calls WHERE client_id != ''"
+            ).fetchone()[0]
+        )
+    except sqlite3.Error:
+        return 0
+
+
+#: 「单方法耗时」图最多返回多少条样本。横线图一个方法画 120 个点已经
+#: 密到看不清，再多只是把点叠在一起。
+MAX_SAMPLES = 120
+
+
+def tool_samples(
+    tool: str, *, since: float | None = None, limit: int = MAX_SAMPLES
+) -> tuple[list[dict], int]:
+    """某个工具在窗口内的**全部**耗时样本（最新的在前，最多 ``limit`` 条）。
+
+    ★ 为什么不让前端从 ``recent`` 里筛：``recent`` 只保留最近 30 条**跨工具**
+    的记录，筛出某个工具往往只剩几条。界面上就出现「6 次调用」而表格说
+    「12 次」——同一个方法两个数字打架，读者只会以为统计坏了。
+
+    ★ 超 ``limit`` 时**如实截断**并让调用方知道总共有多少（`truncated`），
+    不能悄悄只给前 N 条。
+    """
+    c = _connect()
+    try:
+        cutoff = since if since is not None else 0.0
+        total = int(
+            c.execute(
+                "SELECT COUNT(*) FROM mcp_calls WHERE tool_name = ? AND started_at >= ?",
+                (tool, cutoff),
+            ).fetchone()[0]
+        )
+        rows = c.execute(
+            "SELECT tool_name, started_at, duration_ms, result, error_type,"
+            "       identity, trace_id"
+            " FROM mcp_calls WHERE tool_name = ? AND started_at >= ?"
+            " ORDER BY started_at DESC LIMIT ?",
+            (tool, cutoff, max(1, limit)),
+        ).fetchall()
+    finally:
+        c.close()
+
+    return [
+        {
+            "tool": r["tool_name"],
+            "started_at": r["started_at"],
+            "duration_ms": round(r["duration_ms"], 2),
+            "result": r["result"],
+            "error_type": r["error_type"],
+            "identity": r["identity"],
+            "trace_id": r["trace_id"],
+        }
+        for r in rows
+    ], total
+
+
 def summary(
     *,
     since: float | None,
@@ -353,6 +618,7 @@ def summary(
     tools: Iterable[str] = (),
     tier_of: dict[str, str] | None = None,
     now: float | None = None,
+    granularity: str = "auto",
 ) -> dict:
     """窗口内的完整统计快照（直接就是 ``GET /api/mcp/stats`` 的响应体）。
 
@@ -363,19 +629,28 @@ def summary(
     since = since if since is not None else 0.0
     tier_of = tier_of or {}
 
+    # ★ 窗口是**闭区间** [since, now]。只写 `>= since` 会让时间戳落在
+    #   `now` 之后的行（时钟漂移、补录、测试种子）进入 totals 却挤不进任何
+    #   桶 —— 页面上就是「窗口内 267 次」而图例写「调用 261」，差 6 次却说
+    #   不出差在哪。区间两端必须对称。
     c = _connect()
     try:
         rows = [
             dict(r)
             for r in c.execute(
                 "SELECT tool_name, started_at, duration_ms, result, error_type,"
-                "       identity, trace_id"
-                " FROM mcp_calls WHERE started_at >= ? ORDER BY started_at",
-                (since,),
+                "       identity, trace_id, client_id"
+                " FROM mcp_calls WHERE started_at >= ? AND started_at <= ?"
+                " ORDER BY started_at",
+                (since, now),
             ).fetchall()
         ]
         total_rows = count(c)
         oldest = oldest_at(c)
+        # 全量累计口径（今日/本周/本月）与窗口无关，但用同一条连接算掉，
+        # 少开一次库连接——统计接口每 15 秒被前端打一次。
+        periods = _period_rows(c)
+        distinct_clients = _distinct_clients(c)
     finally:
         c.close()
 
@@ -447,6 +722,52 @@ def summary(
     slowest = sorted(rows, key=lambda r: -r["duration_ms"])[:10]
     recent = rows[-30:][::-1]
 
+    # ---- 调用方（按 client_id）--------------------------------------------
+    # 参考页画的是「活跃用户 TOP 10」。我们没有账号系统，identity 只有
+    # default/oauth/anonymous 三种——三行撑不起一张榜。真正有区分度的是
+    # client_id（哪个 MCP 客户端）。**空 client_id 不丢弃**，归到「未标识」：
+    # 丢掉它会让「总调用 = 各客户端之和」不成立，那个缺口没人解释得了。
+    client_calls: dict[str, int] = {}
+    client_identity: dict[str, str] = {}
+    for r in rows:
+        cid = (r.get("client_id") or "").strip()
+        client_calls[cid] = client_calls.get(cid, 0) + 1
+        if cid not in client_identity:
+            client_identity[cid] = r.get("identity") or "anonymous"
+    by_client = [
+        {
+            "client_id": cid,
+            "calls": n,
+            "share": _rate(n, calls),
+            "identity": client_identity.get(cid, ""),
+        }
+        for cid, n in sorted(client_calls.items(), key=lambda kv: (-kv[1], kv[0]))
+    ][:10]
+
+    # ---- 时间序列：日历粒度优先 -------------------------------------------
+    if granularity in CALENDAR_GRAINS:
+        series = _calendar_series(rows, since, now, granularity)
+    else:
+        series = _bucket_series(rows, since, now, bucket_s)
+
+    # ---- 分工具序列（趋势卡的「分工具」开关）-------------------------------
+    # ★ 只给前 SPLIT_TOP 个工具 + 「其他」。给全部工具会让 30 条线挤在一张
+    #   240px 高的图上，不但看不出谁是谁，连"总量在涨还是在跌"都读不出来。
+    # ★ 「其他」必须存在且必须说明：没有它，各条线之和 ≠ 总调用，
+    #   读者会以为数据少了。
+    split_tools = [t["tool"] for t in by_tool if t["known"] and t["calls"] > 0][:SPLIT_TOP]
+    rest = [r for r in rows if r["tool_name"] not in set(split_tools)]
+    groups: dict[str | None, list[dict]] = {name: per.get(name, []) for name in split_tools}
+    if rest:
+        groups["其他"] = rest
+    elif not split_tools:
+        groups["其他"] = rows
+    series_by_tool = (
+        _calendar_series_multi(groups, since, now, granularity)
+        if granularity in CALENDAR_GRAINS
+        else _bucket_series_multi(groups, since, now, bucket_s)
+    )
+
     return {
         "totals": {
             "calls": calls,
@@ -460,9 +781,19 @@ def summary(
             "share": _rate(unknown_calls, calls),
             "names": [t["tool"] for t in unknown],
         },
-        "series": _bucket_series(rows, since, now, bucket_s),
+        "series": series,
+        "series_by_tool": series_by_tool,
+        "granularity": granularity if granularity in CALENDAR_GRAINS else "auto",
         "error_types": error_types,
         "identities": identities,
+        "by_client": by_client,
+        "clients": {
+            # distinct 是**全量**（与 periods.total 同口径），active 是窗口内。
+            # 两个数不是一个分母，页面上必须分别说明。
+            "distinct": distinct_clients,
+            "active": sum(1 for c in client_calls if c),
+        },
+        "periods": periods,
         "slowest": [brief(r) for r in slowest],
         "recent": [brief(r) for r in recent],
         "coverage": {
@@ -476,18 +807,24 @@ def summary(
 
 
 __all__ = [
-    "MAX_ROWS",
-    "QUEUE_MAX",
+    "CALENDAR_GRAINS",
     "FIELDS",
+    "MAX_CALENDAR_BUCKETS",
+    "MAX_ROWS",
+    "MAX_SAMPLES",
     "MIN_P50_SAMPLES",
     "MIN_P95_SAMPLES",
-    "start",
-    "shutdown",
-    "submit",
-    "dropped_total",
-    "written_total",
-    "count",
-    "oldest_at",
+    "QUEUE_MAX",
+    "SPLIT_TOP",
     "clear",
+    "count",
+    "dropped_total",
+    "oldest_at",
+    "period_bounds",
+    "shutdown",
+    "start",
+    "submit",
     "summary",
+    "tool_samples",
+    "written_total",
 ]

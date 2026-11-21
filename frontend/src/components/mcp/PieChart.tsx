@@ -3,24 +3,29 @@ import type { McpToolStat } from "@/lib/api/types";
 import { useMeasuredWidth } from "./useMeasuredWidth";
 
 /**
- * 大屏式扇区图 —— 按调用次数算比例。
+ * 实心饼图 —— 按调用次数算比例。
  *
- * ## 形状
+ * ## 形状照参考页，配色照本应用
  *
- * 用户给的参考是那种**大屏面板**：深色底、四角框线、居中标题、顶部一排
- * 色块图例、中间饼图带引线标签。这里照这个形状做，但配色仍然只用
- * `styles.css` 里已有的 token（不发明新颜色）。
+ * 参考页是**实心饼 + 外部引线标签**（`tool: N 次 (P%)` 一行）。我们之前画的是
+ * 环图、标签占两行。改成实心 + 单行有两个实际收益：
  *
- * ## 为什么引线要排序
+ * 1. 同一高度下能容纳的扇区数从 ~20 涨到 ~30（两行标签纵向间距要 26px，
+ *    一行只要 15px）；
+ * 2. 标签只占一行，跟右侧三列表的每一行视觉重量对得上。
  *
- * 扇区是按 share 从大到小排的，于是角度是单调的，但**标签的 y 坐标**如果
- * 直接按角度取，小扇区会挤成一坨。所以标签按左右分组后，在组内按角度顺序
- * **均匀铺开**，再用折线连回去。这是所有正经饼图库的做法，手写也得做。
+ * 中心的「总数」不再画在饼里（实心饼中心被扇区占满），挪到卡头的 extra。
  *
  * ## 为什么用 SVG 而不是 canvas
  *
- * 扇区、引线、文字都是静态的，没有逐帧动画；SVG 能直接吃 CSS 变量（canvas
- * 读不到 `var(--primary)`），文字也自动跟随系统字体栈，不用手工测量。
+ * 扇区/引线/文字都是静态的，没有逐帧动画；SVG 能直接吃 CSS 变量（canvas
+ * 读不到 `var(--primary)`），文字也自动跟随系统字体栈。
+ *
+ * ## 为什么引线要排序
+ *
+ * 扇区按 share 从大到小排，角度是单调的，但**标签的 y 坐标**如果直接按
+ * 角度取，小扇区会挤成一坨。所以标签按左右分组后，在组内按角度顺序
+ * **均匀铺开**，再用折线连回去。这是所有正经饼图库的做法。
  */
 export function PieChart({
   data,
@@ -28,28 +33,36 @@ export function PieChart({
   selected,
   onSelect,
   emptyHint,
+  height = 300,
 }: {
   data: McpToolStat[];
   total: number;
   selected: string | null;
   onSelect: (tool: string) => void;
   emptyHint: string;
+  height?: number;
 }) {
-  // 只画有调用的：0 次的没有扇区可占，但它们在图例里必须出现
+  // 只画有调用的：0 次没有扇区可占，但它们在表格/图例里必须出现
   const parts = data.filter((d) => d.calls > 0);
-  const zero = data.filter((d) => d.calls === 0);
 
-  // ★ 宽度取容器实测像素、高度写死。若用固定的 720×400 viewBox 再 w-full，
-  // 宽屏下会按宽高比整体放大（1300px 宽 → 720px 高、字也放大 1.8 倍），
-  // 整块面板就变成一大片空白。1 单位 = 1px 才留得住密度。
+  // ★ 宽度取容器实测像素，高度写死。若用固定的 720×400 viewBox 内 w-full，
+  // 宽屏下会按宽高比整体放大（1300px 宽 → 720px 高、字放大 1.8 倍），
+  // 整块面板变成一大片空白。1 SVG 单位 = 1 CSS px 才留得住密度。
   const [ref, W] = useMeasuredWidth(720);
-  const H = 300;
+  const H = height;
   const cx = W / 2;
-  const cy = 152;
-  const R = Math.min(112, Math.max(72, W * 0.13));
-  const IR = 0; // 实心饼，不做环：参考图就是实心
+  const cy = H / 2;
 
-  if (total === 0) {
+  // ★ 半径必须由**标签占位**反推，不能写死。
+  //   标签是单行 `tool: N 次 (P%)`，最长那条粗略估宽（mono 11px ≈ 6.6px/字符）。
+  //   写死 120 时宽屏里饼只有 240px、两边各留 330px 空白；
+  //   而只把折点往外推又会把标签挤出画布（实测左侧只剩 `(5.1%)`）。
+  //   所以：先算标签要多少宽，剩下的才是饼的可用半径。
+  const labelTexts = parts.map((d) => `${d.tool}: ${d.calls} 次 (${pct0(d.calls, total)}%)`);
+  const maxLabelW = Math.min(300, Math.max(90, Math.max(...labelTexts.map((s) => s.length)) * 6.6));
+  const R = Math.max(52, Math.min(H * 0.36, W / 2 - maxLabelW - 26, 150));
+
+  if (total === 0 || parts.length === 0) {
     return (
       <div className="flex flex-col items-center gap-3 px-4 py-16">
         <div className="flex h-32 w-32 items-center justify-center rounded-full border border-dashed border-border-strong">
@@ -81,26 +94,34 @@ export function PieChart({
   const left = segs.filter((s) => Math.cos(s.mid) < 0);
   const right = segs.filter((s) => Math.cos(s.mid) >= 0);
 
-  type Label = Seg & { ly: number; side: "left" | "right"; p1: [number, number]; p2: [number, number]; bendX: number; textX: number; anchor: "start" | "end" };
+  type Label = Seg & {
+    ly: number;
+    side: "left" | "right";
+    p1: [number, number];
+    p2: [number, number];
+    bendX: number;
+    textX: number;
+    anchor: "start" | "end";
+  };
   const labels: Label[] = [];
 
   const layout = (group: Seg[], side: "left" | "right") => {
-    // 按 sin(mid) 排序 = 从上到下，这样纵向次序与视觉次序一致
+    // 按 sin(mid) 排序 = 从上到下，纵向次序与视觉次序一致
     const sorted = [...group].sort((a, b) => Math.sin(a.mid) - Math.sin(b.mid));
     const n = sorted.length;
-    // 标签纵向范围不超过画布高度（留 28px 边距），并且每行至少 26px
-    // 才放得下两行 11px 文字。宽度变化时 H 不变，所以这里不会漂移。
-    const spread = Math.min(40, (H - 28) / Math.max(1, n));
+    // ★ 单行标签只要 15px 间距（原来是两行 26px）。上限 26 是因为再大
+    // 标签就会离饼太远、折线太长，反而不好追。上下各留 12px。
+    const spread = Math.min(26, (H - 24) / Math.max(1, n));
     const top = cy - ((n - 1) * spread) / 2;
     sorted.forEach((s, i) => {
       const ly = top + i * spread;
       const ox = cx + R * Math.cos(s.mid);
       const oy = cy + R * Math.sin(s.mid);
-      const kx = cx + (R + 18) * Math.cos(s.mid);
-      const ky = cy + (R + 18) * Math.sin(s.mid);
-      // 折点贴着圆外缘，把剩下的宽度全留给文字：窄屏时文字会靠外，
-      // 宽屏时不会离饼太远（不像固定 ±(R+52) 那样在 1300px 下显得散）。
-      const bendX = side === "left" ? Math.max(10, cx - R - 34) : Math.min(W - 10, cx + R + 34);
+      const kx = cx + (R + 14) * Math.cos(s.mid);
+      const ky = cy + (R + 14) * Math.sin(s.mid);
+      // 折点：贴着饼外缘再走一小段，把剩余宽度全留给文字。
+      // 半径已经按标签宽度反推过（见上），所以这里 ±(R+34) 刚好够一行放下。
+      const bendX = side === "left" ? Math.max(6, cx - R - 34) : Math.min(W - 6, cx + R + 34);
       labels.push({
         ...s,
         ly,
@@ -108,7 +129,7 @@ export function PieChart({
         p1: [ox, oy],
         p2: [kx, ky],
         bendX,
-        textX: side === "left" ? bendX - 6 : bendX + 6,
+        textX: side === "left" ? bendX - 5 : bendX + 5,
         anchor: side === "left" ? "end" : "start",
       });
     });
@@ -117,7 +138,6 @@ export function PieChart({
   layout(right, "right");
 
   const pct = (n: number) => `${((n / total) * 100).toFixed(1)}%`;
-
   return (
     <div ref={ref} className="scroll w-full overflow-x-auto">
       <svg
@@ -134,7 +154,7 @@ export function PieChart({
           return (
             <path
               key={s.key}
-              d={arcPath(cx, cy, R, IR, s.a0, s.a1)}
+              d={arcPath(cx, cy, R, 0, s.a0, s.a1)}
               fill={seriesColor(indexOf(data, s.d.tool))}
               opacity={dim ? 0.24 : 1}
               stroke={on ? "var(--foreground)" : "none"}
@@ -147,23 +167,7 @@ export function PieChart({
           );
         })}
 
-        {/* 中心总量 */}
-        <text
-          x={cx}
-          y={cy - 4}
-          textAnchor="middle"
-          className="mono"
-          fontSize="24"
-          fontWeight="600"
-          fill="var(--foreground)"
-        >
-          {total.toLocaleString("en-US")}
-        </text>
-        <text x={cx} y={cy + 16} textAnchor="middle" fontSize="11" fill="var(--faint-foreground)">
-          次调用
-        </text>
-
-        {/* 引线 + 标签 */}
+        {/* 引线 + 单行标签 */}
         {labels.map((l) => {
           const on = selected === l.d.tool;
           const dim = selected !== null && !on;
@@ -176,11 +180,11 @@ export function PieChart({
             >
               {on ? (
                 <rect
-                  x={l.side === "left" ? l.textX - 150 : l.textX - 4}
-                  y={l.ly - 17}
-                  width="154"
-                  height="36"
-                  rx="5"
+                  x={l.side === "left" ? l.textX - 176 : l.textX - 4}
+                  y={l.ly - 9}
+                  width="180"
+                  height="18"
+                  rx="4"
                   fill="var(--raised)"
                 />
               ) : null}
@@ -190,38 +194,22 @@ export function PieChart({
                 stroke={on ? "var(--primary)" : "var(--border-strong)"}
                 strokeWidth={on ? 1.8 : 1}
               />
-              <circle cx={l.p1[0]} cy={l.p1[1]} r={2.6} fill={seriesColor(indexOf(data, l.d.tool))} />
+              <circle cx={l.p1[0]} cy={l.p1[1]} r={2.4} fill={seriesColor(indexOf(data, l.d.tool))} />
               <text
                 x={l.textX}
-                y={l.ly - 3}
-                textAnchor={l.anchor}
-                className="mono"
-                fontSize="11.5"
-                fontWeight={on ? 600 : 400}
-                fill="var(--foreground)"
-              >
-                {l.d.tool}
-              </text>
-              <text
-                x={l.textX}
-                y={l.ly + 12}
+                y={l.ly + 3.5}
                 textAnchor={l.anchor}
                 className="mono"
                 fontSize="11"
-                fill="var(--faint-foreground)"
+                fontWeight={on ? 600 : 400}
+                fill={on ? "var(--foreground)" : "var(--muted-foreground)"}
               >
-                {`${l.d.calls} 次 · ${pct(l.d.calls)}`}
+                {`${l.d.tool}: ${l.d.calls} 次 (${pct(l.d.calls)})`}
               </text>
             </g>
           );
         })}
       </svg>
-
-      {zero.length > 0 ? (
-        <p className="px-2 pb-1 text-2xs text-faint-foreground">
-          窗口内未调用（不占扇区）：{zero.map((z) => z.tool).join("、")}
-        </p>
-      ) : null}
     </div>
   );
 }
@@ -268,4 +256,15 @@ function seriesColor(index: number): string {
 function indexOf(all: McpToolStat[], tool: string): number {
   const i = all.findIndex((d) => d.tool === tool);
   return i < 0 ? 0 : i;
+}
+
+/**
+ * 百分比（不带 `%`）—— 供**半径估算**用。
+ *
+ * ★ 单独一个函数而不是复用组件内的 `pct`：那个在组件里、依赖闭包里的
+ * `total`，而半径必须在 JSX 之前算出来。写成纯函数也让"量文字宽度"
+ * 这件事可以脱离组件推理。
+ */
+function pct0(n: number, total: number): string {
+  return total ? ((n / total) * 100).toFixed(1) : "0.0";
 }

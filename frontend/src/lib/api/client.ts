@@ -531,13 +531,53 @@ export const api = {
    *
    * ★ 这是一个"会变"的资源（每次有人调工具就变），不适合长时间缓存；
    * 页面用 5 秒 staleTime，比 SSE 简单，也比手动刷新诚实。
+   *
+   * `granularity` 不传 = `auto`（后端按窗口挑固定桶宽），与旧版逐字段一致。
+   * `since` 给了就覆盖 `window`，后端回填 `window="custom"`。
    */
-  mcpStats: (window: import("./types").McpStatsWindow = "24h") =>
-    request<import("./types").McpStats>(`/api/mcp/stats?window=${window}`),
+  mcpStats: (
+    window: import("./types").McpStatsWindow = "24h",
+    opts: {
+      granularity?: import("./types").McpStatsGranularity;
+      /** epoch 秒。 */
+      since?: number;
+      /** epoch 秒。 */
+      until?: number;
+    } = {},
+  ) => {
+    const q = new URLSearchParams({ window });
+    if (opts.granularity && opts.granularity !== "auto") {
+      q.set("granularity", opts.granularity);
+    }
+    if (opts.since !== undefined) {
+      q.set("since", String(Math.floor(opts.since)));
+      q.set("until", String(Math.floor(opts.until ?? Math.floor(Date.now() / 1000))));
+    }
+    return request<import("./types").McpStats>(`/api/mcp/stats?${q.toString()}`);
+  },
 
   /** 清空调用台账。返回删掉的条数。 */
   mcpClearStats: () =>
     request<{ cleared: number }>("/api/mcp/stats", { method: "DELETE" }),
+
+  /**
+   * 某个工具的**全部**耗时样本（单方法耗时图用）。
+   *
+   * ★ 不能从 `mcpStats().recent` 里筛：那是最新 30 条**跨工具**记录，
+   * 筛出单个工具往往只剩几条，界面上就会出现"6 次调用"而明细表说"12 次"。
+   */
+  mcpToolSamples: (
+    tool: string,
+    window: import("./types").McpStatsWindow = "24h",
+    opts: { since?: number; until?: number } = {},
+  ) => {
+    const q = new URLSearchParams({ tool, window });
+    if (opts.since !== undefined) {
+      q.set("since", String(Math.floor(opts.since)));
+      q.set("until", String(Math.floor(opts.until ?? Math.floor(Date.now() / 1000))));
+    }
+    return request<import("./types").McpToolSamples>(`/api/mcp/stats/samples?${q.toString()}`);
+  },
 
   /**
    * 换一个新默认 token（旧的立刻失效）。

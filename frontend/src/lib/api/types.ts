@@ -1123,8 +1123,17 @@ export interface McpConfig {
 // 调用统计（/api/mcp/stats）
 // ---------------------------------------------------------------------------
 
-/** 可选的统计窗口。`all` 由后端挑步长，使点数 ≤120。 */
+/** 可选的统计窗口。`all` 由后端挑步长，使点数 ≤120。`custom` 只能由区间参数产生。 */
 export type McpStatsWindow = "1h" | "6h" | "24h" | "7d" | "30d" | "all";
+
+/**
+ * 时间序列的日历粒度。
+ *
+ * ★ `auto` = 沿用窗口自带的**固定桶宽**（"每 N 秒"）；`day/week/month` 用
+ * **日历边界**（"每一天"）。两者不是同义词：固定桶宽在跨 DST 的那天会把
+ * 同一天切成两桶，日历桶不会。
+ */
+export type McpStatsGranularity = "auto" | "day" | "week" | "month";
 
 /**
  * 单个工具的调用统计。
@@ -1162,6 +1171,19 @@ export interface McpStatsPoint {
   error: number;
 }
 
+/**
+ * 一条分工具序列。
+ *
+ * ★ 所有序列共用**同一组**桶起点（后端保证）。各自从自己第一条数据起算会
+ * 让两条线的时间轴不一样，画在同一张图上就是错位，且从图上完全看不出来。
+ * ★ `tool === "其他"` 是合并行：没有它，各条线之和 ≠ 总调用，
+ * 读者会以为数据丢了。
+ */
+export interface McpToolSeries {
+  tool: string;
+  points: McpStatsPoint[];
+}
+
 export interface McpCallBrief {
   tool: string;
   started_at: number;
@@ -1173,6 +1195,26 @@ export interface McpCallBrief {
   trace_id: number | null;
 }
 
+/**
+ * 某个工具的耗时样本（`GET /api/mcp/stats/samples?tool=`）。
+ *
+ * ★ 为什么不从 `McpStats.recent` 里筛：`recent` 是「最近 30 条**跨工具**」，
+ * 筛出单个工具往往只剩几条，界面上就出现「6 次调用」而明细表说「12 次」。
+ * `total` 是这个窗口内的**真实条数**，`returned` 才是画出来的点数。
+ */
+export interface McpToolSamples {
+  tool: string;
+  items: McpCallBrief[];
+  /** 窗口内该工具的调用总数。 */
+  total: number;
+  /** 实际返回的条数（≤ `limit`）。 */
+  returned: number;
+  /** `total > returned` 时必须显示"只画了 N / 共 M 条"。 */
+  truncated: boolean;
+  limit: number;
+  since: number;
+}
+
 export interface McpStatsCoverage {
   /** 表里总共多少行（不受窗口影响）。 */
   total_rows: number;
@@ -1182,6 +1224,41 @@ export interface McpStatsCoverage {
   max_rows: number;
   /** 写入连接的锁等待上限（ms），用来解释"为什么宁可丢也不等"。 */
   limit_ms: number;
+}
+
+/**
+ * 全量累计口径（**不受窗口/区间影响**）。
+ *
+ * ★ 页面顶部三张卡直接吃它。它与 `totals.calls` 是两个不同的分母：
+ * `totals.calls` 是「当前窗口内」，`periods.total` 是「表里全部」。
+ * 把它们当成一回事，换窗口时顶部数字就会跳，而那三张卡本来不该动。
+ *
+ * 边界一律按**本地日历**算：东八区早上 8 点前，UTC 口径会把「今日」
+ * 显示成昨天。
+ */
+export interface McpStatsPeriods {
+  total: number;
+  /** 本地今日 00:00 起。 */
+  today: number;
+  /** 本地本周一 00:00 起（ISO 8601，周一起算）。 */
+  week: number;
+  /** 本地本月 1 日 00:00 起。 */
+  month: number;
+}
+
+/**
+ * 调用方排行里的一行。
+ *
+ * ★ 我们的 `identity` 只有 default / oauth / anonymous 三种，撑不起一张榜；
+ * 真正有区分度的是 `client_id`（哪个 MCP 客户端）。空串归为「未标识」，
+ * **不丢弃**——丢了「各客户端之和 = 总调用」就不成立。
+ */
+export interface McpClientStat {
+  client_id: string;
+  calls: number;
+  /** 0–1，占窗口内全部调用。 */
+  share: number;
+  identity: string;
 }
 
 /**
@@ -1212,16 +1289,35 @@ export interface McpStats {
     names: string[];
   };
   series: McpStatsPoint[];
+  /**
+   * 分工具序列（趋势卡「分工具」开关用）。前 5 个工具 + 「其他」。
+   * 与 `series` 共用同一组桶起点，所以可以直接叠画。
+   */
+  series_by_tool: McpToolSeries[];
+  /** 实际生效的粒度；`auto` 表示序列来自固定桶宽。 */
+  granularity: McpStatsGranularity;
   /** 失败粗分类 → 次数。原始消息在 `recent` 里，分类只用于分组。 */
   error_types: Record<string, number>;
   identities: Record<string, number>;
+  /** 按调用次数降序，最多 10 行。空 `client_id` 也在里面（未标识）。 */
+  by_client: McpClientStat[];
+  /**
+   * `distinct` 是**全量**（历史上来过几个客户端），`active` 是**窗口内**。
+   * 两个数不是一个分母，页面上必须分别标明。
+   */
+  clients: { distinct: number; active: number };
+  /** 全量 / 今日 / 本周 / 本月。与窗口无关。 */
+  periods: McpStatsPeriods;
   slowest: McpCallBrief[];
   /** 最近的调用，最新在前。 */
   recent: McpCallBrief[];
   coverage: McpStatsCoverage;
-  window: McpStatsWindow;
+  /** 给了 `since` 参数时后端回填 `"custom"`。 */
+  window: McpStatsWindow | "custom";
   /** epoch 秒。 */
   since: number;
+  /** epoch 秒；`since` 覆盖 window 时表示区间右端。 */
+  until?: number;
   bucket_s: number;
   source: string;
 }

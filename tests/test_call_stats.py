@@ -355,7 +355,202 @@ def test_prune_keeps_table_bounded(app_client, monkeypatch):
     assert call_stats.count() <= 20, "裁剪后行数不得超过上限"
 
 
+def test_series_sum_equals_totals(app_client, monkeypatch):
+    """★ 序列之和必须等于 `totals.calls`。
+
+    回归：`totals` 只按 `started_at >= since` 统计时，**时间戳落在未来的行**
+    （时钟漂移、补录数据、测试种子）会进 totals 却挤不进任何桶 ——
+    页面上就是「窗口内 267 次」而趋势图图例写「调用 261」。差 6 次，
+    没有任何线索说明差在哪。修法是把窗口当成**闭区间** [since, until]。
+    """
+    from traceview.store import call_stats
+
+    now = time.time()
+    for ts in (now - 7200, now - 3600, now - 60):
+        call_stats.submit({
+            "source": "http", "tool_name": "list_steps", "started_at": ts,
+            "duration_ms": 1.0, "result": "success", "error_type": "",
+            "error_message": "", "identity": "default", "client_id": "",
+            "session_id": "", "scopes": "", "trace_id": 1, "args_bytes": 0,
+            "args_summary": "",
+        })
+    # 两条落在"未来"：它们不属于任何以 now 为右端的窗口
+    for ts in (now + 3600, now + 7200):
+        call_stats.submit({
+            "source": "http", "tool_name": "list_steps", "started_at": ts,
+            "duration_ms": 1.0, "result": "success", "error_type": "",
+            "error_message": "", "identity": "default", "client_id": "",
+            "session_id": "", "scopes": "", "trace_id": 1, "args_bytes": 0,
+            "args_summary": "",
+        })
+    _settle()
+
+    body = app_client.get("/api/mcp/stats?window=24h").json()
+    merged = sum(p["calls"] for p in body["series"])
+    assert merged == body["totals"]["calls"], (
+        f"序列之和 {merged} != totals {body['totals']['calls']}：窗口两端必须对称"
+    )
+    assert body["totals"]["calls"] == 3, "落在未来的 2 条不该进入窗口"
+
+
 def test_health_reports_collector_state(app_client):
     body = app_client.get("/api/health").json()
     assert "stats" in body["mcp"]
     assert body["mcp"]["stats"]["dropped"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 参考页式卡片所需的字段：periods / by_client / 日历粒度 / 分工具序列
+# ---------------------------------------------------------------------------
+
+
+def test_periods_are_independent_of_the_window(app_client):
+    """★ 顶部三张 KPI 卡**不能跟着窗口变**。
+
+    参考页它们是「总调用 / 本月 / 本周」—— 回答"这套东西总共被用了多少"，
+    不属于任何观察窗口。跟窗口一起变，切到 1 小时时顶部会缩成一个小数，
+    读者会以为总量掉了。
+    """
+    app_client.post("/mcp/ai", json={"tool": "list_steps", "arguments": {"trace_id": 1}})
+    _settle()
+
+    narrow = app_client.get("/api/mcp/stats?window=1h").json()
+    wide = app_client.get("/api/mcp/stats?window=all").json()
+
+    assert narrow["periods"] == wide["periods"], "periods 必须与 window 无关"
+    p = narrow["periods"]
+    assert p["total"] >= 1
+    # 今日 ⊇ 本周这一层不一定成立（周一就相等），但都必须是全量的子集
+    assert p["today"] <= p["total"]
+    assert p["week"] <= p["total"]
+    assert p["month"] <= p["total"]
+
+
+def test_period_bounds_use_local_midnight():
+    """今日起点必须是**本地** 00:00，不是 UTC 的。
+
+    ★ 用 UTC 的话，东八区早上 8 点之前「今日累计」会显示成昨天——
+      一个天天出现、且没人会怀疑是程序错的偏差。
+    """
+    import datetime as dt
+
+    from traceview.store.call_stats import period_bounds
+
+    bounds = period_bounds()
+    today = dt.datetime.fromtimestamp(bounds["today"])
+    assert (today.hour, today.minute, today.second) == (0, 0, 0)
+    assert today.date() == dt.date.today()
+
+    week = dt.datetime.fromtimestamp(bounds["week"])
+    assert week.weekday() == 0, "本周必须从周一起算"
+
+    month = dt.datetime.fromtimestamp(bounds["month"])
+    assert month.day == 1
+
+
+def test_calendar_granularity_changes_bucket_boundaries(app_client):
+    """`granularity=day` 的桶起点必须落在本地 00:00，而不是"每 86400 秒"。"""
+    import datetime as dt
+
+    body = app_client.get("/api/mcp/stats?window=30d&granularity=day").json()
+    assert body["granularity"] == "day"
+    assert len(body["series"]) >= 2
+    for point in body["series"]:
+        local = dt.datetime.fromtimestamp(point["t"])
+        assert (local.hour, local.minute, local.second) == (0, 0, 0), (
+            f"日桶起点必须落在本地零点，实际是 {local}"
+        )
+
+
+def test_month_granularity_is_not_every_30_days(app_client):
+    """月桶必须跳到**下月 1 日**，不能"每 30 天"（2 月会被算成 3 月 2 日）。"""
+    import datetime as dt
+
+    body = app_client.get("/api/mcp/stats?window=30d&since="
+                          f"{int(time.time()) - 200 * 86400}&until={int(time.time())}"
+                          "&granularity=month").json()
+    for point in body["series"]:
+        assert dt.datetime.fromtimestamp(point["t"]).day == 1
+
+
+def test_bad_granularity_is_422(app_client):
+    r = app_client.get("/api/mcp/stats?granularity=hour")
+    assert r.status_code == 422
+    assert r.json()["detail"]["argument"] == "granularity"
+
+
+def test_custom_range_overrides_window(app_client):
+    """给了 `since` 就覆盖 window，并回填 `window="custom"`。"""
+    now = int(time.time())
+    body = app_client.get(f"/api/mcp/stats?window=all&since={now - 3600}&until={now}").json()
+    assert body["window"] == "custom"
+    assert body["since"] == pytest.approx(now - 3600, abs=2)
+    assert body["until"] == pytest.approx(now, abs=2)
+
+
+def test_inverted_range_is_422(app_client):
+    now = int(time.time())
+    r = app_client.get(f"/api/mcp/stats?since={now}&until={now - 100}")
+    assert r.status_code == 422
+    assert r.json()["detail"]["argument"] == "until"
+
+
+def test_overlong_range_is_422(app_client):
+    now = int(time.time())
+    r = app_client.get(f"/api/mcp/stats?since={now - 400 * 86400}&until={now}")
+    assert r.status_code == 422
+    assert r.json()["detail"]["argument"] == "since"
+
+
+def test_series_by_tool_adds_up_to_the_series(app_client, monkeypatch):
+    """★ 分工具序列之和必须等于合并序列。
+
+    不等就说明「其他」那一行漏了数据 —— 图上各条线加起来比总量少，
+    而读者只会看到"总数对不上"，没有任何线索说明差在哪。
+    """
+    from traceview.store import call_stats
+
+    monkeypatch.setattr(call_stats, "SPLIT_TOP", 2)
+    for tool in ("list_steps", "get_view", "trace_upload"):
+        app_client.post("/mcp/ai", json={"tool": tool, "arguments": {"trace_id": 1}})
+    _settle()
+
+    for grain in ("auto", "day"):
+        body = app_client.get(f"/api/mcp/stats?window=30d&granularity={grain}").json()
+        merged = sum(p["calls"] for p in body["series"])
+        split = sum(p["calls"] for lane in body["series_by_tool"] for p in lane["points"])
+        assert split == merged, f"granularity={grain} 时 {split} != {merged}"
+
+
+def test_series_by_tool_shares_one_time_axis(app_client):
+    """所有分工具序列必须用**同一组**桶起点。
+
+    各自从自己第一条数据起算，画在同一张图上就是错位，且从图上完全看不出来。
+    """
+    app_client.post("/mcp/ai", json={"tool": "list_steps", "arguments": {"trace_id": 1}})
+    app_client.post("/mcp/ai", json={"tool": "get_view", "arguments": {"trace_id": 1}})
+    _settle()
+    body = app_client.get("/api/mcp/stats?window=7d&granularity=day").json()
+    axes = {tuple(p["t"] for p in lane["points"]) for lane in body["series_by_tool"]}
+    assert len(axes) == 1, "各条线的时间轴不一致"
+
+
+def test_by_client_keeps_unidentified_calls(app_client):
+    """★ 空 `client_id` 必须单独占一行，不能丢。
+
+    丢一个，各条之和就不等于总调用，那个缺口没人解释得了。
+    `/mcp/ai` 这条路径没有 OAuth 身份，`client_id` 就是空串——
+    正好是这条测试要覆盖的真实情况。
+    """
+    app_client.post("/mcp/ai", json={"tool": "list_steps", "arguments": {"trace_id": 1}})
+    _settle()
+    body = app_client.get("/api/mcp/stats?window=all").json()
+
+    rows = body["by_client"]
+    assert rows, "有调用就必须有调用方行"
+    assert sum(r["calls"] for r in rows) == body["totals"]["calls"], (
+        "各客户端之和必须等于总调用（空 client_id 归入未标识）"
+    )
+    assert rows[0]["client_id"] == "", "这条路径没有 client_id，应显示为未标识"
+    assert body["clients"]["active"] == 0, "空 client_id 不算活跃客户端"
+    assert body["clients"]["distinct"] == 0, "空 client_id 也不算进历史客户端数"

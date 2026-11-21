@@ -16,7 +16,11 @@ export const keys = {
   network: (id: number) => ["network", id] as const,
   networkDetail: (id: number, seqNo: number) => ["network", id, seqNo] as const,
   mcpConfig: () => ["mcp-config"] as const,
-  mcpStats: (window: import("./types").McpStatsWindow) => ["mcp-stats", window] as const,
+  mcpStats: (
+    window: import("./types").McpStatsWindow,
+    granularity: import("./types").McpStatsGranularity = "auto",
+    since: number | null = null,
+  ) => ["mcp-stats", window, granularity, since] as const,
   extension: () => ["extension"] as const,
   pageTree: () => ["page-tree"] as const,
   archives: () => ["archives"] as const,
@@ -193,11 +197,21 @@ export function useRotateMcpToken() {
  * `staleTime` 5 秒 + `refetchInterval` 15 秒：这是一个会持续变化的资源
  * （每有人调工具就变），但不是实时监控——15 秒对"看趋势"足够，
  * 又不会让一个没人看的页面一直打后端。
+ *
+ * ★ `granularity` / `since` 都进 query key：它们改变的是**同一份数据的
+ * 另一种切法**，不进 key 会让切"按天/按月"后读到上一档的序列，
+ * 图上看起来正常、实际是错的。
  */
-export function useMcpStats(window: import("./types").McpStatsWindow, enabled = true) {
+export function useMcpStats(
+  window: import("./types").McpStatsWindow,
+  enabled = true,
+  granularity: import("./types").McpStatsGranularity = "auto",
+  since: number | null = null,
+  until: number | null = null,
+) {
   return useQuery({
-    queryKey: keys.mcpStats(window),
-    queryFn: () => api.mcpStats(window),
+    queryKey: keys.mcpStats(window, granularity, since),
+    queryFn: () => api.mcpStats(window, { granularity, since: since ?? undefined, until: until ?? undefined }),
     enabled,
     staleTime: 5_000,
     refetchInterval: 15_000,
@@ -210,6 +224,33 @@ export function useClearMcpStats() {
   return useMutation({
     mutationFn: () => api.mcpClearStats(),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["mcp-stats"] }),
+  });
+}
+
+/**
+ * 单方法耗时样本。
+ *
+ * ★ 与 `useMcpStats` 分开取：`/stats` 里的 `recent` 只有 30 条跨工具记录，
+ * 用它筛单个工具会得到"6 次"而表格说"12 次"——同一个数两个值。
+ *
+ * `enabled` 由调用方给（没选中方法就不该打这个端点）。
+ */
+export function useMcpToolSamples(
+  tool: string | null,
+  window: import("./types").McpStatsWindow,
+  since: number | null,
+  until: number | null,
+) {
+  return useQuery({
+    queryKey: ["mcp-samples", tool, window, since],
+    queryFn: () =>
+      api.mcpToolSamples(tool as string, window, {
+        since: since ?? undefined,
+        until: until ?? undefined,
+      }),
+    enabled: Boolean(tool),
+    staleTime: 5_000,
+    refetchInterval: 15_000,
   });
 }
 

@@ -147,25 +147,67 @@ _WINDOWS: dict[str, tuple[int, int]] = {
 #: ``window=all`` 时从这些步长里挑最小的、使点数 ≤120 的那个。
 _ALL_STEPS = (60, 300, 900, 1800, 3600, 10800, 21600, 43200, 86400)
 
+#: 自定义区间的最长跨度。再长就是"看历史"，用 ``granularity=month`` 更合适，
+#: 而一天一桶拉 3 年（1095 个点）既画不清也没人看。
+MAX_CUSTOM_SPAN_S = 366 * 24 * 3600
+
 
 @router.get("/stats")
-def get_stats(window: str = Query(default="24h", description="1h|6h|24h|7d|30d|all")):
+def get_stats(
+    window: str = Query(default="24h", description="1h|6h|24h|7d|30d|all|custom"),
+    granularity: str = Query(
+        default="auto",
+        description="auto|day|week|month（auto = 沿用窗口自带的固定桶宽）",
+    ),
+    since: float | None = Query(default=None, description="epoch 秒；给了就覆盖 window"),
+    until: float | None = Query(default=None, description="epoch 秒；缺省为 now"),
+):
     """窗口内的调用统计：次数、逐工具占比与分位、时间序列、失败分类。
 
     ★ ``totals`` 里**只有次数**，没有跨工具合并的均值/分位。不同工具耗时
     差两个数量级（``list_steps`` 15ms vs ``get_view`` 冷启动 2.5s），
     合并出来的平均值不描述任何一次真实调用。分位只在单工具内计算。
+
+    ★ ``granularity`` 默认 ``auto`` = 原来的行为（窗口 → 固定桶宽），
+    所以老调用方的响应**逐字段不变**。``day/week/month`` 改用日历边界：
+    「每一天」和「每 86400 秒」在跨 DST 的那天不是一回事。
     """
     from traceview.store import call_stats
 
     now = time.time()
-    if window == "all":
+
+    # ---- 显式区间优先 -----------------------------------------------------
+    if since is not None:
+        if until is None:
+            until = now
+        if until <= since:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "bad_arguments",
+                    "argument": "until",
+                    "expect": "必须大于 since",
+                },
+            )
+        if until - since > MAX_CUSTOM_SPAN_S:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "bad_arguments",
+                    "argument": "since",
+                    "expect": f"跨度不得超过 {MAX_CUSTOM_SPAN_S // 86400} 天",
+                },
+            )
+        window = "custom"
+        eff_since, eff_until = float(since), float(until)
+        span = max(1.0, eff_until - eff_since)
+        bucket_s = next((s for s in _ALL_STEPS if span / s <= 120), _ALL_STEPS[-1])
+    elif window == "all":
         oldest = call_stats.oldest_at()
-        since = oldest if oldest is not None else now
-        span = max(1.0, now - since)
-        bucket_s = next(
-            (s for s in _ALL_STEPS if span / s <= 120), _ALL_STEPS[-1]
-        )
+        eff_since = oldest if oldest is not None else now
+        eff_until = now
+        span = max(1.0, now - eff_since)
+        bucket_s = next((s for s in _ALL_STEPS if span / s <= 120), _ALL_STEPS[-1])
     else:
         if window not in _WINDOWS:
             raise HTTPException(
@@ -177,17 +219,33 @@ def get_stats(window: str = Query(default="24h", description="1h|6h|24h|7d|30d|a
                 },
             )
         span_s, bucket_s = _WINDOWS[window]
-        since = now - span_s
+        eff_since, eff_until = now - span_s, now
+
+    if granularity != "auto" and granularity not in call_stats.CALENDAR_GRAINS:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "bad_arguments",
+                "argument": "granularity",
+                "expect": " | ".join(["auto", *call_stats.CALENDAR_GRAINS]),
+            },
+        )
 
     snapshot = tiers.matrix()
     tools = [t["name"] for t in snapshot["tools"]]
     tier_of = {t["name"]: (t["tier_id"] or "") for t in snapshot["tools"]}
 
     body = call_stats.summary(
-        since=since, bucket_s=bucket_s, tools=tools, tier_of=tier_of, now=now
+        since=eff_since,
+        bucket_s=bucket_s,
+        tools=tools,
+        tier_of=tier_of,
+        now=eff_until,
+        granularity=granularity,
     )
     body["window"] = window
-    body["since"] = since
+    body["since"] = eff_since
+    body["until"] = eff_until
     body["bucket_s"] = bucket_s
     body["source"] = "database"
     return body
@@ -199,6 +257,59 @@ def clear_stats():
     from traceview.store import call_stats
 
     return {"cleared": call_stats.clear()}
+
+
+@router.get("/stats/samples")
+def get_samples(
+    tool: str = Query(min_length=1, description="工具名"),
+    window: str = Query(default="24h", description="1h|6h|24h|7d|30d|all|custom"),
+    since: float | None = Query(default=None),
+    until: float | None = Query(default=None),
+):
+    """某个工具在窗口内的**全部**耗时样本（单方法耗时图用）。
+
+    ★ 为什么单开一个端点，而不复用 `/stats` 里的 `recent`：`recent` 是
+    「最近 30 条**跨工具**」的记录，筛出某个工具往往只剩几条。界面上于是
+    出现「这个方法 6 次调用」而明细表说「12 次」——同一个数两个值打架。
+
+    ★ 超过上限时**如实截断**并给出 `total`，调用方必须显示"只画了 N / 共 M 条"。
+    """
+    from traceview.store import call_stats
+
+    now = time.time()
+    if since is not None:
+        eff_until = float(until) if until is not None else now
+        if eff_until <= since:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": "bad_arguments", "argument": "until", "expect": "必须大于 since"},
+            )
+        eff_since = float(since)
+    elif window == "all":
+        oldest = call_stats.oldest_at()
+        eff_since = oldest if oldest is not None else now
+    else:
+        if window not in _WINDOWS:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "bad_arguments",
+                    "argument": "window",
+                    "expect": " | ".join([*_WINDOWS, "all"]),
+                },
+            )
+        eff_since = now - _WINDOWS[window][0]
+
+    items, total = call_stats.tool_samples(tool, since=eff_since)
+    return {
+        "tool": tool,
+        "items": items,
+        "total": total,
+        "returned": len(items),
+        "truncated": total > len(items),
+        "limit": call_stats.MAX_SAMPLES,
+        "since": eff_since,
+    }
 
 
 __all__ = ["router", "attach"]

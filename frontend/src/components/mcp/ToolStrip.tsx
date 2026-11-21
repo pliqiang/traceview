@@ -27,10 +27,23 @@ export function ToolStrip({
   tool,
   calls,
   emptyHint,
+  total,
+  truncated,
 }: {
   tool: McpToolStat | null;
   calls: McpCallBrief[];
   emptyHint: string;
+  /**
+   * 窗口内该工具的**真实调用总数**。
+   *
+   * ★ 为什么必须传进来：`calls` 可能被后端截断到 120 条。只显示
+   *   `calls.length` 会让"120 次里画了 120 个点"和"500 次里画了 120 个点"
+   *   长得一模一样，而后者已经漏了 380 次。不传时退回 `calls.length`
+   *   （调用方明确知道自己在画全部时才这么做）。
+   */
+  total?: number;
+  /** `calls` 是否被截断。true 时必须说出来。 */
+  truncated?: boolean;
 }) {
   const [ref, W] = useMeasuredWidth(720);
   const H = 92;
@@ -86,7 +99,9 @@ export function ToolStrip({
         <line x1={x0} y1={cy} x2={x1} y2={cy} stroke="var(--border-strong)" strokeWidth="1" opacity="0.85" />
 
         <text x={x0} y={9} className="mono" fontSize="11" fill="var(--faint-foreground)">
-          {`${calls.length} 次调用`}
+          {truncated && total !== undefined
+            ? `${calls.length} / ${total} 次调用（只画最近 ${calls.length} 次）`
+            : `${total ?? calls.length} 次调用`}
         </text>
 
         {calls.length === 0 ? (
@@ -146,6 +161,11 @@ export function ToolStrip({
         <Len color="var(--primary)" label={`成功 ${ok.length}`} />
         <Len color="var(--danger)" label={`失败 ${calls.length - ok.length}`} />
         <span>对数刻度 3ms–3s · 悬浮看单次</span>
+        {truncated && total !== undefined ? (
+          <span className="text-warning" title="后端单方法上限 120 条样本；分位数仍按全部样本计算">
+            只画了最近 {calls.length} 次，共 {total} 次
+          </span>
+        ) : null}
       </div>
     </div>
   );
