@@ -18,7 +18,12 @@ import urllib.request
 
 from playwright.sync_api import sync_playwright
 
-from _e2e_cleanup import restore_page, snapshot_page  # noqa: E402
+from _e2e_cleanup import (  # noqa: E402
+    delete_temp_archive,
+    owns_archive,
+    restore_page,
+    snapshot_page,
+)
 
 BASE = "http://127.0.0.1:9411"
 WEB = "http://127.0.0.1:5273"
@@ -54,6 +59,7 @@ page_key = ""
 real_archive = ""
 temp = ""
 before_page = None
+before_keys: set[str] = set()
 try:
     # 找一页**真的能比**的：需要同一 URL 的至少两份快照，**而且**它已经有块
     # 带着几何 —— 否则这个脚本后面那三条"算位移 / 显示 Δy / 标 same"的断言
@@ -104,11 +110,23 @@ try:
         sys.exit(0)
 
     trace_id, frame_id, seq, phase = pick
+    # ★ 物化前先记下已有归档 key：归档 key 是 `(trace_key, frame_id, seq)` 的哈希，
+    #   **不含 phase**。同一 seq 的不同 phase 会算出**同一个 key** ——
+    #   于是"创建临时归档"可能**直接返回一份真实归档**，后面的 DELETE 就把
+    #   真实数据删了。实测：本次运行的临时归档 key 与基准归档
+    #   `798520b78c89ebca` 完全相同，finally 里那次删除把真实归档删掉、
+    #   并级联清空了 `pcd116bdc51a127a` 的 `r-left` 几何。
+    before_keys = {a["archive_key"] for a in call("GET", "/archives").get("items") or []}
     temp = call(
         "POST",
         f"/traces/{trace_id}/archives",
         {"frame_id": frame_id, "seq": seq, "phase": phase},
     )["archive_key"]
+    if not owns_archive(temp, before_keys):
+        # 撞车：这不是"我创建的"，拿它做实验再删除就是删真实数据。
+        # 明确跳过，而不是硬跑一遍（宁可少一次覆盖，不可误删）。
+        print(f"！临时归档 {temp} 与已有归档同 key（不是本次新建），跳过以免误删")
+        sys.exit(0)
     # 同页校验：不同页就没法比，明确失败而不是假装过了
     tree2 = call("GET", "/pages/tree")
     got = next(
@@ -224,10 +242,12 @@ try:
         check("全程无 JS 报错", not errors, "；".join(errors[:2]))
         browser.close()
 finally:
-    # ★ 先删临时归档，再恢复页面（顺序不能反：delete_archive 会级联清几何）
-    if temp:
+    # ★ 先删临时归档，再恢复页面（顺序不能反：delete_archive 会级联清几何）。
+    # ★ 删除必须走 `delete_temp_archive` 并声明 `owns`：直接 `DELETE` 曾在
+    #   key 撞车时把真实归档删掉（见上面 before_keys 那段）。
+    if temp and owns_archive(temp, before_keys):
         try:
-            call("DELETE", f"/archives/{temp}")
+            delete_temp_archive(temp, owns=True)
             print(f"临时归档已删除: {temp}")
         except Exception as exc:  # noqa: BLE001
             print(f"清理临时归档失败: {exc}")

@@ -70,12 +70,18 @@ export function CompareView({
   /**
    * 两侧共用的缩放：按**两屏里更大的那个视口**算，保证两边都能完整放下。
    * 用各自视口算会让"同一块在两屏里看起来不同宽"，那是缩放造成的假差异。
+   *
+   * ★ 减 24 不是 16：`ArchiveCanvas` 的 stage 是 `p-3`（左右各 12px = 24px），
+   *   而 `stage.w` 是**含 padding 的** clientWidth。减 16 会让画面比可用区
+   *   宽 8px，被 stage 的 `overflow-hidden` 从右边削掉一条 —— 表现为"两屏
+   *   都完整可见，但右边缘少了一截"。主画布（`Pages.tsx` 的 `pageScale`）
+   *   一直减的是 24，这里对齐它。
    */
   const vw = Math.max(lw, rw);
   const vh = Math.max(lh, rh);
   const scale =
     stage.w > 0 && stage.h > 0
-      ? Math.min(1, (stage.w - 16) / vw, (stage.h - 16) / vh)
+      ? Math.min(1, (stage.w - 24) / vw, (stage.h - 24) / vh)
       : 0.4;
 
   const fullLeft: RegionBox = { x: 0, y: 0, w: lw, h: lh };
@@ -88,7 +94,7 @@ export function CompareView({
   const activeLabel = active ? active.name || active.signature : "";
 
   return (
-    <div className="flex min-h-0 flex-1">
+    <div className="flex min-h-0 min-w-0 flex-1">
       <aside className="flex w-[280px] shrink-0 flex-col border-r border-border bg-card">
         <DiffPanel
           diff={diff}
@@ -130,44 +136,52 @@ export function CompareView({
         ) : null}
       </aside>
 
-      {/* 当前选中的差异行：说出来，否则点了一行"画面没反应"会像坏了 */}
-      {activeLabel ? (
-        <div className="flex h-6 shrink-0 items-center gap-1 border-t border-border bg-primary/10 px-2 text-[10px] text-primary">
-          <span className="min-w-0 flex-1 truncate">已选：{activeLabel}</span>
-          <button
-            type="button"
-            onClick={() => setActiveId(null)}
-            className="shrink-0 rounded px-1 text-faint-foreground hover:bg-accent hover:text-foreground"
-          >
-            取消选中
-          </button>
-        </div>
-      ) : null}
-
       {/*
-        两屏并排。各自一个 ArchiveCanvas —— 即各自一个 iframe。
+        右侧：两屏并排。各自一个 ArchiveCanvas —— 即各自一个 iframe。
         只在左侧用 stageRef 量尺寸（两列等宽），右侧给个空 ref。
+
+        ★ 外面这层是 `flex-col`，所以下面那条「已选」提示能**横跨两屏**。
+          它原来直接摆在父级 `flex min-h-0 min-w-0 flex-1` 里，而父级是横排：
+          于是它变成**第三列**，一条 138×24 的小方块把两屏从 870px 挤到 732px。
+          实测（1680 视口）点选一行后两屏各从 411px 缩到 342px。
+          提示条是「给两屏看的说明」，只能是通栏，不能是一个并排的兄弟。
       */}
-      <div className="flex min-w-0 flex-1">
-        <SideCanvas
-          label={leftLabel}
-          archiveKey={leftArchive}
-          stageRef={leftStage}
-          iframeRef={leftIframe}
-          viewport={{ w: lw, h: lh }}
-          win={fullLeft}
-          scale={scale}
-        />
-        <div className="w-px shrink-0 bg-border-strong/60" />
-        <SideCanvas
-          label={rightLabel}
-          archiveKey={rightArchive}
-          stageRef={rightStage}
-          iframeRef={rightIframe}
-          viewport={{ w: rw, h: rh }}
-          win={fullRight}
-          scale={scale}
-        />
+      <div className="flex min-w-0 flex-1 flex-col">
+        {/* 当前选中的差异行：说出来，否则点了一行"画面没反应"会像坏了 */}
+        {activeLabel ? (
+          <div className="flex h-6 shrink-0 items-center gap-1 border-b border-border bg-primary/10 px-2 text-[10px] text-primary">
+            <span className="min-w-0 flex-1 truncate">已选：{activeLabel}</span>
+            <button
+              type="button"
+              onClick={() => setActiveId(null)}
+              className="shrink-0 rounded px-1 text-faint-foreground hover:bg-accent hover:text-foreground"
+            >
+              取消选中
+            </button>
+          </div>
+        ) : null}
+
+        <div className="flex min-w-0 flex-1">
+          <SideCanvas
+            label={leftLabel}
+            archiveKey={leftArchive}
+            stageRef={leftStage}
+            iframeRef={leftIframe}
+            viewport={{ w: lw, h: lh }}
+            win={fullLeft}
+            scale={scale}
+          />
+          <div className="w-px shrink-0 bg-border-strong/60" />
+          <SideCanvas
+            label={rightLabel}
+            archiveKey={rightArchive}
+            stageRef={rightStage}
+            iframeRef={rightIframe}
+            viewport={{ w: rw, h: rh }}
+            win={fullRight}
+            scale={scale}
+          />
+        </div>
       </div>
     </div>
   );
