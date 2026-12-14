@@ -36,7 +36,6 @@ import {
   useDeleteArchive,
   useDeleteElement,
   usePageCandidates,
-  usePageDiff,
   usePageElements,
   usePageLiveness,
   usePageRegions,
@@ -46,6 +45,7 @@ import {
   useSavePageRegions,
 } from "@/lib/api/hooks";
 import { AiSuggestButton } from "@/components/pages/AiSuggestButton";
+import { traceRef } from "@/lib/snapshot-ref";
 import { api } from "@/lib/api/client";
 import type {
   PageRegion,
@@ -514,12 +514,15 @@ export function Pages() {
   // -------------------------------------------------------------------------
   //
   // URL 契约：`#/pages?arch=<当前屏>&cmp=<另一屏>`。**用查询参数不用路径段**
-  // （与 `arch` / `region` 同一套）。`arch` 是基准（之前），`cmp` 是现在 ——
-  // 方向不能反：`delta` 的符号全跟着它，而反了不会报错、只会得到相反结论。
+  // （与 `arch` / `region` 同一套）。`arch` 是基准（之前），`cmp` 是现在。
   //
   // ★ 对比态与单块视图互斥：单块视图是"看这一块"，对比是"看两屏的差异"。
   //   同时开会让「哪一屏的哪一块」失去唯一答案。
-  const diffQuery = usePageDiff(pageKey, selectedKey, cmpKey);
+  //
+  // ★ 这里**不再**取 `usePageDiff`：块级几何对比（「差异」tab）已移除 ——
+  //   它只比标注框的位置尺寸，而真实数据里 6 个页面各只有 1 块、且右侧常常
+  //   是未归档的 trace 快照（没有标注框），于是那一栏恒定为空。
+  //   后端的 `/diff` 接口保留（MCP 与其它调用方仍在用），只是界面不再入口它。
   /** 这一页名下的其它归档（对比时可选）。 */
   const siblingArchives = useMemo(
     () => (selected?.pattern.archives ?? []).filter((a) => a.archive_key !== selectedKey),
@@ -551,6 +554,60 @@ export function Pages() {
     if (!latest) return;
     navigate(`/pages?arch=${selectedKey}&cmp=${latest.archive_key}`);
   }, [compareOpen, cmpKey, siblingArchives, selectedKey]);
+
+  /**
+   * 右屏的**虚拟引用**（`trc:…`）。
+   *
+   * ★ 为什么不复用 `cmpKey`：`cmpKey` 进 URL 是为了"分享链接"，
+   *   而虚拟引用**不该**进 URL —— 它指向的 trace 可以被删，
+   *   存进链接的临时视图过几天就成了打不开的死链接。
+   *   所以虚拟选择只活在组件状态里，刷新即回到默认。
+   */
+  const [compareRightRef, setCompareRightRef] = useState<string | null>(null);
+
+  /**
+   * 对比页里「添加 DOM 页面」的开关。
+   *
+   * ★ 与页头那个 `dialogOpen` **必须分开**：两个入口的后果完全不同 ——
+   *   页头那个会**归档**（写盘 + 进目录树 + 跳转），对比页这个只把快照
+   *   拼成 `trc:` 引用加进本次对比。共用一个开关会让"我点了添加，
+   *   为什么库里多了一份归档"随时踩到。
+   */
+  const [compareAddOpen, setCompareAddOpen] = useState(false);
+
+  /**
+   * 对比弹框里整页采集的忙闲与回话。
+   *
+   * ★ 与切块页的 `collectNote` **分开**：那两个回话各自对应不同的范围
+   *   （"这一块" vs "整页"）。共用一个槽位会出现"我在对比弹框里点采集，
+   *   切块页那边弹出一句关于某一块的话"，读起来像是在说另一件事。
+   */
+  const [compareCollecting, setCompareCollecting] = useState(false);
+  const [compareCollectNote, setCompareCollectNote] = useState<string | null>(null);
+
+  /**
+   * 对比弹框**左屏**的 iframe。
+   *
+   * ★ 必须与主画布的 `iframeRef` 分开：对比态下主画布是刻意不渲染的
+   *   （`compareActive ? null : ...`），它的 ref 永远是 null。
+   *   整页采集要读的是左屏那一份 DOM。
+   */
+  const compareLeftIframe = useRef<HTMLIFrameElement | null>(null);
+
+  /**
+   * 对比态是否打开：URL 里有 `cmp`，**或**用户点了对比但还没有归档可选。
+   *
+   * ★ 必须有这个派生量：右侧选虚拟快照时 URL 里没有 `cmp`，
+   *   但对比视图已经在画左屏了。继续用 `cmpKey` 判断会让主画布也渲染 ——
+   *   同一个页面出现两个 iframe，滚动位置与描框各说各话。
+   */
+  const compareActive = Boolean(cmpKey) || (compareOpen && !cmpKey);
+
+  // 退出对比 / 换左屏时清掉虚拟引用 —— 否则旧选择会挂在新页面上，
+  // 表现为"我明明没选，右侧却是另一份快照"。
+  useEffect(() => {
+    setCompareRightRef(null);
+  }, [cmpKey, selectedKey, compareOpen]);
 
   /**
    * 单块视图：URL 里带 `region=<signature>`。
@@ -1625,6 +1682,108 @@ export function Pages() {
     setCollectTick((n) => n + 1);
   };
 
+  /**
+   * 对比弹框里的**整页采集**。
+   *
+   * ★ 与切块页的 `handleCollect` 是**两条独立路径**，不是它的一层包装：
+   *   - 那条作用于 `focused`（当前块），采集结果归属那个块的 `region_id`、
+   *     坐标相对块框；
+   *   - 本条作用于**整页**，归属为空（`region_id=""`），坐标就是视口坐标。
+   *   硬把它们合成一条会让"到底采了哪一块"取决于调用方传了什么，而那个
+   *   歧义在落盘数据里看不出来（两条的 region_id 都不为空时才可区分）。
+   *
+   * ★ DOM 取自**左屏的 iframe**（`compareLeftIframe`），不是主画布的 ——
+   *   对比态下主画布被刻意不渲染（见 `compareActive ? null : ...`），
+   *   去问主画布只会得到一个 null。
+   */
+  const handleCompareCollect = async () => {
+    if (!selected || compareCollecting) return;
+    const doc = compareLeftIframe.current?.contentDocument;
+    if (!doc || !doc.body) {
+      setCompareCollectNote("左屏还没加载完，稍等一下再采");
+      window.setTimeout(() => setCompareCollectNote(null), 3000);
+      return;
+    }
+
+    // 整页范围 = 左屏这一屏的视口。用 iframe 内文档的实际尺寸而不是常量：
+    // 不同页面高度差很大，写死 1031 会把长页面的下半部分整段漏掉。
+    const box = {
+      x: 0,
+      y: 0,
+      w: doc.documentElement.scrollWidth || doc.body.scrollWidth || 2048,
+      h: doc.documentElement.scrollHeight || doc.body.scrollHeight || 1031,
+    };
+    const items = elementsInRegion(doc, box, 500);
+    if (items.length === 0) {
+      setCompareCollectNote("这一页没找到可识别的元素（可能全是纯布局容器）");
+      window.setTimeout(() => setCompareCollectNote(null), 3500);
+      return;
+    }
+
+    // 去重：已保存的定位（按 selector）+ 已保存定位覆盖的元素（按元素身份）。
+    // 只比 selector 会漏掉 nth 链写法不同的同一元素 —— 那正是切块页踩过的坑。
+    const covered = new Set<Element>();
+    for (const l of allLocators) {
+      const parsed = parsePlaywrightSelector(l.selector);
+      if (!parsed) continue;
+      const el = queryInDocumentTree(doc, parsed);
+      if (el) covered.add(el);
+    }
+    const { fresh } = splitCollected(items, covered);
+    const knownSel = new Set(allLocators.map((l) => l.selector));
+    const freshRows = fresh.filter((it) => !knownSel.has(it.selector));
+
+    if (freshRows.length === 0) {
+      setCompareCollectNote(
+        `没有新元素：${items.length} 个都已有定位或被已有定位覆盖`,
+      );
+      window.setTimeout(() => setCompareCollectNote(null), 5000);
+      return;
+    }
+
+    setCompareCollecting(true);
+    try {
+      await api.pageCollectWhole(
+        pageKey,
+        freshRows.map((it) => ({
+          selector: it.selector,
+          tag: it.tag,
+          text: it.text,
+          local_box: it.local_box,
+        })),
+        // ★ 记在**左屏**这份归档上算指纹：定位是在这一屏的场景下看出来的
+        selected.manifest.archive_key,
+      );
+      setCompareCollectNote(
+        `采集到 ${freshRows.length} 个元素（整页范围，不归属任何块）· 已写入本页定位库`,
+      );
+      window.setTimeout(() => setCompareCollectNote(null), 6000);
+      /*
+        ★ 必须显式 refetch。
+
+          写库成功不等于界面知道：`allLocators` 来自 `usePageElements` 的
+          query 缓存，而 `api.pageCollectWhole` 是**直接 fetch**、没经过
+          query client，所以缓存不会自己失效。漏这一步的表现正是
+          实测踩到的：回执说"采集到 85 个"，中间列仍显示「定位 0」。
+
+        ★ 不用 `collect` mutation 自带的失效逻辑：那个 hook 只在切块页用，
+          它按 `regionId` 组织 key，而这里是整页（regionId 为空）——
+          拿它去失效只会刷到另一个 key 上，看起来"刷新了"但列表还是空。
+      */
+      await locatorsQuery.refetch();
+      // 候选分区也一起刷：新采的元素会改变"哪些快照有候选"的索引，
+      // 中间列切到「差异」时读的是它。
+      void compareCandidatesQuery.refetch();
+    } catch (e) {
+      setCompareCollectNote(
+        `采集失败：${e instanceof Error ? e.message : "未知错误"}`,
+      );
+      window.setTimeout(() => setCompareCollectNote(null), 6000);
+    } finally {
+      setCompareCollecting(false);
+    }
+  };
+
   /** 点一条未保存行：选中它并让详情列编辑它。 */
   const selectStaged = (item: StagedLocator) => {
     setStagedActive(item.selector);
@@ -2510,37 +2669,46 @@ export function Pages() {
                   ) : null}
                 </span>
                 {/*
-                  ★ 对比入口：只在"这一页有多于一屏"时才有意义。
-                    一屏的时候放着它是枚死按钮（点了什么都不发生），比没有更糟。
+                  ★ 对比入口**常驻**（旧条件是 `siblingArchives.length > 0`）。
+
+                    旧条件的理由是"一屏的时候它是一枚死按钮，比没有更糟"。
+                    但实际代价更大：库里 6 个页面各只有 1 份归档 → 这个入口
+                    在真实数据上**从不出现** → 用户不知道有这个功能，
+                    也无从知道"为什么没有"。
+
+                    数据够不够是**运行时**的事，要不要看是**意图**。
+                    进对比态后若还没有可比的屏，右屏会给出「添加 DOM 页面」——
+                    那条路能直接从 trace 里选一屏（不归档），
+                    所以"没有第二份归档"不再是死路。
                 */}
-                {siblingArchives.length > 0 ? (
-                  <button
-                    type="button"
-                    data-tv-compare-toggle={cmpKey ? "1" : "0"}
-                    onClick={() => {
-                      if (cmpKey) {
-                        setCompareOpen(false);
-                        navigate(`/pages?arch=${selectedKey}`);
-                      } else {
-                        setCompareOpen(true);
-                      }
-                    }}
-                    className={
-                      "flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-2xs transition-colors " +
-                      (cmpKey
-                        ? "bg-primary/20 text-primary"
-                        : "text-faint-foreground hover:bg-accent hover:text-foreground")
+                <button
+                  type="button"
+                  data-tv-compare-toggle={cmpKey ? "1" : "0"}
+                  onClick={() => {
+                    if (cmpKey) {
+                      setCompareOpen(false);
+                      navigate(`/pages?arch=${selectedKey}`);
+                    } else {
+                      setCompareOpen(true);
                     }
-                    title={
-                      cmpKey
-                        ? "退出对比"
-                        : `和这一页的另一屏对比（共 ${siblingArchives.length} 屏可选）`
-                    }
-                  >
-                    <Columns2 className="h-3 w-3" />
-                    {cmpKey ? "退出对比" : "对比"}
-                  </button>
-                ) : null}
+                  }}
+                  className={
+                    "flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-2xs transition-colors " +
+                    (cmpKey
+                      ? "bg-primary/20 text-primary"
+                      : "text-faint-foreground hover:bg-accent hover:text-foreground")
+                  }
+                  title={
+                    cmpKey
+                      ? "退出对比"
+                      : siblingArchives.length > 0
+                        ? `和这一页的另一屏对比（共 ${siblingArchives.length} 屏可选）`
+                        : "进入对比：右侧可以从任意 trace 选一屏快照"
+                  }
+                >
+                  <Columns2 className="h-3 w-3" />
+                  {cmpKey ? "退出对比" : "对比"}
+                </button>
                 <button
                   type="button"
                   disabled={regionsQuery.isLoading}
@@ -2595,18 +2763,33 @@ export function Pages() {
                     前面，而单块视图与对比互斥：单块是"看这一块"，对比是
                     "看两屏的差异"，同时开会让「哪一屏的哪一块」失去唯一答案。
                 */}
-                {cmpKey ? (
+                {compareActive ? (
                   <CompareView
-                    diff={diffQuery.data}
-                    loading={diffQuery.isLoading}
-                    error={diffQuery.error}
                     leftArchive={selectedKey}
                     rightArchive={cmpKey}
+                    rightRef={compareRightRef ?? undefined}
                     siblings={siblingArchives}
-                    onPick={(k) => navigate(`/pages?arch=${selectedKey}&cmp=${k}`)}
+                    onPick={(k) => {
+                      // 选了归档：清掉虚拟引用，让归档那份生效（并进 URL 可分享）
+                      setCompareRightRef(null);
+                      navigate(`/pages?arch=${selectedKey}&cmp=${k}`);
+                    }}
+                    onPickRef={(r) => setCompareRightRef(r)}
+                    onAddSnapshot={() => setCompareAddOpen(true)}
+                    onClose={() => {
+                      setCompareOpen(false);
+                      setCompareRightRef(null);
+                      navigate(`/pages?arch=${selectedKey}`);
+                    }}
+                    onCollect={handleCompareCollect}
+                    collecting={compareCollecting}
+                    collectNote={compareCollectNote}
+                    leftIframeRef={compareLeftIframe}
                     leftLabel={selected?.manifest.label ?? selectedKey}
                     rightLabel={
-                      siblingArchives.find((a) => a.archive_key === cmpKey)?.label ?? cmpKey
+                      cmpKey
+                        ? (siblingArchives.find((a) => a.archive_key === cmpKey)?.label ?? cmpKey)
+                        : ""
                     }
                     /*
                       ★ 定位取自**左屏**（`selectedKey` 是基准/旧那一屏）：
@@ -2623,7 +2806,7 @@ export function Pages() {
                   />
                 ) : null}
 
-                {!cmpKey && focused && showRegionList ? (
+                {!compareActive && focused && showRegionList ? (
                   <aside className="flex w-[196px] shrink-0 flex-col border-r border-border bg-card">
                     <RegionListPanel
                       /*
@@ -2693,8 +2876,10 @@ export function Pages() {
                     再多一个 iframe 就是三个画面同时在场，而且这一份还是
                     "基准屏"的第三份拷贝 —— 既浪费 7MB 文档，又让
                     "哪个是我在看的那一屏"没有答案。
+                  ★ 判据是 `compareActive` 而非 `cmpKey`：右侧选虚拟快照时
+                    URL 里没有 `cmp`，但对比视图**已经**在画左屏了。
                 */}
-                {cmpKey ? null : (
+                {compareActive ? null : (
                 <div className="flex min-w-0 flex-1 flex-col">
                   <ArchiveCanvas
                     key={selected.manifest.archive_key}
@@ -2830,7 +3015,7 @@ export function Pages() {
                 )}
 
                 {/* ── 定位：靠边固定时占一列，浮动时是可拖/可拉高的窗 ── */}
-                {!cmpKey && focused && showLocators && locDocked ? (
+                {!compareActive && focused && showLocators && locDocked ? (
                   <DockedPanel width={LOC_DOCK_W} side="right" onToggleDock={toggleLocDock}>
                     <LocatorListPanel
                       locators={regionLocators}
@@ -2866,7 +3051,7 @@ export function Pages() {
                       orphanHint="这一页有失去容器的标注（原切块已被删除）。它们没有被删掉 —— 切块只是容器，标注是人的判断；要重新归属请先选一块切块再采集。"
                     />
                   </DockedPanel>
-                ) : !cmpKey && focused && showLocators ? (
+                ) : !compareActive && focused && showLocators ? (
                   <MovablePanel
                     pos={locPos}
                     width={LOC_W}
@@ -2912,7 +3097,7 @@ export function Pages() {
                   </MovablePanel>
                 ) : null}
 
-                {!cmpKey && focused && showDetail && detailDocked ? (
+                {!compareActive && focused && showDetail && detailDocked ? (
                   <DockedPanel width={DET_W} side="right" onToggleDock={toggleDetailDock}>
                     <LocatorDetailPanel
                       locator={activeLocator}
@@ -2935,7 +3120,7 @@ export function Pages() {
                       aiAnalyze={aiAnalyzeDetail}
                     />
                   </DockedPanel>
-                ) : !cmpKey && focused && showDetail ? (
+                ) : !compareActive && focused && showDetail ? (
                   <MovablePanel
                     pos={detailPos}
                     width={DET_W}
@@ -3043,6 +3228,34 @@ export function Pages() {
           )}
         </div>
       </div>
+
+      {/*
+        ★ 对比页专用：同一个对话框，但 `onConfirm` **不归档**。
+          `AddSnapshotDialog` 的契约就是"只报告意图：调用方负责发请求"，
+          所以这里一行都不改它 —— 选中的快照去哪，由调用方决定。
+      */}
+      <AddSnapshotDialog
+        open={compareAddOpen}
+        onClose={() => setCompareAddOpen(false)}
+        busy={false}
+        confirmLabel="用这一屏"
+        pageHint={
+          selected
+            ? { host: selected.host.host, pathPattern: selected.pattern.path_pattern }
+            : null
+        }
+        onConfirm={(v) => {
+          setCompareRightRef(
+            traceRef({
+              traceId: v.traceId,
+              frameId: v.frameId,
+              seq: v.seq,
+              phase: v.phase,
+            }),
+          );
+          setCompareAddOpen(false);
+        }}
+      />
 
       <AddSnapshotDialog
         open={dialogOpen}

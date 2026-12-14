@@ -463,6 +463,30 @@ export const api = {
     ),
 
   /**
+   * 整页采集（**不归属任何块**）。
+   *
+   * ★ 为什么不复用 `pageCollect` 并把 `regionId` 传空串：那条路由的
+   *   `region_id` 在 **URL 里**（`/regions/{region_id}/elements`），
+   *   传空串会拼成 `/regions//elements` —— 非法路径，实际会 404 而不是"整页"。
+   *   路径形态决定了这两种语义必须分开。
+   * ★ 落盘的 `region_id` 仍是空串，与 `orphan_regions` 清空后的状态同形，
+   *   所以读侧不需要新增分支。
+   */
+  pageCollectWhole: (
+    pageKey: string,
+    items: import("./types").CollectItem[],
+    archiveKey = "",
+  ) =>
+    request<import("./types").CollectResult>(
+      `/api/pages/${pageKey}/elements/collect-all`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ items, archive_key: archiveKey }),
+      },
+    ),
+
+  /**
    * 上报一批定位候选（**非正式层**，采集成功后调用）。
    *
    * ★ 它**不会**碰 `locators.json`：候选是"这个元素还有哪些写法"，与"已保存的

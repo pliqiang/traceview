@@ -34,9 +34,16 @@
 """
 from __future__ import annotations
 
+from typing import Any
+
 from fastapi import HTTPException
 
-from traceview.api import services_materialize, services_pages, services_regions
+from traceview.api import (
+    services_materialize,
+    services_pages,
+    services_regions,
+    services_snapshot_ref,
+)
 
 DIFF_VERSION = "diff/1"
 
@@ -92,15 +99,38 @@ def _classify(left: dict | None, right: dict | None, delta: dict | None) -> str:
     return "same"
 
 
-def _manifest_brief(archive_key: str) -> dict:
-    m = services_materialize.read_manifest(archive_key)
+def _manifest_brief(ref: Any) -> dict:
+    """一侧的"这是哪一屏"简述。
+
+    ★ 虚拟侧（``trc:``）没有 manifest，字段从快照本身取。``viewport`` 必须
+      **问出真值**（对比视图两侧共用一个 scale，一方视口猜错会让"同一块在两屏里
+      看起来不同宽" —— 那是缩放造成的假差异）。
+    """
+    if getattr(ref, "is_archive", True):
+        key = ref.archive_key if not isinstance(ref, str) else ref
+        m = services_materialize.read_manifest(key)
+        return {
+            "archive_key": key,
+            "kind": "archive",
+            "label": m.get("label") or "",
+            "created_at": m.get("created_at") or "",
+            "viewport": {"w": m.get("viewport_w"), "h": m.get("viewport_h")},
+            "source_phase": m.get("source_phase") or "",
+            "source_seq": m.get("source_seq"),
+            "annotated": True,
+        }
+    vp = services_snapshot_ref.viewport_of(ref) or {"w": None, "h": None}
     return {
-        "archive_key": archive_key,
-        "label": m.get("label") or "",
-        "created_at": m.get("created_at") or "",
-        "viewport": {"w": m.get("viewport_w"), "h": m.get("viewport_h")},
-        "source_phase": m.get("source_phase") or "",
-        "source_seq": m.get("source_seq"),
+        "archive_key": "",
+        "kind": "trace",
+        "ref": ref.raw,
+        "label": ref.label(),
+        "created_at": "",
+        "viewport": vp,
+        "source_phase": ref.phase,
+        "source_seq": ref.seq,
+        # ★ 这一个字段是给界面用的：虚拟侧没有标注框，块级差异不适用。
+        "annotated": False,
     }
 
 
@@ -109,10 +139,36 @@ def compare(page_key: str, left: str, right: str) -> dict:
 
     ``left`` 是基准（"之前"），``right`` 是后来（"现在"）。方向影响每个 ``delta``
     的符号，所以调用方必须明确谁是基准 —— 不给默认值。
+
+    ``left`` / ``right`` 是**快照引用**（见 ``services_snapshot_ref``）：
+    ``arc:<archive_key>`` / 裸 ``archive_key`` / ``trc:<trace_id>:<frame_id>:<seq>:<phase>``。
+
+    ★ 虚拟快照（``trc:``）**没有标注框** —— boxes 是人在某份归档上量出来的，
+      没有归档就没有那份记录。所以该侧每一块都是 ``one_side``。这不是缺陷：
+      "没标过框"就是没有框可比。``limits`` 里会写明，否则用户会以为
+      "这块两边都没有"。
+    ★ 但**视口**要到（虚拟侧从 trace 快照里问出来）：两屏用同一个 scale，
+      一方视口猜错会让"同一块在两屏里看起来不同宽" —— 那是假差异。
     """
     page_exists = services_pages.read_meta_or_none(page_key)
     if page_exists is None:
         raise HTTPException(status_code=404, detail=f"页面 {page_key} 不存在")
+
+    try:
+        left_ref = services_snapshot_ref.parse_ref(left)
+        right_ref = services_snapshot_ref.parse_ref(right)
+    except services_snapshot_ref.RefError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "ref_invalid",
+                "message": exc.message,
+                "valid": [
+                    "arc:<archive_key>（或裸 archive_key）",
+                    "trc:<trace_id>:<frame_id>:<seq>:<phase>",
+                ],
+            },
+        ) from None
 
     if left == right:
         raise HTTPException(
@@ -123,22 +179,40 @@ def compare(page_key: str, left: str, right: str) -> dict:
             },
         )
 
+    # 归档那一侧必须属于本页面；虚拟引用不属于任何页面（它是 trace 快照），
+    # 但要求它能读出 DOM —— 读不到就让上层报错，而不是产出一份全 one_side
+    # 的"看起来正常"的结果。
     owned = {
         str(m.get("archive_key"))
         for m in services_pages.archives_of(
             page_key, services_materialize.list_archives()
         )
     }
-    for side, key in (("left", left), ("right", right)):
-        if key not in owned:
+    for side, ref in (("left", left_ref), ("right", right_ref)):
+        if ref.is_archive and ref.archive_key not in owned:
             raise HTTPException(
                 status_code=404,
                 detail={
                     "error": "archive_not_in_page",
                     "side": side,
-                    "detail": f"归档 {key} 不属于页面 {page_key}",
+                    "detail": f"归档 {ref.archive_key} 不属于页面 {page_key}",
                 },
             )
+    for side, ref in (("left", left_ref), ("right", right_ref)):
+        if ref.is_trace and services_snapshot_ref.load_html(ref) is None:
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "error": "snapshot_not_found",
+                    "side": side,
+                    "detail": f"快照 {ref.raw} 读不到（trace 可能已删除）",
+                },
+            )
+
+    # 查 boxes 用的是 archive_key；虚拟侧的 key 取一个必然不存在的值，
+    # 于是该侧天然全是 one_side —— 不需要在循环里加分支。
+    left_key = left_ref.archive_key if left_ref.is_archive else f"__virtual__:{left_ref.raw}"
+    right_key = right_ref.archive_key if right_ref.is_archive else f"__virtual__:{right_ref.raw}"
 
     data = services_regions.read_regions(page_key)
     blocks: list[dict] = []
@@ -147,8 +221,8 @@ def compare(page_key: str, left: str, right: str) -> dict:
 
     for region in data.get("regions") or []:
         boxes = region.get("boxes") or {}
-        lb = _box(boxes, left)
-        rb = _box(boxes, right)
+        lb = _box(boxes, left_key)
+        rb = _box(boxes, right_key)
         delta = _delta(lb, rb)
         status = _classify(lb, rb, delta)
         counts[status] = counts.get(status, 0) + 1
@@ -164,10 +238,18 @@ def compare(page_key: str, left: str, right: str) -> dict:
             "delta": delta,
         }
         # 只有两侧都有几何时才能给截图地址：给一个 404 的地址比不给更糟
-        if lb is not None:
-            item["left_shot"] = services_pages.shot_url(page_key, item["id"], left)
-        if rb is not None:
-            item["right_shot"] = services_pages.shot_url(page_key, item["id"], right)
+        # ★ `str(item["id"])`：`item` 是 `dict[str, Any]`，直接传下标取出的值
+        #   在类型上是 `Any`，mypy 报不进 `shot_url`。块的 id 本来就是字符串
+        #   （见上面 `"id": region.get("id") or ""`），这里只是把它说清楚。
+        block_id = str(item["id"])
+        if lb is not None and left_ref.is_archive:
+            item["left_shot"] = services_pages.shot_url(
+                page_key, block_id, left_ref.archive_key
+            )
+        if rb is not None and right_ref.is_archive:
+            item["right_shot"] = services_pages.shot_url(
+                page_key, block_id, right_ref.archive_key
+            )
         blocks.append(item)
 
     # 变了的东西放前面：这份响应的用途就是"先看哪里不一样"
@@ -182,8 +264,8 @@ def compare(page_key: str, left: str, right: str) -> dict:
     return {
         "page_key": page_key,
         "diff_version": DIFF_VERSION,
-        "left": _manifest_brief(left),
-        "right": _manifest_brief(right),
+        "left": _manifest_brief(left_ref),
+        "right": _manifest_brief(right_ref),
         "move_threshold": MOVE_THRESHOLD,
         "size_threshold": SIZE_THRESHOLD,
         "summary": {
@@ -194,22 +276,43 @@ def compare(page_key: str, left: str, right: str) -> dict:
         "blocks": blocks,
         # ★ 不能回答的问题，逐条写出来。响应里没有这个字段，调用方就会自己去
         #   猜"为什么元素数没变"，而它猜出来的答案一定是错的。
-        "limits": [
-            "只有块级：name/kind 是页面级一份，两份快照之间不可能不同，"
-            "所以这里只比几何（位移 / 缩放）。",
-            "没有元素级 diff（增删 / 文本）：标注的 selector 与冻结视图的 sel 是"
-            "两套写法（真实页面 75 条标注命中 0 条），且冻结视图不含元素几何 ——"
-            "按相对位置配对也无从算起。要先存一份元素几何冻结才能做。",
-            "不做像素 diff：iframe 不能被 canvas 抓取，html2canvas 对 grid/flex/"
-            "web font 支持不全，出来的图会撒谎。",
-            "配对只按 signature，不按位置猜：配不上就是 one_side，"
-            "而不是「新增/删除」——块本身一直都在，只是这一屏没标框。",
-        ],
+        "limits": _limits(left_ref, right_ref),
         "next": (
             "用 left_shot / right_shot 并排看图；"
             "要看这一块在这一屏的完整信息走 get_region_screenshot 或页面详情"
         ),
     }
+
+
+def _limits(left_ref: Any, right_ref: Any) -> list[str]:
+    """这份块级对比**不能**被拿去证明什么。
+
+    ★ 虚拟快照那一条必须单独说：它不是"这块两边都没有"，而是
+      "这一侧压根没有标注框可读"。不说清的话，用户会以为页面真的少了那些块。
+    """
+    out = [
+        "只有块级：name/kind 是页面级一份，两份快照之间不可能不同，"
+        "所以这里只比几何（位移 / 缩放）。",
+        "没有元素级 diff（增删 / 文本）：标注的 selector 与冻结视图的 sel 是"
+        "两套写法（真实页面 75 条标注命中 0 条），且冻结视图不含元素几何 ——"
+        "按相对位置配对也无从算起。要先存一份元素几何冻结才能做。",
+        "不做像素 diff：iframe 不能被 canvas 抓取，html2canvas 对 grid/flex/"
+        "web font 支持不全，出来的图会撒谎。",
+        "配对只按 signature，不按位置猜：配不上就是 one_side，"
+        "而不是「新增/删除」——块本身一直都在，只是这一屏没标框。",
+    ]
+    virtual_sides = [
+        name
+        for name, ref in (("左", left_ref), ("右", right_ref))
+        if not getattr(ref, "is_archive", True)
+    ]
+    if virtual_sides:
+        out.append(
+            f"{'/'.join(virtual_sides)}侧是**未物化的 trace 快照**：它没有标注框，"
+            "所以每一块在这一侧都是 one_side（不是「这块没有」）。"
+            "要查块级差异请用已归档的那一屏。"
+        )
+    return out
 
 
 __all__ = ["DIFF_VERSION", "MOVE_THRESHOLD", "SIZE_THRESHOLD", "compare"]

@@ -49,18 +49,33 @@ HEAD_HTML = [
 ]
 
 
-def _cache(html: list, key: str = "ark"):
-    """装好 DOM 的 ``TreeCache``（不读盘）。
+def _cache(html: list):
+    """一份**对任何 key 都返回同一份 DOM** 的 ``TreeCache``（不读盘）。
 
-    ★ 直接填 ``_trees``：这个缓存的契约就是"按归档存节点表"（见模块注释），
-      预填等于"这份归档已经读好了"，与真实路径语义一致。
+    ★ 为什么不再硬编码 key：``verify`` 现在用**引用原文**当缓存 key
+      （``arc:base`` / ``trc:5:frame@main:2:after`` …），因为同一次请求里
+      两侧可能是不同种类的引用。硬编码 ``"base"`` 会让所有行都落到
+      "读不到 DOM" 分支 → 全判 ``invalid``，而那看起来像是判定逻辑坏了。
+
+    ★ 做法是覆盖 ``attach``（``_prepare`` 统一走它的那个入口）：无论问哪个
+      key，都把这份 DOM 装上。比"猜 key 长什么样"稳 —— 以后 key 规则再变，
+      这条测试不用跟着改。
+
+    ★ 覆盖 ``ready`` 不够：``_prepare`` 为归档那条路也只调 ``attach``
+      （装填与查询必须同一个 key）。只覆盖 ``ready`` 会让归档侧 key 装不上。
     """
     from traceview.api import services_fingerprint as sf
     from traceview.view import dom_match
 
     cache = sf.TreeCache()
-    cache._raw[key] = html
-    cache._trees[key] = dom_match.build_nodes(html)
+    built = dom_match.build_nodes(html)
+
+    def attach(key: str, _html: object = None) -> bool:  # noqa: ANN001
+        cache._raw[key] = html  # noqa: SLF001
+        cache._trees[key] = built  # noqa: SLF001
+        return built is not None
+
+    cache.attach = attach  # type: ignore[method-assign]
     return cache
 
 
@@ -113,17 +128,21 @@ def test_resolve_status_maps_to_four_states():
 
 
 def _patch_caches(monkeypatch, base_html, head_html):
-    """让 ``verify`` 内部 new 出来的两个 cache 都读到我们的夹具。"""
+    """让 ``verify`` 内部 new 出来的两个 cache 都读到我们的夹具。
 
-    def factory(html):
-        def make():
-            return _cache(html)
+    ★ 按**创建顺序**分配：第一个 `TreeCache()` 是 base，第二个是 head。
+      这个顺序是 `verify` 里的实现细节，但把它显式写在这里比让两个 cache
+      各自去猜 DOM 更可控 —— 猜错的话两侧读到同一份 DOM，
+      所有行都会是 `ok`，而那种"全绿"最难发现是错的。
 
-        return make
-
+    ★ 还要把 `services_snapshot_ref.load_html` 也替掉：`_prepare` 现在会先
+      调它取 DOM 再 `attach`。不替的话这条单测会去真读盘（这份测试的
+      全部意义就是"不读盘、只验判定逻辑"），而读不到就整批 `invalid`。
+      按引用种类分流：`trc:` → 用 head 夹具，归档 → base 夹具。
+    """
     calls = {"n": 0}
-    base_c = _cache(base_html, "base")
-    head_c = _cache(head_html, "head")
+    base_c = _cache(base_html)
+    head_c = _cache(head_html)
 
     def fake_cls():
         calls["n"] += 1
@@ -132,7 +151,15 @@ def _patch_caches(monkeypatch, base_html, head_html):
     monkeypatch.setattr(
         "traceview.api.services_fingerprint.TreeCache", fake_cls
     )
-    return factory
+
+    from traceview.api import services_snapshot_ref as sref
+
+    def fake_load_html(ref):  # noqa: ANN001
+        # 两侧都在 `_prepare` 里调用；用"是否已分配过 base"来区分不够稳，
+        # 因此按 kind 判：虚拟引用只可能是 head（本文件里 base 都是归档）。
+        return head_html if ref.is_trace else base_html
+
+    monkeypatch.setattr(sref, "load_html", fake_load_html)
 
 
 def _run_verify(monkeypatch, rows, base_html=BASE_HTML, head_html=HEAD_HTML, **kw):
@@ -239,11 +266,24 @@ def test_verify_unreadable_head_makes_everything_invalid(monkeypatch):
     monkeypatch.setattr(mod, "collect_locators", lambda *a, **k: list(rows))
 
     class _Dead:
-        def ready(self, k):
+        """读不到 DOM 的替身。
+
+        ★ 必须同时提供 ``attach``：``_prepare`` 现在统一走它（装填与查询
+          用同一个 key，见那里的注释）。只实现 ``ready`` 会在调用处抛
+          ``AttributeError`` —— 那看起来像实现坏了，其实只是替身缺一个方法。
+        """
+
+        def ready(self, k):  # noqa: ANN001, ANN201
             return False
 
-        def resolve(self, k, s):
+        def attach(self, k, html):  # noqa: ANN001, ANN201
+            return False
+
+        def resolve(self, k, s):  # noqa: ANN001, ANN201
             return "unsupported", []
+
+        def resolve_count(self, k, s):  # noqa: ANN001, ANN201
+            return "unsupported", 0, []
 
     monkeypatch.setattr("traceview.api.services_fingerprint.TreeCache", _Dead)
     got = mod.verify("pk", "base", "head")

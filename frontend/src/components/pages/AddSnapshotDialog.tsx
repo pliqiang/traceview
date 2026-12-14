@@ -58,6 +58,7 @@ export function AddSnapshotDialog({
   onConfirm,
   pageHint,
   busy,
+  confirmLabel = "归档这一屏",
 }: {
   open: boolean;
   onClose: () => void;
@@ -72,6 +73,16 @@ export function AddSnapshotDialog({
   /** 已选中的树节点（host + 路径），用于"只显示这个页面"的提示与过滤。 */
   pageHint?: { host: string; pathPattern: string } | null;
   busy?: boolean;
+  /**
+   * 确认按钮的文案。
+   *
+   * ★ 默认值保持「归档这一屏」—— 页头那个调用方点确认**真的会归档**（写盘 +
+   *   进目录树 + 跳转），文案必须如实。
+   * ★ 对比页那个调用方**不归档**（只拼成 `trc:` 引用加进本次对比），
+   *   所以它传「用这一屏」。文案跟着后果走，否则用户会以为点一下就要
+   *   存一份几 MB 的归档。
+   */
+  confirmLabel?: string;
 }) {
   const [search, setSearch] = useState("");
   // ★ 默认**不**过滤：一进弹框就把范围收窄到某一页，通常不是用户此刻的意图，
@@ -292,7 +303,14 @@ export function AddSnapshotDialog({
             }}
             className="rounded bg-primary px-2.5 py-1 text-2xs text-primary-foreground hover:opacity-90 disabled:opacity-40"
           >
-            {busy ? "归档中…" : "归档这一屏"}
+            {/*
+              ★ 文案必须跟着**后果**走，不能写死「归档这一屏」。
+                同一个对话框现在有第二个调用方（对比页）：那里确认后**不归档**，
+                只把快照拼成引用加进本次对比 —— 不写盘、不进目录树。
+                文案写死会让用户以为"点一下就要存一份几 MB 的归档"，
+                从而不敢点，或者点了之后到处找那份凭空出现的归档。
+            */}
+            {busy ? `${confirmLabel}中…` : confirmLabel}
           </button>
         </>
       }

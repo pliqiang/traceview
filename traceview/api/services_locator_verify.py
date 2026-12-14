@@ -56,7 +56,12 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from traceview.api import services_candidates, services_fingerprint, services_locators
+from traceview.api import (
+    services_candidates,
+    services_fingerprint,
+    services_locators,
+    services_snapshot_ref,
+)
 
 log = logging.getLogger(__name__)
 
@@ -162,7 +167,10 @@ def collect_locators(
                 }
             )
 
-    if source in (SOURCE_COLLECTED, "both"):
+    if source in (SOURCE_COLLECTED, "both") and base_archive:
+        # ★ `base_archive` 为空 = base 是虚拟快照（trc:）—— 候选是**在某个归档上
+        #   算出来并落盘**的，虚拟快照没有这份文件。跳过而不是硬造一个 key 去读：
+        #   硬读会得到空分区，与"这个归档确实没有候选"长得一样，调用方分不清。
         part = services_candidates.ensure_candidates(page_key, base_archive)
         by_selector = (part.get("partition") or {}).get("by_selector") or {}
         for _identity, row in by_selector.items():
@@ -190,23 +198,53 @@ def collect_locators(
     return rows
 
 
+def _prepare(cache: Any, ref: Any, key: str) -> bool:
+    """把这一屏的 DOM 装进缓存，返回是否可用。
+
+    ★ 装填与查询必须用**同一个 key**。实测踩到：归档侧原先用
+      ``cache.ready(ref.archive_key)`` 装填（key = ``abc123``），
+      而查询用的是 ``ref_to_str()``（key = ``arc:abc123``）——
+      两者不一致，于是 ``resolve_count`` 落到"这个 key 没装过"的分支，
+      再去读盘找名叫 ``arc:abc123`` 的归档目录（当然没有），
+      整批报 ``unsupported``。那个错误的形状"看起来完全正常"：
+      每条都"求不了"，而不是报错。
+
+    所以这里统一：**装填时就用最终查询用的 key**。
+
+    - 归档：``cache.attach(key, load_html(ref))``。不能只靠
+      ``ready(archive_key)``，因为那个方法内部用的 key 是 archive_key 本身，
+      与 ``key``（带 ``arc:`` 前缀）对不上。
+    - 虚拟：同样 ``attach``。
+    """
+    html = services_snapshot_ref.load_html(ref)
+    return cache.attach(key, html)
+
+
 def verify(
     page_key: str,
-    base_archive: str,
-    head_archive: str,
+    base_ref: str,
+    head_ref: str,
     *,
     source: str = "both",
     limit: int = 1000,
 ) -> dict[str, Any]:
     """把旧屏的定位拿到新屏上验证。
 
-    ``base_archive`` 是基准（"改造前"），``head_archive`` 是后来（"改造后"）。
+    ``base_ref`` / ``head_ref`` 是**快照引用**（见 ``services_snapshot_ref``）：
+
+    - ``arc:<archive_key>`` 或裸 ``archive_key`` —— 已物化的归档
+    - ``trc:<trace_id>:<frame_id>:<seq>:<phase>`` —— trace 里未物化的快照
+
     方向**固定**：旧 → 新。反过来没有意义（新屏的定位在旧屏上没有参照物）。
 
     ★ 两侧各用一个 ``TreeCache`` 实例：它是"一次请求内复用同一份 DOM 树"的缓存，
       两个归档塞进同一个实例虽然能工作（按 key 分开存），但会让"这一侧的树"
       与"那一侧的树"共用一个生命周期 —— 一侧加载失败时很容易把另一侧
       也判成 ``unsupported``，而那种错误在结果里看起来完全正常。
+
+    ★ 虚拟快照（``trc:``）没有候选分区，所以 ``source=collected`` 取不到东西
+      （``collect_locators`` 只在 base 是归档时才有候选）。这不是缺陷：
+      候选是"在某个归档上算出来并落盘的"，没落过盘就没有。``limits`` 会写明。
     """
     if source not in VALID_SOURCES:
         raise ValueError(
@@ -215,26 +253,35 @@ def verify(
     if limit <= 0:
         raise ValueError("limit 必须大于 0")
 
-    rows_in = collect_locators(page_key, base_archive, source=source)
+    # ★ 引用解析失败要**抛**（路由层翻成 422）：格式错与"数据没了"是两件事。
+    base_parsed = services_snapshot_ref.parse_ref(base_ref)
+    head_parsed = services_snapshot_ref.parse_ref(head_ref)
+
+    # 候选只可能来自归档：虚拟引用的 base 不给 collected
+    collect_from = base_parsed.archive_key if base_parsed.is_archive else ""
+    rows_in = collect_locators(page_key, collect_from, source=source)
     truncated = max(0, len(rows_in) - limit)
     rows_in = rows_in[:limit]
 
     base_cache = services_fingerprint.TreeCache()
     head_cache = services_fingerprint.TreeCache()
+    # ★ 用引用原文当缓存 key：归档与虚拟引用在同一个缓存里也不会串
+    base_key = services_snapshot_ref.ref_to_str(base_parsed)
+    head_key = services_snapshot_ref.ref_to_str(head_parsed)
 
     # 两侧是否读得到 DOM：读不到时所有行都是 invalid，原因要能说出来
-    base_ready = base_cache.ready(base_archive)
-    head_ready = head_cache.ready(head_archive)
+    base_ready = _prepare(base_cache, base_parsed, base_key)
+    head_ready = _prepare(head_cache, head_parsed, head_key)
 
     rows: list[dict[str, Any]] = []
     for item in rows_in:
         sel = item["selector"]
         if base_ready:
-            base_status, base_hits, _ = base_cache.resolve_count(base_archive, sel)
+            base_status, base_hits, _ = base_cache.resolve_count(base_key, sel)
         else:
             base_status, base_hits = "unsupported", 0
         if head_ready:
-            head_status, head_hits, _ = head_cache.resolve_count(head_archive, sel)
+            head_status, head_hits, _ = head_cache.resolve_count(head_key, sel)
         else:
             head_status, head_hits = "unsupported", 0
 
@@ -273,8 +320,13 @@ def verify(
 
     return {
         "page_key": page_key,
-        "base_archive": base_archive,
-        "head_archive": head_archive,
+        # ★ 字段名保持 `base_archive` / `head_archive`（**兼容** MCP 与前端已有
+        #   断言），但值是**引用原文**（可能是 `trc:…`）。调用方本来就把它们
+        #   当"标识"用，不解析内容；真要看是哪种，读下面的 `base_kind`。
+        "base_archive": base_ref,
+        "head_archive": head_ref,
+        "base_kind": base_parsed.kind,
+        "head_kind": head_parsed.kind,
         "verify_version": VERIFY_VERSION,
         "summary": {
             "total": len(rows),
@@ -291,12 +343,20 @@ def verify(
             head_ready=head_ready,
             truncated=truncated,
             source=source,
+            base_is_archive=base_parsed.is_archive,
+            head_is_archive=head_parsed.is_archive,
         ),
     }
 
 
 def _limits(
-    *, base_ready: bool, head_ready: bool, truncated: int, source: str
+    *,
+    base_ready: bool,
+    head_ready: bool,
+    truncated: int,
+    source: str,
+    base_is_archive: bool = True,
+    head_is_archive: bool = True,
 ) -> list[str]:
     """这份结论**不能**被拿去证明什么。
 
@@ -310,9 +370,18 @@ def _limits(
         "只从旧屏取定位；新屏新增的元素不在本次范围内",
         "multi 只报命中个数，不判断命中元素是不是当初那一个"
         "（跨屏没有基准元素可比，做元素配对会给出会撒谎的结论）",
-        "服务端在归档的冻结 DOM 上求值：不执行页面脚本，也不判可见性",
+        "服务端在快照的冻结 DOM 上求值：不执行页面脚本，也不判可见性",
         "多段 >> 链（含 internal:control=enter-frame 的跨帧写法）报 invalid，不做跨帧求值",
     ]
+    # ★ 虚拟快照（未物化）要说清两件事：它没有候选、也没有标注框。
+    #   不说的话"source=both 却只有已保存那几条"会看起来像采集丢了。
+    if not base_is_archive and source in (SOURCE_COLLECTED, "both"):
+        out.append(
+            "旧屏是未物化的 trace 快照，没有候选分区，"
+            "所以只验了已保存的定位（collected 那批不参与）"
+        )
+    if not head_is_archive:
+        out.append("新屏是未物化的 trace 快照：能验定位，但它没有标注框，块级差异不适用")
     if not base_ready:
         out.append(f"旧屏读不到 DOM，全部结论都是 invalid（source={source} 的定位未生效）")
     if not head_ready:

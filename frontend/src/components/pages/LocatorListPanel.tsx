@@ -301,6 +301,7 @@ export function LocatorListPanel({
   stagedActive,
   stagesaving,
   onSelect,
+  onOpenDetail,
   onCollect,
   onSelectStaged,
   onDropStaged,
@@ -342,6 +343,15 @@ export function LocatorListPanel({
   /** 保存进行中（未保存行上的丢弃按钮要禁用）。 */
   stagesaving?: boolean;
   onSelect: (locator: PageElement) => void;
+  /**
+   * **双击**一行 → 打开详情。
+   *
+   * ★ 为什么与 `onSelect` 分开：单击是"我要看这个元素在哪"（描框），
+   *   双击是"我要看这条的完整信息"（详情）。合成一个动作的话，
+   *   每点一行都弹一次详情，翻列表就变成不停地关弹框。
+   * ★ 不传 = 双击与单击等价（切块页那边详情是常驻列，不需要这个入口）。
+   */
+  onOpenDetail?: (locator: PageElement) => void;
   onCollect?: () => void;
   /** 选中一条未保存行 → 详情列编辑它。 */
   onSelectStaged?: (item: StagedLocator) => void;
@@ -638,6 +648,7 @@ export function LocatorListPanel({
                 /* 模板标记：它代表一族元素，不是 liveness 结论，单独一个属性 */
                 data-tvr-template={loc.template ? "1" : "0"}
                 onClick={() => onSelect(loc)}
+                onDoubleClick={() => onOpenDetail?.(loc)}
                 title={
                   live
                     ? `${loc.selector}\n${view?.label}：${live.why}`

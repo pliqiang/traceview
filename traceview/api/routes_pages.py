@@ -57,6 +57,7 @@ from traceview.api import (
     services_pages,
     services_regions,
     services_shot,
+    services_snapshot_ref,
 )
 from traceview.model import NotFound
 from traceview.store import layout
@@ -308,8 +309,10 @@ def get_page_diff(page_key: str, left: str, right: str):
       理由写在里面）。跳过它就会误以为"元素数没变等于页面没变"。
     """
     _page(page_key)
-    _safe(left, "归档")
-    _safe(right, "归档")
+    # ★ 不能再用 `_safe()`：它守的是 archive_key（`[A-Za-z0-9._-]`），
+    #   而快照引用里有点号冒号（`trc:5:frame@main:2:after`）—— 会被判非法。
+    #   引用的合法性由 `parse_ref` 判，`services_diff.compare` 里还会再解析一次
+    #   （它是所有入口的公共层，不能指望路由替它把关）。
     return services_diff.compare(page_key, left, right)
 
 
@@ -343,8 +346,27 @@ def get_locator_verify(
       新屏新增的元素不在范围内 —— 跳过它会以为"四态是完整判断"。
     """
     _page(page_key)
-    _safe(base, "归档")
-    _safe(head, "归档")
+    # ★ 这里**不能**用 `_safe()`：它是 archive_key 的守卫（`[A-Za-z0-9._-]`），
+    #   而快照引用里有点号冒号（`trc:5:frame@main:2:after`）—— 会被判非法，
+    #   于是每个虚拟引用都 404，看起来像"这份快照不存在"。
+    #   引用的合法性由 `parse_ref` 自己判，它给出的错误信息也更具体。
+    try:
+        # 解析一次就够：这里只借它做**校验**（非法引用要 422，而不是让
+        # 下游去猜）。真实的解析发生在 `verify` 内部，它拿到的仍是原文。
+        services_snapshot_ref.parse_ref(base)
+        services_snapshot_ref.parse_ref(head)
+    except services_snapshot_ref.RefError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "ref_invalid",
+                "message": exc.message,
+                "valid": [
+                    "arc:<archive_key>（或裸 archive_key）",
+                    "trc:<trace_id>:<frame_id>:<seq>:<phase>",
+                ],
+            },
+        ) from None
     if base == head:
         # 同一份快照自己比自己，每一条都会是 ok —— 那不是结论，是没做事。
         # 与 ``/diff`` 一样在入口挡住，别让它产出一份看起来正常的空转结果。
@@ -608,6 +630,25 @@ def post_collect_elements(page_key: str, region_id: str, body: CollectBody):
     _safe(region_id, "区域")
     return services_locators.collect(
         page_key, region_id, body.model_dump(), archive_key=body.archive_key, actor="human"
+    )
+
+
+@router.post("/pages/{page_key}/elements/collect-all")
+def post_collect_whole_page(page_key: str, body: CollectBody):
+    """整页采集：把元素收进本页定位库，**不归属任何块**。
+
+    ★ 为什么单独一条路由，而不是让上面那条接受空 ``region_id``：
+      那条的 ``region_id`` 在**路径里**（``/regions/{region_id}/elements``），
+      空串会拼成 ``/regions//elements`` —— 那是非法路径，实际会 404，
+      不会变成"整页"。路径形态决定了这两种语义必须分开。
+
+    ★ 落盘的 ``region_id`` 是空串，和 ``orphan_regions`` 清空后的状态
+      同形 —— "没有容器的标注"本来就是合法状态（见 ``get_page_elements``
+      的说明），所以读侧不需要新增分支。
+    """
+    _page(page_key)
+    return services_locators.collect(
+        page_key, "", body.model_dump(), archive_key=body.archive_key, actor="human"
     )
 
 

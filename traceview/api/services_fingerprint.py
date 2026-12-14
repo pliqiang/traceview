@@ -190,6 +190,28 @@ class TreeCache:
         self.ready(archive_key)
         return self._trees[archive_key]
 
+    def attach(self, key: str, html: object) -> bool:
+        """把一份**已经在手上**的 node-array 装进缓存，返回是否可用。
+
+        给"虚拟快照引用"用（``services_snapshot_ref``）：那种引用不是归档，
+        ``ready()`` 走 ``load_html_for_archive`` 会读不到东西 —— 但上层
+        （求值、四态）完全不该关心"这份 DOM 是归档来的还是 trace 来的"。
+
+        ★ ``key`` 是**任意**标识（可以是 ``trc:5:frame@main:2:after`` 这种
+          引用原文），不要求是 archive_key：这个类本质是"按 key 缓存 DOM"，
+          而"key 必须是归档"是调用方的假设，不是它的。
+        ★ 装不进来（空列表 / 结构不对）返回 ``False``，之后 ``ready()``
+          对该 key 返回 ``False`` → 上层报 ``unsupported``（不是 ``miss``）。
+        """
+        if not isinstance(html, list) or not html:
+            self._raw[key] = html
+            self._trees[key] = None
+            return False
+        self._raw[key] = html
+        built = dom_match.build_nodes(html)
+        self._trees[key] = built
+        return built is not None
+
     def resolve(
         self, archive_key: str, selector: str
     ) -> tuple[str, list[dom_match.DomNode]]:

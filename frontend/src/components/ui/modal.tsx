@@ -18,6 +18,8 @@ export function Modal({
   children,
   footer,
   className = "",
+  fullscreen = false,
+  bodyClassName = "",
 }: {
   open: boolean;
   onClose: () => void;
@@ -25,6 +27,24 @@ export function Modal({
   children: ReactNode;
   footer?: ReactNode;
   className?: string;
+  /**
+   * 占满屏幕宽度（而不是由内容撑开）。
+   *
+   * ★ 为什么这是一个布尔量而不是让调用方传 `w-[96vw]`：两种宽度 utility
+   *   （`w-fit` / `w-[96vw]`）的胜负取决于编译后 CSS 的先后顺序，
+   *   与 JSX 拼接顺序无关。实测：调用方传了 `w-[96vw]`，弹框仍只有 729px。
+   *   把互斥的两种模式做成显式分支，就不会有"类写了但没生效"这种哑谜。
+   */
+  fullscreen?: boolean;
+  /**
+   * 内层容器（标题/内容/页脚的那一层）的类。
+   *
+   * ★ 为什么需要它：`<dialog>` 上有 `w-fit`，宽度**由这一层撑开**。
+   *   只在 `className` 上写宽度是不够的 —— dialog 宽了，这一层仍是 `w-fit`
+   *   （按内容），于是"弹框很大、内容缩在中间一小块"。
+   *   要占满就得让这一层也拿到 `w-full h-full`。
+   */
+  bodyClassName?: string;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
 
@@ -51,15 +71,20 @@ export function Modal({
       className={
         // m-auto 让 showModal 的默认定位回正（浏览器给的是 margin:auto + fixed）
         //
-        // ★ 宽度**不写死**：`w-fit` 让弹框由内容决定，调用方自己定尺寸。
-        //   之前是 `w-[96vw] max-w-[1440px]`，于是窗口一宽、预览区就跟着
-        //   被撑大 —— 一个"看清楚这是哪一屏"的弹框不需要占满 1440px。
-        "m-auto max-h-[92vh] w-fit max-w-[96vw] overflow-hidden rounded-lg border border-border bg-card p-0 text-foreground shadow-2xl backdrop:bg-black/60 " +
+        // ★ 两种尺寸模式**互斥**，不是"默认 w-fit，再让调用方用类覆盖"。
+        //   为什么：`w-fit` 与 `w-[96vw]` 都是 `width` 的 utility，
+        //   谁赢取决于它们在编译后 CSS 文件里的**先后**，而不是 JSX 里拼接的
+        //   顺序。实测踩到：调用方写了 `w-[96vw]`，弹框仍只有 729px 宽
+        //   （被 `w-fit` 压住）。这类竞争不报错、只表现为"尺寸没生效"，
+        //   排查成本极高 —— 所以这里用布尔量把两种模式彻底分开。
+        (fullscreen
+          ? "m-auto max-h-[92vh] w-[96vw] max-w-none overflow-hidden rounded-lg border border-border bg-card p-0 text-foreground shadow-2xl backdrop:bg-black/60 "
+          : "m-auto max-h-[92vh] w-fit max-w-[96vw] overflow-hidden rounded-lg border border-border bg-card p-0 text-foreground shadow-2xl backdrop:bg-black/60 ") +
         className
       }
     >
       {open ? (
-        <div className="flex max-h-[92vh] flex-col">
+        <div className={"flex max-h-[92vh] flex-col " + bodyClassName}>
           {title ? (
             <div className="flex shrink-0 items-center gap-2 border-b border-border px-4 py-2.5">
               <div className="min-w-0 flex-1">{title}</div>

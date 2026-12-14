@@ -427,8 +427,24 @@ def _collect_locked(
     decided_at: str = "",
     fallback_note: str = "",
 ) -> dict:
-    """``collect`` 的锁内部分。**不要从外部直接调**。"""
-    region = _region_of(page_key, region_id)
+    """``collect`` 的锁内部分。**不要从外部直接调**。
+
+    ``region_id`` 为空串 = **整页采集**（不属于任何块）。
+
+    ★ 为什么允许这种采集：对比页要能"把这一屏的元素收进来，再拿去和另一屏
+      比对"，而对比页没有"当前块"这个概念（它是两屏并排，不是在切一块）。
+      强求 ``region_id`` 会让那个入口只能去切块页绕一圈，采完再回来 ——
+      而那正是现在缺这个功能的原因。
+    ★ 归属为空**不影响任何既有语义**：``orphan_regions`` 早就在处理
+      ``region_id=""`` 的标注（原块被删时清空），所以"没有容器的标注"
+      本来就是合法状态，不是新增的例外。
+    """
+    whole_page = not (region_id or "").strip()
+    if whole_page:
+        # 整页采集：没有块可校验，signature 也给空（它标识的是块，不是页面）
+        region: dict = {"signature": "", "boxes": {}}
+    else:
+        region = _region_of(page_key, region_id)
 
     raw_items = payload.get("items")
     if not isinstance(raw_items, list):

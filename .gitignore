@@ -35,3 +35,6 @@ scripts/_tpl_ui.png
 # ★ 必须忽略：uv sync --extra dev 会在 rebuild/.venv 下装 53 个包，
 #   误提交会让仓库涨几百 MB，而它对别人毫无用处（各人自己 sync 一次即可）。
 .venv/
+
+# 临时调试产物（非源码）
+scripts/_tmp_*.png
