@@ -126,14 +126,23 @@ AI 客户端（Claude Desktop、Cursor 等）可以直接连上来调用工具�
 ## 快速开始
 
 ```bash
-# 首次：建 .venv 并装依赖
+# 后端：建 .venv 并装依赖
 uv sync --python 3.13 --extra dev
 
-# 起服务（默认 127.0.0.1:9411）
+# 起后端（127.0.0.1:9411）
 uv run uvicorn traceview.app:app --port 9411
 ```
 
-打开 http://127.0.0.1:9411 ，上传一个 `trace.zip` 即可。
+```bash
+# 前端：另起一个终端（Vite dev server，proxy /api → 9411）
+cd frontend && npm install && npm run dev
+```
+
+打开 **http://127.0.0.1:5273** ，上传一个 `trace.zip` 即可。
+
+> 后端 `9411` **不托管前端**（`app.py` 只挂 MCP 子应用），所以直接访问
+> `http://127.0.0.1:9411` 会返回 `Not Found`。要看界面请用上面的 `5273`。
+> 也可以用 `cd frontend && npm run build` 生成静态产物自行托管 / 反代。
 
 ```bash
 # 测试
@@ -146,6 +155,31 @@ uv run python -m traceview.parse path/to/trace.zip
 ---
 
 ## 界面
+
+### 导入 & 列表
+
+上传、筛选、状态一览。同步解析，6 份真实 trace 共 142 个操作 / 636 个快照。
+
+![Trace 列表](docs/screenshots/traces.png)
+
+### 操作详情
+
+左边是步骤列表（按方法、URL 分组，可过滤噪声），右边是把该步的 DOM 快照渲染成
+可交互页面：目标元素带红框高亮，`before` / `input` / `after` 三个相位可切，
+还能看真实截图与相关接口请求。
+
+![操作详情](docs/screenshots/inspector.png)
+
+### DOM 页面（切块标注）
+
+左栏是 URL 目录树（节点由归档产生），画布是**完全物化**的归档页面 ——
+删掉源 trace 后仍可打开。进入标注模式后可以框选切块、标注元素、跨快照对比。
+
+![DOM 页面](docs/screenshots/pages.png)
+
+---
+
+其余页面：
 
 | 页面 | 作用 |
 |---|---|
