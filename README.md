@@ -177,6 +177,15 @@ uv run python -m traceview.parse path/to/trace.zip
 
 ![DOM 页面](docs/screenshots/pages.png)
 
+### 切块 → 定位 → 详情
+
+四列工作区：切块列表 / 画布 / **定位列表** / 定位详情。
+每条定位带 tag、文本、selector 与状态标识；右侧显示它的定位候选
+（如 `#page-left div.logo a[href="/"] img`，标注「唯一命中」）、
+selector、属性指纹，以及人填的名称 / 描述 / 备注。
+
+![定位列表](docs/screenshots/locators.png)
+
 ---
 
 其余页面：
